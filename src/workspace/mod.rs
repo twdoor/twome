@@ -1,0 +1,1399 @@
+mod documents;
+mod editor;
+mod live;
+mod outline_view;
+mod references;
+mod view;
+mod wiki;
+
+#[cfg(test)]
+mod tests;
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs,
+    ops::Range,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context as _, Result, ensure};
+use ely_core::forms::{InputEvent, TextInput};
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, KeyBinding, Keystroke, NoAction, PathPromptOptions,
+    ScrollHandle, Subscription, Task, Window,
+};
+
+use crate::{
+    config::{self, Appearance, Session},
+    outline::Outline,
+    vault::{Kind, Vault, internal_path, text_title_end},
+};
+use editor::{ChapterHistory, Editor, EnterSequence};
+
+const AUTOSAVE: Duration = Duration::from_millis(550);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Form {
+    Folder,
+    NewVault,
+    Find,
+    New(Kind),
+    NewWiki,
+    NewCategory,
+    NewChapter,
+    RenameDocument,
+    Contents,
+    LinkOutline,
+    Attach(Option<usize>),
+    InsertLink,
+    OutlineAdd(Option<usize>),
+    OutlineAfter(usize),
+    Settings,
+    ConvertExport,
+    WikiTags,
+    WikiAlias(Option<usize>),
+    WikiFact(Option<usize>),
+    CategoryDescription,
+    CategoryFact,
+    OutlineTitle(usize),
+    OutlineNote(usize),
+    OutlineDelete(usize),
+    PlaceDocument,
+    ChapterBreak,
+}
+
+impl Form {
+    fn inline(self) -> bool {
+        matches!(
+            self,
+            Self::OutlineAdd(_)
+                | Self::OutlineAfter(_)
+                | Self::OutlineTitle(_)
+                | Self::OutlineNote(_)
+        )
+    }
+
+    fn wiki_inline(self) -> bool {
+        matches!(
+            self,
+            Self::WikiTags
+                | Self::WikiAlias(_)
+                | Self::WikiFact(_)
+                | Self::CategoryDescription
+                | Self::CategoryFact
+        )
+    }
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+enum Page {
+    #[default]
+    Home,
+    Document(PathBuf),
+    Wiki(PathBuf),
+}
+
+struct WikiHover {
+    source: gpui::ElementId,
+    path: PathBuf,
+    range: Range<usize>,
+    location: gpui::Point<gpui::Pixels>,
+    on_card: bool,
+}
+
+#[derive(Default)]
+struct Pane {
+    page: Page,
+    history: Vec<Page>,
+    forward: Vec<Page>,
+    editors: BTreeMap<PathBuf, Editor>,
+    selected_editor: Option<PathBuf>,
+    enter: Option<EnterSequence>,
+    chapter_history: ChapterHistory,
+    scroll: ScrollHandle,
+    outline_closed: HashSet<usize>,
+    outline_hover: Option<usize>,
+    wiki_closed: HashSet<PathBuf>,
+    wiki_hidden: Option<bool>,
+    wiki_block: Option<wiki::WikiBlock>,
+    wiki_width: Option<f32>,
+    wiki_resize: Option<(gpui::Pixels, f32)>,
+    links: bool,
+    relation_open: [bool; 3],
+    wiki_hover: Option<WikiHover>,
+    hover_close: Option<Task<()>>,
+}
+
+impl Pane {
+    fn document(&self) -> Option<&Path> {
+        match &self.page {
+            Page::Document(path) => Some(path),
+            _ => None,
+        }
+    }
+
+    fn editor(&self) -> Option<&Editor> {
+        self.editors.get(self.selected_editor.as_ref()?)
+    }
+
+    fn writing_input(&self) -> Option<&Entity<TextInput>> {
+        let editor = self.editor()?;
+        if editor.wiki.is_some() {
+            self.wiki_block.as_ref().map(|block| &block.input)
+        } else {
+            Some(&editor.input)
+        }
+    }
+
+    fn close_editor(&mut self) {
+        self.editors.clear();
+        self.wiki_block = None;
+        self.selected_editor = None;
+        self.enter = None;
+        self.chapter_history = ChapterHistory::default();
+    }
+}
+
+pub struct Workspace {
+    config_dir: PathBuf,
+    appearance: Appearance,
+    theme_error: Option<String>,
+    vault: Option<Vault>,
+    session: Session,
+    panes: [Pane; 2],
+    active: usize,
+    split: bool,
+    status: Option<String>,
+    form_error: Option<String>,
+    autosave: Option<Task<()>>,
+    _theme_watch: Task<()>,
+    focus: FocusHandle,
+    form_input: Entity<TextInput>,
+    form_subscription: Option<Subscription>,
+    wiki_search: [Entity<TextInput>; 2],
+    form: Option<(usize, Form)>,
+    pending_document: Option<PathBuf>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        Self::with_config_dir(initial, config::directory(), window, cx)
+    }
+
+    fn with_config_dir(
+        initial: Option<PathBuf>,
+        config_dir: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut status = config::initialize(&config_dir)
+            .err()
+            .map(|error| format!("{error:#}"));
+        let (appearance, theme_error) = match Appearance::load(&config_dir) {
+            Ok(appearance) => (appearance, None),
+            Err(error) => (Appearance::defaults(), Some(format!("{error:#}"))),
+        };
+        appearance.apply(cx);
+
+        let mut session = Session::load(&config_dir).unwrap_or_else(|error| {
+            status = Some(format!("{error:#}"));
+            Session::default()
+        });
+        let vault = initial.and_then(|path| match Vault::open(&path) {
+            Ok(vault) => {
+                session.visit(vault.root.clone(), None);
+                if let Err(error) = session.save(&config_dir) {
+                    status = Some(format!("{error:#}"));
+                }
+                Some(vault)
+            }
+            Err(error) => {
+                status = Some(format!("{error:#}"));
+                None
+            }
+        });
+
+        let focus = cx.focus_handle();
+        let form_input = cx.new(|cx| TextInput::new(window, cx));
+        let wiki_search = std::array::from_fn(|_| {
+            cx.new(|cx| TextInput::new(window, cx).placeholder("Search wiki"))
+        });
+
+        cx.bind_keys([KeyBinding::new(
+            "enter",
+            NoAction,
+            Some("TwomeProse > ElyInput"),
+        )]);
+        let weak_keys = cx.weak_entity();
+        let mut subscriptions = vec![cx.intercept_keystrokes(move |event, window, cx| {
+            let _ = weak_keys.update(cx, |view, cx| {
+                if view.intercept_workspace_key(&event.keystroke, window, cx)
+                    || view.editor_keystroke(&event.keystroke, window, cx)
+                {
+                    cx.stop_propagation();
+                }
+            });
+        })];
+        for search in &wiki_search {
+            subscriptions.push(cx.subscribe(search, |_, _, _: &InputEvent, cx| cx.notify()));
+        }
+
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |view, cx| view.flush(cx)).unwrap_or(true)
+        });
+        let theme_directory = config_dir.clone();
+        let theme_watch = cx.spawn(async move |view, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                let directory = theme_directory.clone();
+                let appearance = cx
+                    .background_executor()
+                    .spawn(async move { Appearance::load(&directory) })
+                    .await;
+                if view
+                    .update(cx, |view, cx| view.update_theme(appearance, cx))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            config_dir,
+            appearance,
+            theme_error,
+            vault,
+            session,
+            panes: std::array::from_fn(|_| Pane::default()),
+            active: 0,
+            split: false,
+            status,
+            form_error: None,
+            autosave: None,
+            _theme_watch: theme_watch,
+            focus,
+            form_input,
+            form_subscription: None,
+            wiki_search,
+            form: None,
+            pending_document: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    fn update_theme(&mut self, result: Result<Appearance>, cx: &mut Context<Self>) {
+        match result {
+            Ok(appearance) => {
+                if self.theme_error.take().is_some() {
+                    cx.notify();
+                }
+                if appearance != self.appearance {
+                    appearance.apply(cx);
+                    self.appearance = appearance;
+                    cx.notify();
+                }
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                if self.theme_error.as_ref() != Some(&message) {
+                    self.theme_error = Some(message);
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn remember(&mut self, document: Option<PathBuf>) {
+        if let Some(vault) = &self.vault {
+            self.session.visit(vault.root.clone(), document);
+            if let Err(error) = self.session.save(&self.config_dir) {
+                self.status = Some(format!("Remember workspace: {error:#}"));
+            }
+        }
+    }
+
+    fn set_status(&mut self, error: anyhow::Error, cx: &mut Context<Self>) {
+        if self.form.is_some() {
+            self.form_error = Some(format!("{error:#}"));
+        } else {
+            self.status = Some(format!("{error:#}"));
+        }
+        cx.notify();
+    }
+
+    fn vault_home_only(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flush(cx) {
+            self.reset_vault_view(window, cx);
+        }
+    }
+
+    fn close_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.flush(cx) {
+            self.vault = None;
+            self.reset_vault_view(window, cx);
+        }
+    }
+
+    fn reset_vault_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = 0;
+        self.split = false;
+        self.panes = std::array::from_fn(|_| Pane::default());
+        for input in &self.wiki_search {
+            input.update(cx, |input, cx| input.set_text("", cx));
+        }
+        self.close_form(window, cx);
+    }
+
+    fn open_folder(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush(cx) {
+            return;
+        }
+        match Vault::open(path) {
+            Ok(vault) => {
+                self.status = skipped_files(&vault);
+                self.vault = Some(vault);
+                self.reset_vault_view(window, cx);
+                self.remember(None);
+                cx.notify();
+            }
+            Err(error) => self.set_status(error, cx),
+        }
+    }
+
+    fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Open a vault folder".into()),
+        });
+        cx.spawn_in(window, async move |view, cx| {
+            let result = receiver.await;
+            let _ = cx.update(|window, cx| {
+                let _ = view.update(cx, |view, cx| match result {
+                    Ok(Ok(Some(paths))) => {
+                        if let Some(path) = paths.first() {
+                            view.open_folder(path, window, cx);
+                        }
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => {
+                        view.show_form(0, Form::Folder, window, cx);
+                        view.set_status(
+                            anyhow::anyhow!(
+                                "The folder picker is unavailable. Enter the folder path."
+                            ),
+                            cx,
+                        );
+                    }
+                });
+            });
+        })
+        .detach();
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush(cx) {
+            return;
+        }
+        let Some(vault) = &self.vault else { return };
+        match Vault::open(&vault.root) {
+            Ok(vault) => {
+                self.status = skipped_files(&vault);
+                self.vault = Some(vault);
+                let active = self.active;
+                for slot in 0..self.panes.len() {
+                    let previous = self.panes[slot].page.clone();
+                    self.set_page(slot, previous, window, cx);
+                }
+                self.focus_pane(active, window, cx);
+            }
+            Err(error) => self.set_status(error, cx),
+        }
+    }
+
+    fn focus_pane(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = slot;
+        let focus = self.panes[slot].writing_input().map_or_else(
+            || self.focus.clone(),
+            |input| input.read(cx).focus().clone(),
+        );
+        window.focus(&focus, cx);
+        cx.notify();
+    }
+
+    fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush_inline(cx) {
+            return;
+        }
+        if self.split {
+            self.close_pane(1, window, cx);
+        } else {
+            self.form = None;
+            self.split = true;
+            self.focus_pane(1, window, cx);
+        }
+    }
+
+    fn close_pane(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush_inline(cx) {
+            return;
+        }
+        if !self.save_pane(slot, cx) {
+            return;
+        }
+        self.clear_hover(0);
+        self.clear_hover(1);
+        if slot == 0 {
+            self.panes.swap(0, 1);
+            self.wiki_search.swap(0, 1);
+            // Editor observers locate their pane by entity, so promotion keeps editing intact.
+        }
+        self.panes[1] = Pane::default();
+        self.wiki_search[1].update(cx, |input, cx| input.set_text("", cx));
+        self.split = false;
+        self.form = None;
+        self.focus_pane(0, window, cx);
+    }
+
+    fn open_document(
+        &mut self,
+        slot: usize,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|vault| vault.entries.contains_key(&path))
+        {
+            self.navigate(slot, Page::Document(path), window, cx);
+        }
+    }
+
+    fn open_from_search(
+        &mut self,
+        slot: usize,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.split
+            && self
+                .panes
+                .iter()
+                .all(|pane| pane.document() != Some(path.as_path()))
+        {
+            self.show_form(slot, Form::PlaceDocument, window, cx);
+            self.pending_document = Some(path);
+        } else {
+            self.close_form(window, cx);
+            self.open_document(slot, path, window, cx);
+        }
+    }
+
+    fn place_document(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.pending_document.clone() {
+            self.open_document(slot, path, window, cx);
+        }
+    }
+
+    fn clear_hover(&mut self, slot: usize) {
+        self.panes[slot].hover_close = None;
+        self.panes[slot].wiki_hover = None;
+    }
+
+    fn show_reference_hover(&mut self, slot: usize, hover: WikiHover, cx: &mut Context<Self>) {
+        let pane = &mut self.panes[slot];
+        pane.hover_close = None;
+        if pane.wiki_hover.as_ref().is_none_or(|current| {
+            current.source != hover.source
+                || current.range != hover.range
+                || current.path != hover.path
+        }) {
+            pane.wiki_hover = Some(hover);
+            cx.notify();
+        }
+    }
+
+    fn leave_reference_hover(&mut self, slot: usize, source: &gpui::ElementId, cx: &Context<Self>) {
+        if self.panes[slot]
+            .wiki_hover
+            .as_ref()
+            .is_some_and(|hover| &hover.source == source)
+        {
+            self.delay_hover_close(slot, cx);
+        }
+    }
+
+    fn delay_hover_close(&mut self, slot: usize, cx: &Context<Self>) {
+        if self.panes[slot]
+            .wiki_hover
+            .as_ref()
+            .is_none_or(|hover| hover.on_card)
+            || self.panes[slot].hover_close.is_some()
+        {
+            return;
+        }
+        self.panes[slot].hover_close = Some(cx.spawn(async move |view, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(220))
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.clear_hover(slot);
+                cx.notify();
+            });
+        }));
+    }
+
+    fn navigate(&mut self, slot: usize, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush_inline(cx) {
+            return;
+        }
+        if self.panes[slot].page == page {
+            self.focus_pane(slot, window, cx);
+            return;
+        }
+        if self.split && matches!(&page, Page::Document(_)) && self.panes[1 - slot].page == page {
+            self.close_form(window, cx);
+            self.focus_pane(1 - slot, window, cx);
+            return;
+        }
+        if !self.save_pane(slot, cx) {
+            return;
+        }
+
+        let previous = self.panes[slot].page.clone();
+        self.panes[slot].history.push(previous);
+        self.panes[slot].forward.clear();
+        self.set_page(slot, page, window, cx);
+    }
+
+    fn travel(&mut self, slot: usize, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush_inline(cx) || !self.save_pane(slot, cx) {
+            return;
+        }
+        let pane = &self.panes[slot];
+        let stack = if forward {
+            &pane.forward
+        } else {
+            &pane.history
+        };
+        let Some(page) = stack.last().cloned() else {
+            return;
+        };
+        if self.split && matches!(page, Page::Document(_)) && self.panes[1 - slot].page == page {
+            self.focus_pane(1 - slot, window, cx);
+            return;
+        }
+        let pane = &mut self.panes[slot];
+        let (from, to) = if forward {
+            (&mut pane.forward, &mut pane.history)
+        } else {
+            (&mut pane.history, &mut pane.forward)
+        };
+        from.pop();
+        to.push(pane.page.clone());
+        self.set_page(slot, page, window, cx);
+    }
+
+    fn set_page(
+        &mut self,
+        slot: usize,
+        mut page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vault) = &self.vault else { return };
+        let document = match &page {
+            Page::Document(path) if vault.entries.contains_key(path) => Some(path.clone()),
+            Page::Document(_) => {
+                page = Page::Home;
+                None
+            }
+            Page::Wiki(path) if !vault.wiki_folders.contains(path) => {
+                page = Page::Home;
+                None
+            }
+            _ => None,
+        };
+        let pane = &mut self.panes[slot];
+        pane.page = page;
+        pane.close_editor();
+        pane.links = false;
+        pane.relation_open = [false; 3];
+        pane.wiki_hover = None;
+        pane.hover_close = None;
+        pane.outline_closed.clear();
+        pane.outline_hover = None;
+        pane.scroll = ScrollHandle::new();
+        if let Some(path) = &document {
+            for ancestor in path.ancestors() {
+                pane.wiki_closed.remove(ancestor);
+            }
+        }
+        self.active = slot;
+        self.close_form(window, cx);
+        if let Some(path) = document {
+            self.remember(Some(path));
+            self.begin_writing(slot, window, cx);
+        }
+        cx.notify();
+    }
+
+    fn flush_inline(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((slot, form)) = self.form.filter(|(_, form)| form.inline()) else {
+            return true;
+        };
+        let text = self.form_input.read(cx).text().trim().to_owned();
+        let empty_draft =
+            text.is_empty() && matches!(form, Form::OutlineAdd(_) | Form::OutlineAfter(_));
+        if empty_draft || self.commit_outline(slot, form, &text, cx) {
+            self.form = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn flush(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.flush_inline(cx) {
+            return false;
+        }
+        self.autosave = None;
+        let left = self.save_pane(0, cx);
+        let right = self.save_pane(1, cx);
+        left && right
+    }
+
+    fn show_form(&mut self, slot: usize, form: Form, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush_inline(cx) {
+            return;
+        }
+        self.active = slot;
+        self.form = Some((slot, form));
+        self.form_error = None;
+        self.panes[slot].enter = None;
+        let placeholder = match form {
+            Form::Folder | Form::NewVault => "/path/to/folder",
+            Form::New(Kind::Wiki) => "Entry name",
+            Form::New(_) => "Document name",
+            Form::NewWiki => "Wiki name",
+            Form::NewCategory => "Category name",
+            Form::NewChapter => "Chapter name",
+            Form::RenameDocument => "Document title",
+            Form::Find | Form::Attach(_) | Form::LinkOutline | Form::InsertLink => {
+                "Filter by title or path"
+            }
+            Form::OutlineAdd(_) | Form::OutlineAfter(_) | Form::OutlineTitle(_) => "Section title",
+            Form::Settings
+            | Form::ConvertExport
+            | Form::OutlineDelete(_)
+            | Form::PlaceDocument
+            | Form::ChapterBreak
+            | Form::Contents => "",
+            Form::WikiTags => "Comma-separated tags",
+            Form::WikiAlias(_) => "Alias",
+            Form::WikiFact(None) => "Name: value",
+            Form::WikiFact(Some(_)) => "Fact value",
+            Form::CategoryDescription => "Category description",
+            Form::CategoryFact => "Fact name",
+            Form::OutlineNote(_) => "A short note about this section",
+        };
+        let initial = match form {
+            Form::CategoryDescription => self
+                .wiki_context(slot)
+                .and_then(|(folder, _)| self.vault.as_ref()?.wiki_category(folder))
+                .map_or_else(String::new, |category| category.description.clone()),
+            Form::WikiFact(Some(index)) => self.panes[slot]
+                .document()
+                .and_then(|path| self.vault.as_ref()?.entries.get(path))
+                .and_then(|entry| {
+                    crate::vault::wiki_facts(&entry.text)
+                        .get(index)
+                        .map(|fact| fact.value.to_owned())
+                })
+                .unwrap_or_default(),
+            Form::WikiTags => self.panes[slot]
+                .document()
+                .and_then(|path| {
+                    self.vault
+                        .as_ref()
+                        .map(|vault| vault.saved_tags(path).join(", "))
+                })
+                .unwrap_or_default(),
+            Form::WikiAlias(Some(index)) => self.panes[slot]
+                .document()
+                .and_then(|path| self.vault.as_ref()?.aliases(path).nth(index))
+                .unwrap_or_default(),
+            Form::OutlineTitle(index) | Form::OutlineNote(index) => self.panes[slot]
+                .document()
+                .and_then(|path| {
+                    let vault = self.vault.as_ref()?;
+                    let outline = Outline::read(vault, path);
+                    let source = &vault.entries[path].text;
+                    outline.rows.get(index)?;
+                    Some(if matches!(form, Form::OutlineTitle(_)) {
+                        let title = outline.title(index, source);
+                        if title.is_empty() {
+                            outline.rows[index]
+                                .chapters
+                                .first()
+                                .map_or(title, |path| vault.entries[path].title.clone())
+                        } else {
+                            title
+                        }
+                    } else {
+                        outline.note(index, source)
+                    })
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        self.form_input = cx.new(|cx| {
+            let mut input = TextInput::new(window, cx).placeholder(placeholder);
+            if matches!(form, Form::OutlineNote(_)) {
+                input = input.multi_line(2, usize::MAX);
+            }
+            let len = initial.len();
+            input.set_text(initial, cx);
+            input.select(
+                if matches!(form, Form::OutlineTitle(_)) {
+                    len..len
+                } else {
+                    0..len
+                },
+                cx,
+            );
+            input
+        });
+        self.form_subscription =
+            Some(
+                cx.subscribe_in(&self.form_input, window, |view, _, event, window, cx| {
+                    if *event == InputEvent::Submit {
+                        view.submit_form(window, cx);
+                    }
+                    cx.notify();
+                }),
+            );
+        let focus = matches!(
+            form,
+            Form::Settings
+                | Form::ConvertExport
+                | Form::OutlineDelete(_)
+                | Form::PlaceDocument
+                | Form::ChapterBreak
+                | Form::Contents
+        );
+        let handle = if focus {
+            self.focus.clone()
+        } else {
+            self.form_input.read(cx).focus().clone()
+        };
+        window.focus(&handle, cx);
+        cx.notify();
+    }
+
+    fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_document = None;
+        self.form = None;
+        self.focus_pane(self.active, window, cx);
+    }
+
+    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((slot, form)) = self.form else {
+            return;
+        };
+        let input = self.form_input.read(cx).text().trim().to_owned();
+        match form {
+            Form::Settings | Form::PlaceDocument | Form::ChapterBreak | Form::Contents => {}
+            Form::OutlineDelete(index) => {
+                match self.update_outline(slot, |outline, source| outline.remove(source, index)) {
+                    Ok(()) => self.close_form(window, cx),
+                    Err(error) => self.set_status(error, cx),
+                }
+            }
+            Form::ConvertExport => {
+                if !self.save_pane(slot, cx) {
+                    return;
+                }
+                let Some(path) = self.panes[slot].document().map(Path::to_owned) else {
+                    return;
+                };
+                match self.vault.as_mut().unwrap().convert_export(&path) {
+                    Ok(()) => self.close_form(window, cx),
+                    Err(error) => self.set_status(error, cx),
+                }
+            }
+            Form::WikiTags
+            | Form::WikiAlias(_)
+            | Form::WikiFact(_)
+            | Form::CategoryDescription
+            | Form::CategoryFact => {
+                let result = self.submit_wiki_field(slot, form, &input, cx);
+                match result {
+                    Ok(()) => self.close_form(window, cx),
+                    Err(error) => self.set_status(error, cx),
+                }
+            }
+            Form::Folder => match folder_path(&input) {
+                Ok(path) => self.open_folder(&path, window, cx),
+                Err(error) => self.set_status(error, cx),
+            },
+            Form::NewVault => self.create_folder(window, cx),
+            Form::New(kind) => self.create_document(slot, kind, &input, window, cx),
+            Form::NewWiki | Form::NewCategory => {
+                self.create_wiki_folder(slot, form, &input, window, cx)
+            }
+            Form::NewChapter => self.create_chapter(slot, &input, window, cx),
+            Form::RenameDocument => {
+                if let Some(path) = self.pending_document.clone() {
+                    match self.rename_document(&path, &input, cx) {
+                        Ok(()) => self.close_form(window, cx),
+                        Err(error) => self.set_status(error, cx),
+                    }
+                }
+            }
+            Form::Find | Form::Attach(_) | Form::LinkOutline | Form::InsertLink => {
+                let choices = self.link_options(slot, form, &input);
+                if choices.len() == 1 {
+                    self.choose_link(slot, form, choices[0].clone(), window, cx);
+                }
+            }
+            form if form.inline() => {
+                if matches!(form, Form::OutlineAdd(_) | Form::OutlineAfter(_)) && input.is_empty() {
+                    self.close_form(window, cx);
+                    return;
+                }
+                if self.commit_outline(slot, form, &input, cx) {
+                    self.close_form(window, cx);
+                    if let Some(index) = match form {
+                        Form::OutlineTitle(index) => Some(index),
+                        _ => self.added_outline_row(slot, form),
+                    } {
+                        self.show_form(slot, Form::OutlineAfter(index), window, cx);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn commit_outline(
+        &mut self,
+        slot: usize,
+        form: Form,
+        input: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let chapter = if let Form::OutlineTitle(row) = form {
+            self.panes[slot].document().and_then(|path| {
+                let outline = Outline::read(self.vault.as_ref()?, path);
+                outline.rows.get(row)?.chapters.first().cloned()
+            })
+        } else {
+            None
+        };
+        let result = if let Some(chapter) = chapter {
+            self.rename_document(&chapter, input, cx)
+        } else {
+            self.update_outline(slot, |outline, source| match form {
+                Form::OutlineAdd(parent) => outline.add(source, parent, input),
+                Form::OutlineAfter(index) => outline.add_after(source, index, input),
+                Form::OutlineTitle(index) => outline.rename(source, index, input),
+                Form::OutlineNote(index) => outline.set_note(source, index, input),
+                _ => unreachable!(),
+            })
+        };
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                self.set_status(error, cx);
+                false
+            }
+        }
+    }
+
+    fn rename_document(&mut self, path: &Path, title: &str, cx: &mut Context<Self>) -> Result<()> {
+        ensure!(
+            self.save_pane(0, cx) && self.save_pane(1, cx),
+            "Save pending edits before renaming"
+        );
+        self.vault
+            .as_mut()
+            .context("Open a vault first")?
+            .rename_document(path, title)?;
+        self.sync_renamed_editor(path, cx);
+        self.status = None;
+        cx.notify();
+        Ok(())
+    }
+
+    fn show_document_rename(
+        &mut self,
+        slot: usize,
+        path: PathBuf,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_form(slot, Form::RenameDocument, window, cx);
+        if self.form == Some((slot, Form::RenameDocument)) {
+            self.pending_document = Some(path);
+            self.form_input.update(cx, |input, cx| {
+                input.set_text(title, cx);
+                input.select(0..title.len(), cx);
+            });
+        }
+    }
+
+    fn added_outline_row(&self, slot: usize, form: Form) -> Option<usize> {
+        let path = self.panes[slot].document()?;
+        let outline = Outline::read(self.vault.as_ref()?, path);
+        match form {
+            Form::OutlineAdd(parent) => outline.rows.iter().rposition(|row| row.parent == parent),
+            Form::OutlineAfter(index) => {
+                let parent = outline.rows.get(index)?.parent;
+                outline
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .skip(index + 1)
+                    .find(|(_, row)| row.parent == parent)
+                    .map(|(i, _)| i)
+            }
+            _ => None,
+        }
+    }
+
+    fn intercept_workspace_key(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let modifiers = key.modifiers;
+        let history_key = key.key == "z" && modifiers.secondary(cx) && !modifiers.alt;
+        if ((key.key == "backspace" && !modifiers.modified()) || (history_key && !modifiers.shift))
+            && matches!(self.form, Some((_, Form::ChapterBreak)))
+        {
+            self.close_form(window, cx);
+            return true;
+        }
+        if history_key && self.form.is_none() {
+            let slot = self.active;
+            let wiki_focused = self.panes[slot]
+                .wiki_block
+                .as_ref()
+                .is_some_and(|block| block.input.read(cx).focus().is_focused(window));
+            if (wiki_focused || self.focus.is_focused(window))
+                && self.step_wiki_history(slot, modifiers.shift, window, cx)
+            {
+                return true;
+            }
+            if self.focus.is_focused(window)
+                && self.step_chapter_history(slot, modifiers.shift, window, cx)
+            {
+                return true;
+            }
+        }
+        if matches!(key.key.as_str(), "space" | " ")
+            && modifiers.control
+            && !modifiers.platform
+            && !modifiers.alt
+            && !modifiers.shift
+            && self.vault.is_some()
+        {
+            if !matches!(self.form, Some((_, Form::Find))) {
+                self.show_form(self.active, Form::Find, window, cx);
+            }
+            return true;
+        }
+        if !modifiers.modified() && matches!(key.key.as_str(), "left" | "right") {
+            let right = key.key == "right";
+            match self.form {
+                Some((_, Form::PlaceDocument)) => {
+                    self.place_document(usize::from(right), window, cx)
+                }
+                Some((slot, Form::ChapterBreak)) => {
+                    self.choose_chapter_break(slot, right, window, cx)
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        self.outline_keys(key, window, cx)
+    }
+
+    fn outline_keys(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((slot, form)) = self.form else {
+            return false;
+        };
+        if key.key != "enter" || !form.inline() {
+            return false;
+        }
+        let field = self.form_input.read(cx);
+        if !field.focus().is_focused(window) {
+            return false;
+        }
+        let notes = key.modifiers.secondary(cx);
+        if matches!(form, Form::OutlineNote(_)) {
+            if !key.modifiers.modified() || (notes && !key.modifiers.shift && !key.modifiers.alt) {
+                self.submit_form(window, cx);
+                return true;
+            }
+            return false;
+        }
+        let child = key.modifiers.alt;
+        if !notes && !child && !key.modifiers.shift {
+            return false;
+        }
+        let value = field.text().trim().to_owned();
+        if !self.commit_outline(slot, form, &value, cx) {
+            return true;
+        }
+        let row = match form {
+            Form::OutlineTitle(index) => Some(index),
+            _ => self.added_outline_row(slot, form),
+        };
+        if let Some(index) = row {
+            self.form = None;
+            let next = if notes {
+                Form::OutlineNote(index)
+            } else if child {
+                self.panes[slot].outline_closed.remove(&index);
+                Form::OutlineAdd(Some(index))
+            } else {
+                Form::OutlineAfter(index)
+            };
+            self.show_form(slot, next, window, cx);
+        }
+        true
+    }
+
+    fn forget_vault(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if let Some(index) = self
+            .session
+            .vaults
+            .iter()
+            .position(|vault| vault.path == path)
+        {
+            let history = self.session.vaults.remove(index);
+            if let Err(error) = self.session.save(&self.config_dir) {
+                self.session.vaults.insert(index, history);
+                self.set_status(error, cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn update_outline(
+        &mut self,
+        slot: usize,
+        change: impl FnOnce(&Outline, &str) -> Result<String>,
+    ) -> Result<()> {
+        let path = self.panes[slot]
+            .document()
+            .context("Open an outline first")?;
+        let vault = self.vault.as_mut().context("Open a vault first")?;
+        let outline = Outline::read(vault, path);
+        let text = change(&outline, &vault.entries[path].text)?;
+        vault.save(path, text)?;
+        self.panes[slot].outline_closed.clear();
+        self.status = None;
+        Ok(())
+    }
+
+    fn create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.flush(cx) {
+            return;
+        }
+        let input = self.form_input.read(cx).text().trim();
+        let result = folder_path(input).and_then(|path| {
+            fs::create_dir_all(&path).with_context(|| format!("Create {}", path.display()))?;
+            Ok(path)
+        });
+        match result {
+            Ok(path) => self.open_folder(&path, window, cx),
+            Err(error) => self.set_status(error, cx),
+        }
+    }
+
+    fn wiki_context(&self, slot: usize) -> Option<(&Path, PathBuf)> {
+        use crate::vault::wiki_root;
+        let folder = match &self.panes[slot].page {
+            Page::Wiki(folder) => folder,
+            Page::Document(path) => path.parent()?,
+            Page::Home => return None,
+        };
+        Some((folder, wiki_root(folder)?))
+    }
+
+    fn create_wiki_folder(
+        &mut self,
+        slot: usize,
+        form: Form,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.save_pane(slot, cx) {
+            return;
+        }
+        let parent = self.wiki_context(slot).map(|(path, _)| path.to_owned());
+        let Some(vault) = &mut self.vault else { return };
+        let result = if form == Form::NewCategory {
+            parent
+                .context("Open a wiki first")
+                .and_then(|parent| vault.create_wiki_category(&parent, title))
+        } else {
+            vault.create_wiki(title)
+        };
+        match result {
+            Ok(path) => {
+                self.status = None;
+                self.navigate(slot, Page::Wiki(path), window, cx);
+            }
+            Err(error) => self.set_status(error, cx),
+        }
+    }
+
+    fn create_document(
+        &mut self,
+        slot: usize,
+        kind: Kind,
+        name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.save_pane(slot, cx) {
+            return;
+        }
+        let wiki_directory = self.wiki_context(slot).map(|(path, _)| path.to_owned());
+        let Some(vault) = &mut self.vault else { return };
+        let result = match (kind, wiki_directory) {
+            (Kind::Wiki, Some(directory)) => vault.create_in(Kind::Wiki, &directory, name),
+            _ => vault.create(kind, name),
+        };
+        match result {
+            Ok(path) => {
+                let caret = vault.entries[&path].text.len();
+                self.status = None;
+                self.open_document(slot, path.clone(), window, cx);
+                if matches!(kind, Kind::Text | Kind::Wiki) {
+                    self.start_editor(slot, path, Some(caret), window, cx);
+                }
+            }
+            Err(error) => self.set_status(error, cx),
+        }
+    }
+
+    fn create_chapter(
+        &mut self,
+        slot: usize,
+        title: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.save_pane(slot, cx) || !self.save_linked_outline(slot, cx) {
+            return;
+        }
+        let (Some(vault), Some(manuscript)) = (&mut self.vault, self.panes[slot].document()) else {
+            return;
+        };
+        match vault.create_chapter(manuscript, title) {
+            Ok(chapter) => {
+                let caret = vault.entries[&chapter].text.len();
+                self.status = None;
+                self.close_form(window, cx);
+                self.start_editor(slot, chapter, Some(caret), window, cx);
+            }
+            Err(error) => self.set_status(error, cx),
+        }
+    }
+
+    fn link_options(&self, slot: usize, form: Form, query: &str) -> Vec<PathBuf> {
+        let Some(vault) = &self.vault else {
+            return Vec::new();
+        };
+        let query = query.trim().to_lowercase();
+        let current = self.panes[slot].document();
+        let editor = self.panes[slot].editor();
+        let mut excluded = HashSet::new();
+        if let (Form::Attach(_), Some(path)) = (form, current) {
+            match vault.entries[path].kind {
+                Kind::Manuscript => excluded.extend(
+                    vault
+                        .chapters(path)
+                        .into_iter()
+                        .filter_map(|chapter| chapter.path),
+                ),
+                Kind::Outline => excluded.extend(vault.outline_chapters(path)),
+                _ => {}
+            }
+        }
+        vault
+            .entries
+            .iter()
+            .filter(|(path, entry)| {
+                let allowed = match form {
+                    Form::Find => !vault.exported_copies.contains(*path),
+                    Form::InsertLink => editor.is_some_and(|editor| editor.path != **path),
+                    Form::Attach(_) => current.is_some_and(|parent| {
+                        parent != *path
+                            && match vault.entries[parent].kind {
+                                Kind::Manuscript => entry.kind == Kind::Text,
+                                Kind::Outline => entry.kind == Kind::Text,
+                                _ => false,
+                            }
+                    }),
+                    Form::LinkOutline => {
+                        entry.kind == Kind::Outline
+                            && current
+                                .is_some_and(|book| vault.outline(book).as_ref() != Some(*path))
+                    }
+                    _ => false,
+                };
+                allowed
+                    && !excluded.contains(*path)
+                    && (entry.title.to_lowercase().contains(&query)
+                        || path.to_string_lossy().to_lowercase().contains(&query))
+            })
+            .map(|(path, _)| path.clone())
+            .collect()
+    }
+
+    fn choose_link(
+        &mut self,
+        slot: usize,
+        form: Form,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if form == Form::Find {
+            self.open_from_search(slot, path, window, cx);
+            return;
+        }
+        let Some(current) = self.panes[slot].document().map(Path::to_owned) else {
+            return;
+        };
+        let result = match form {
+            Form::Attach(node) => {
+                if !self.save_pane(slot, cx) || !self.save_linked_outline(slot, cx) {
+                    return;
+                }
+                if let Some(index) = node {
+                    let link = self.vault.as_ref().unwrap().wikilink(&current, &path);
+                    link.and_then(|link| {
+                        self.update_outline(slot, |outline, source| {
+                            outline.attach(source, index, &link)
+                        })
+                    })
+                } else {
+                    let result = self.vault.as_mut().unwrap().attach(&current, &path);
+                    if result.is_ok()
+                        && self.panes[slot]
+                            .editor()
+                            .is_some_and(|editor| editor.path == current)
+                    {
+                        self.panes[slot].close_editor();
+                        self.begin_writing(slot, window, cx);
+                    }
+                    result
+                }
+            }
+            Form::LinkOutline => {
+                if !self.save_pane(slot, cx) || !self.save_pane(1 - slot, cx) {
+                    return;
+                }
+                self.vault.as_mut().unwrap().attach(&current, &path)
+            }
+            Form::InsertLink => {
+                let Some(editor) = self.panes[slot].editor() else {
+                    return;
+                };
+                let Some(input) = self.panes[slot].writing_input().cloned() else {
+                    return;
+                };
+                self.vault
+                    .as_ref()
+                    .unwrap()
+                    .wiki_link_between(&editor.path, &path)
+                    .map(|link| {
+                        input.update(cx, |input, cx| input.insert(&link, cx));
+                    })
+            }
+            _ => return,
+        };
+        match result {
+            Ok(()) => {
+                self.status = None;
+                self.close_form(window, cx);
+                if matches!(form, Form::Attach(_)) && self.panes[slot].editor().is_none() {
+                    self.begin_writing(slot, window, cx);
+                }
+            }
+            Err(error) => self.set_status(error, cx),
+        }
+    }
+
+    fn follow(
+        &mut self,
+        slot: usize,
+        from: &Path,
+        url: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let path = internal_path(url).or_else(|| self.vault.as_ref()?.resolve(from, url, false));
+        if let Some(path) = path {
+            self.open_document(slot, path, window, cx);
+        } else if ["https://", "http://", "mailto:"]
+            .into_iter()
+            .any(|prefix| url.starts_with(prefix))
+        {
+            cx.open_url(url);
+        } else if !url.starts_with('#') {
+            self.set_status(anyhow::anyhow!("Link could not be opened: {url}"), cx);
+        }
+    }
+}
+
+fn skipped_files(vault: &Vault) -> Option<String> {
+    (vault.skipped > 0).then(|| format!("{} files or folders could not be read.", vault.skipped))
+}
+
+fn folder_path(input: &str) -> Result<PathBuf> {
+    ensure!(!input.is_empty(), "Enter a vault folder path");
+    Ok(if let Some(relative) = input.strip_prefix("~/") {
+        dirs::home_dir()
+            .context("Home folder is unavailable")?
+            .join(relative)
+    } else {
+        PathBuf::from(input)
+    })
+}
+
+fn prose_start(text: &str) -> usize {
+    let start = text_title_end(text);
+    let text = &text[start..];
+    if let Some((heading, body)) = text.split_once('\n')
+        && heading.starts_with("# ")
+    {
+        return start + text.len() - body.trim_start_matches(['\r', '\n']).len();
+    }
+    start
+}

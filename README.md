@@ -1,0 +1,67 @@
+# Twome
+
+Twome (pronounced *tome*) is a file-first writing app built with Rust, GPUI, and Ely. Open any folder of Markdown files as a vault. Twome saves edits to files in that folder.
+
+## Run
+
+On Linux, the default build targets Wayland and uses a working graphics driver and the Wayland and xkbcommon development libraries. For X11, enable the `x11` Cargo feature and install the XCB and xkbcommon-x11 development libraries.
+
+```sh
+cargo run --locked
+cargo run --locked -- "/path/to/writing folder"
+```
+
+The library remembers opened vaults. **Remove from library** forgets a vault and its recent list while leaving the folder on disk. Open a vault to see its recent documents and create as many texts, manuscripts, outlines, and wikis as you need. Use the refresh button to pick up outside changes.
+
+## Write and organize
+
+- **Text.** Open a document and start typing. Twome autosaves as you write and reveals Markdown punctuation on the active line. One Enter begins a paragraph, two insert a centered scene break, and three move the rest of a standalone text into a sibling Markdown file.
+- **Manuscript.** Create or attach chapter files and write in place in one continuous scroll. A single Enter starts a paragraph, two insert a `***` page break, and three open a chapter choice. Choose **Next chapter** (Left arrow) to open the next linked chapter or start its planned outline entry. Choose **New chapter** (Right arrow) to split at the caret and insert a sibling in the outline or manuscript list. Shift+Enter inserts a single newline. Backspace immediately after an Enter shortcut restores the previous caret and reverses the break. After creating a chapter this way, Backspace rejoins the split text and removes the generated chapter if it is still safe to undo. After jumping to an existing chapter with prose, Backspace returns to the previous caret. Press Backspace in an empty chapter to unlink it while keeping its Markdown draft.
+- **Outline.** Edit titles and notes inline. An outline row's title also names its primary chapter in the manuscript. Enter saves a title and opens a new sibling, Alt+Enter starts a child, and Ctrl+Enter opens the note. In a note, Shift+Enter inserts a newline, and Enter saves. Click away to cancel an edit. Hover a row for actions including drag, attach, and remove. Removing a section also removes its subsections from the outline. Linked document files stay in the vault. Row numbers use Roman numerals at the top, ordinary numbers for children, and dotted numbers for deeper levels. A linked row’s word count opens its chapter. Use the pen icon to edit the underlying Markdown directly.
+- **Wiki.** A wiki has a category tree, search, overview, and editable entries. New wikis live in `Wikis/<name>/`. Existing folders named `Wiki/` are recognized. Drag the divider to resize the category sidebar. A category can store a description and default facts for new entries. Entry facts are Markdown header lines such as `- **Age** : 17` and appear in the infobox, where you can edit a value, follow its wiki link, or remove the field. Aliases appear as editable chips in the entry header. Wiki prose is rendered as Markdown. Click a block to edit its source in place and use Esc to return to formatted text. Twome also indexes inline `#tags`. **Linked from**, **Mentions**, and **Links to** expand individually. Hover a reference and click its card to open the entry. Ctrl-click also opens it while writing. Use `[[Entry Name]]`, `[[Entry Name|display text]]`, or relative Markdown links for explicit links.
+- **Split view.** Open another pane with **Split**. When opening a search result with a split active, choose **Left** or **Right** or press the corresponding arrow key. Links open in the current pane, which has its own back and forward history. Click the vault name to return to a single vault home panel.
+
+**Ctrl+Z** and **Ctrl+Shift+Z** undo and redo text edits, Enter breaks, and chapter changes in the active pane. In a wiki article, you can undo prose edits after pressing Esc or moving to a different block. On macOS, use Command for undo and redo.
+
+Use **Ctrl+Space** to find a document. Use **Ctrl+N** to create a text, **Ctrl+O** for a vault folder path, **Ctrl+S** to save, and **Ctrl+K** to insert a local link while editing. On macOS, use Command for those four shortcuts.
+
+Click the chapter count in a manuscript to open its contents. A manuscript can keep an ordered list of chapter links with an empty `outline` field. Use **Link outline** to match existing drafts to uniquely named outline rows and add any remaining drafts as new rows. The outline controls reading order when linked, and the manuscript keeps its own chapter links. Chapters linked only from the outline also appear in the manuscript.
+
+```markdown
+<!-- twome: manuscript -->
+
+outline = [[Book Plan]]
+
+1. [[Epilogue]]
+```
+
+Double-click the title at the top of any open Markdown document to rename it in place. You can also double-click a chapter heading inside a manuscript. The title is saved inside the Markdown, and the filename remains a stable link target. Chapter renames also update linked outline rows and manuscript labels.
+
+Outline rows are Markdown list items. A row may have a chapter link, indented notes, and child rows.
+
+```markdown
+- The crossing [[Chapter One]]
+  Establish the route before the storm.
+  - Return to the harbour [[Chapter Two]]
+```
+
+Twome can recognize a BYOK export when its compiled manuscript matches the numbered snapshots and the original chapters can be identified unambiguously. It opens the original files for editing and hides the snapshots from the vault list. **Convert to links** replaces the compiled Markdown with a Twome manuscript. Existing snapshot files stay on disk. Legacy wiki UUID links resolve by the exported link label when it identifies a wiki entry.
+
+## Theme Twome
+
+Twome starts with a dark theme. **Settings** changes the base theme, writing font size, and writing measure. The `writing_font` family also applies to the interface. Writing font size applies to document content across texts, manuscripts, outlines, and wikis. On Linux, it uses `$XDG_CONFIG_HOME/twome/config.toml` with `~/.config` as the default config home. The optional `theme.toml` next to [config.toml](config/config.toml) overrides matching keys. Palette, font, and layout changes reload while the app runs.
+
+For Noctalia, install the [palette template](config/noctalia.toml.in) and register it in Noctalia's theme configuration.
+
+```sh
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+install -Dm644 config/noctalia.toml.in "$config_home/noctalia/templates/twome.toml"
+```
+
+```toml
+[theme.templates.user.twome]
+input_path = "$XDG_CONFIG_HOME/noctalia/templates/twome.toml"
+output_path = "$XDG_CONFIG_HOME/twome/theme.toml"
+```
+
+Run the automated checks with `cargo test --locked`.

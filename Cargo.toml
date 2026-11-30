@@ -1,0 +1,31 @@
+[package]
+name = "twome"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+
+[features]
+x11 = ["gpui_platform/x11"]
+
+[dependencies]
+anyhow = "1"
+dirs = "6"
+ely-core = "=0.2.0"
+ely-documents = "=0.1.1"
+gpui = { package = "gpui-pre", version = "=0.3.10", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.10", features = ["font-kit", "wayland"] }
+percent-encoding = "2"
+pulldown-cmark = { version = "0.13", default-features = false }
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+toml = "0.9"
+toml_edit = "0.25"
+walkdir = "2"
+
+[profile.dev]
+debug = 0
+
+[dev-dependencies]
+ely-core = { version = "=0.2.0", features = ["test-support"] }
+gpui = { package = "gpui-pre", version = "=0.3.10", default-features = false, features = ["test-support", "leak-detection"] }

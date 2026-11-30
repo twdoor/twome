@@ -1,0 +1,26 @@
+# Paths are relative to this file. Later layers override earlier ones.
+[include.optional]
+files = ["theme.toml"]
+
+[appearance]
+mode = "dark"
+
+[appearance.typography]
+writing_font = "DejaVu Serif"
+writing_size = 17.0
+line_height = 29.0
+
+[appearance.layout]
+sidebar_width = 224.0
+writing_width = 710.0
+
+[appearance.colors]
+background = "#17181e"
+sidebar = "#1c1e26"
+surface = "#20222a"
+text_primary = "#e6e4df"
+text_muted = "#a5a4ad"
+accent_primary = "#d7b885"
+accent_text = "#241c10"
+border = "#343641"
+error = "#f19898"

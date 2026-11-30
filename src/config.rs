@@ -1,0 +1,456 @@
+use std::{
+    fs,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+
+use anyhow::{Context, Result, ensure};
+use ely_core::theme::{Mode, Palette, Theme};
+use gpui::{App, Hsla, rgb};
+use serde::{Deserialize, Serialize};
+use toml::{Table, Value};
+
+const DEFAULT: &str = include_str!("../config/config.toml");
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Appearance {
+    mode: ColorMode,
+    pub typography: Typography,
+    pub layout: Layout,
+    colors: Colors,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(rename_all = "lowercase")]
+enum ColorMode {
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Typography {
+    pub writing_font: String,
+    pub writing_size: f32,
+    pub line_height: f32,
+}
+
+impl Typography {
+    fn writing_family(&self, cx: &App) -> gpui::SharedString {
+        let fonts = cx.text_system().all_font_names();
+        if fonts.is_empty() || fonts.iter().any(|name| name == &self.writing_font) {
+            return self.writing_font.clone().into();
+        }
+        for fallback in ["Inter", "DejaVu Serif"] {
+            if fonts.iter().any(|name| name == fallback) {
+                return fallback.to_owned().into();
+            }
+        }
+        gpui::Font::default().family
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct Layout {
+    pub sidebar_width: f32,
+    pub writing_width: f32,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+struct Colors {
+    background: HexColor,
+    sidebar: HexColor,
+    surface: HexColor,
+    text_primary: HexColor,
+    text_muted: HexColor,
+    accent_primary: HexColor,
+    accent_text: HexColor,
+    border: HexColor,
+    error: HexColor,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
+#[serde(try_from = "String")]
+struct HexColor(u32);
+
+impl TryFrom<String> for HexColor {
+    type Error = anyhow::Error;
+
+    fn try_from(value: String) -> Result<Self> {
+        let hex = value
+            .strip_prefix('#')
+            .context("Expected a #rrggbb color")?;
+        ensure!(
+            hex.len() == 6 && hex.bytes().all(|digit| digit.is_ascii_hexdigit()),
+            "Expected a #rrggbb color, got {value}"
+        );
+        Ok(Self(u32::from_str_radix(hex, 16)?))
+    }
+}
+
+impl From<HexColor> for Hsla {
+    fn from(value: HexColor) -> Self {
+        rgb(value.0).into()
+    }
+}
+
+impl Appearance {
+    pub fn defaults() -> Self {
+        let table: Table = toml::from_str(DEFAULT).expect("embedded config is valid");
+        table["appearance"]
+            .clone()
+            .try_into()
+            .expect("embedded appearance is valid")
+    }
+
+    pub fn load(directory: &Path) -> Result<Self> {
+        let path = directory.join("config.toml");
+        let mut merged: Table = toml::from_str(DEFAULT)?;
+        merged.remove("include");
+        if let Some(config) = read_toml(&path, true)? {
+            add_layer(&mut merged, &path, config, &mut Vec::new())?;
+        } else {
+            let theme = directory.join("theme.toml");
+            if let Some(layer) = read_toml(&theme, true)? {
+                add_layer(&mut merged, &theme, layer, &mut Vec::new())?;
+            }
+        }
+        let appearance: Self = merged
+            .remove("appearance")
+            .context("Missing [appearance]")?
+            .try_into()?;
+        let typography = &appearance.typography;
+        let layout = &appearance.layout;
+        ensure!(
+            (12.0..=32.0).contains(&typography.writing_size),
+            "writing_size must be between 12 and 32"
+        );
+        ensure!(
+            (typography.writing_size..=56.0).contains(&typography.line_height),
+            "line_height must be at least writing_size and at most 56"
+        );
+        ensure!(
+            (160.0..=350.0).contains(&layout.sidebar_width),
+            "sidebar_width must be between 160 and 350"
+        );
+        ensure!(
+            (340.0..=1100.0).contains(&layout.writing_width),
+            "writing_width must be between 340 and 1100"
+        );
+        Ok(appearance)
+    }
+
+    pub fn apply(&self, cx: &mut App) {
+        let (mode, mut palette) = match self.mode {
+            ColorMode::Light => (Mode::Light, Palette::light(false)),
+            ColorMode::Dark => (Mode::Dark, Palette::dark(false)),
+        };
+        let colors = &self.colors;
+        palette.bg = colors.background.into();
+        palette.surface = colors.surface.into();
+        palette.overlay = palette.surface;
+        palette.sunken = colors.sidebar.into();
+        palette.fg = colors.text_primary.into();
+        palette.tooltip_bg = palette.overlay;
+        palette.tooltip_fg = palette.fg;
+        palette.fg_muted = colors.text_muted.into();
+        palette.fg_subtle = palette.fg_muted;
+        palette.accent = colors.accent_primary.into();
+        palette.accent_hover = palette.accent;
+        palette.link = palette.accent;
+        palette.focus = palette.accent;
+        palette.selection = palette.accent.opacity(0.22);
+        palette.hover = palette.accent.opacity(0.09);
+        palette.active = palette.accent.opacity(0.15);
+        palette.on_accent = colors.accent_text.into();
+        palette.border = colors.border.into();
+        palette.border_strong = palette.border;
+        palette.danger = colors.error.into();
+        let font_family = self.typography.writing_family(cx);
+        Theme::set_mode_now(mode, cx);
+        Theme::update(cx, |theme| {
+            theme.colors = palette;
+            theme.font_family = font_family;
+            theme.reduced_motion = true;
+        });
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Includes {
+    files: Vec<PathBuf>,
+    optional: OptionalIncludes,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct OptionalIncludes {
+    files: Vec<PathBuf>,
+}
+
+fn add_layer(
+    base: &mut Table,
+    path: &Path,
+    mut layer: Table,
+    stack: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let real_path = path
+        .canonicalize()
+        .with_context(|| format!("Resolve {}", path.display()))?;
+    ensure!(
+        stack.len() < 16 && !stack.contains(&real_path),
+        "Config include cycle or nesting limit at {}",
+        path.display()
+    );
+    stack.push(real_path);
+    let includes = layer
+        .remove("include")
+        .map(Value::try_into::<Includes>)
+        .transpose()?
+        .unwrap_or_default();
+    merge(base, layer);
+    let parent = path.parent().context("Missing config directory")?;
+    for (paths, optional) in [(includes.files, false), (includes.optional.files, true)] {
+        for include in paths {
+            let include = parent.join(include);
+            if let Some(layer) = read_toml(&include, optional)? {
+                add_layer(base, &include, layer, stack)?;
+            }
+        }
+    }
+    stack.pop();
+    Ok(())
+}
+
+fn merge(base: &mut Table, layer: Table) {
+    for (key, value) in layer {
+        match (base.get_mut(&key), value) {
+            (Some(Value::Table(base)), Value::Table(layer)) => merge(base, layer),
+            (_, value) => {
+                base.insert(key, value);
+            }
+        }
+    }
+}
+
+fn read_toml(path: &Path, optional: bool) -> Result<Option<Table>> {
+    match fs::read_to_string(path) {
+        Ok(content) => Ok(Some(
+            toml::from_str(&content).with_context(|| format!("Parse {}", path.display()))?,
+        )),
+        Err(error) if optional && error.kind() == ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("Read {}", path.display())),
+    }
+}
+
+pub fn directory() -> PathBuf {
+    dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("twome")
+}
+
+const LEGACY_DEFAULT: &str = r##"# Paths are relative to this file. Later layers override earlier ones.
+[include.optional]
+files = ["theme.toml"]
+
+[appearance]
+mode = "light"
+
+[appearance.typography]
+writing_font = "DejaVu Serif"
+writing_size = 17.0
+line_height = 29.0
+
+[appearance.layout]
+sidebar_width = 236.0
+inspector_width = 226.0
+writing_width = 710.0
+
+[appearance.colors]
+background = "#fbf8f0"
+sidebar = "#f2ede1"
+surface = "#fffdf8"
+text_primary = "#292b25"
+text_muted = "#64675a"
+accent_primary = "#476653"
+accent_text = "#ffffff"
+border = "#ddd7c9"
+error = "#a13b3d"
+"##;
+
+pub fn initialize(directory: &Path) -> Result<()> {
+    fs::create_dir_all(directory)?;
+    let path = directory.join("config.toml");
+    match fs::read_to_string(&path) {
+        Ok(content) if content == LEGACY_DEFAULT => write_toml(directory, &path, DEFAULT, true)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            write_toml(directory, &path, DEFAULT, false)?
+        }
+        Err(error) => return Err(error.into()),
+    }
+    Ok(())
+}
+
+#[derive(Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Session {
+    pub vaults: Vec<VaultHistory>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    vault: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    document: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct VaultHistory {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub recent: Vec<PathBuf>,
+}
+
+impl Session {
+    pub fn load(directory: &Path) -> Result<Self> {
+        let path = directory.join("session.toml");
+        let mut session = read_toml(&path, true)?
+            .map(Table::try_into::<Self>)
+            .transpose()?
+            .unwrap_or_default();
+        if let Some(path) = session.vault.take() {
+            let document = session.document.take();
+            session.visit(path, document);
+        }
+        Ok(session)
+    }
+
+    pub fn visit(&mut self, path: PathBuf, document: Option<PathBuf>) {
+        let mut history = self
+            .vaults
+            .iter()
+            .position(|vault| vault.path == path)
+            .map_or_else(
+                || VaultHistory {
+                    path: path.clone(),
+                    recent: Vec::new(),
+                },
+                |index| self.vaults.remove(index),
+            );
+        if let Some(document) = document {
+            history.recent.retain(|entry| entry != &document);
+            history.recent.insert(0, document);
+            history.recent.truncate(20);
+        }
+        self.vaults.insert(0, history);
+    }
+
+    pub fn save(&self, directory: &Path) -> Result<()> {
+        write_toml(
+            directory,
+            &directory.join("session.toml"),
+            &toml::to_string(self)?,
+            true,
+        )
+    }
+}
+
+fn write_toml(directory: &Path, path: &Path, content: &str, replace: bool) -> Result<()> {
+    let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
+    temporary.write_all(content.as_bytes())?;
+    if replace {
+        temporary.persist(path)?;
+    } else {
+        match temporary.persist_noclobber(path) {
+            Ok(_) => {}
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+pub fn write_preference(
+    directory: &Path,
+    preset: Option<bool>,
+    size: Option<f32>,
+    width: Option<f32>,
+) -> Result<()> {
+    let path = directory.join("config.toml");
+    let mut document: toml_edit::DocumentMut = fs::read_to_string(&path)?.parse()?;
+    if let Some(dark) = preset {
+        let scheme: toml_edit::DocumentMut = if dark { DEFAULT } else { LEGACY_DEFAULT }.parse()?;
+        document["appearance"]["mode"] = scheme["appearance"]["mode"].clone();
+        document["appearance"]["colors"] = scheme["appearance"]["colors"].clone();
+    }
+    if let Some(size) = size {
+        document["appearance"]["typography"]["writing_size"] = toml_edit::value(f64::from(size));
+        document["appearance"]["typography"]["line_height"] =
+            toml_edit::value(f64::from((size * 1.7).round()));
+    }
+    if let Some(width) = width {
+        document["appearance"]["layout"]["writing_width"] = toml_edit::value(f64::from(width));
+    }
+    write_toml(directory, &path, &document.to_string(), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_preserve_comments_and_included_palette() {
+        let root = tempfile::tempdir().unwrap();
+        initialize(root.path()).unwrap();
+        fs::write(
+            root.path().join("theme.toml"),
+            "[appearance.colors]\nbackground = \"#281d36\"\n",
+        )
+        .unwrap();
+        write_preference(root.path(), Some(false), Some(19.), Some(680.)).unwrap();
+        let source = fs::read_to_string(root.path().join("config.toml")).unwrap();
+        assert!(source.contains("# Paths are relative"));
+        let theme = Appearance::load(root.path()).unwrap();
+        assert_eq!(theme.mode, ColorMode::Light);
+        assert_eq!(theme.colors.background, HexColor(0x281d36));
+        assert_eq!(theme.typography.writing_size, 19.);
+        assert_eq!(theme.layout.writing_width, 680.);
+    }
+
+    #[test]
+    fn old_default_migrates_to_dark_and_custom_light_stays() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config.toml");
+        fs::write(&file, LEGACY_DEFAULT).unwrap();
+        initialize(directory.path()).unwrap();
+        assert_eq!(
+            Appearance::load(directory.path()).unwrap().mode,
+            ColorMode::Dark
+        );
+
+        let custom = LEGACY_DEFAULT.replace("writing_size = 17.0", "writing_size = 19.0");
+        fs::write(&file, &custom).unwrap();
+        initialize(directory.path()).unwrap();
+        assert_eq!(fs::read_to_string(&file).unwrap(), custom);
+        assert_eq!(
+            Appearance::load(directory.path()).unwrap().mode,
+            ColorMode::Light
+        );
+    }
+
+    #[test]
+    fn generated_theme_overrides_only_its_keys_and_can_disappear() {
+        let directory = tempfile::tempdir().unwrap();
+        initialize(directory.path()).unwrap();
+        let original = Appearance::load(directory.path()).unwrap();
+        let theme = directory.path().join("theme.toml");
+        fs::write(&theme, "[appearance.colors]\nbackground = \"#181b21\"\n").unwrap();
+        let updated = Appearance::load(directory.path()).unwrap();
+        assert_eq!(updated.colors.background, HexColor(0x181b21));
+        assert_eq!(
+            updated.colors.accent_primary,
+            original.colors.accent_primary
+        );
+        assert_eq!(updated.typography, original.typography);
+        fs::remove_file(theme).unwrap();
+        assert_eq!(Appearance::load(directory.path()).unwrap(), original);
+    }
+}

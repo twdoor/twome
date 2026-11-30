@@ -1,0 +1,2581 @@
+use std::{
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    fs,
+    io::{ErrorKind, Write},
+    ops::Range,
+    path::{Component, Path, PathBuf},
+    sync::LazyLock,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use percent_encoding::{
+    AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode,
+};
+use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
+use regex::{Regex, RegexBuilder};
+use walkdir::WalkDir;
+
+use crate::outline::Outline;
+
+const TEXT_TITLE: &str = "<!-- twome: title ";
+const TITLE_ESCAPES: &AsciiSet = &CONTROLS.add(b'%').add(b'<').add(b'>');
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Text,
+    Manuscript,
+    Outline,
+    Wiki,
+}
+
+impl Kind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Text => "Text",
+            Self::Manuscript => "Manuscript",
+            Self::Outline => "Outline",
+            Self::Wiki => "Wiki entry",
+        }
+    }
+
+    pub fn folder(self) -> &'static str {
+        match self {
+            Self::Text => "Texts",
+            Self::Manuscript => "Manuscripts",
+            Self::Outline => "Outlines",
+            Self::Wiki => "Wiki",
+        }
+    }
+
+    fn template(self, title: &str) -> String {
+        match self {
+            Self::Text => format!("# {title}\n\n"),
+            Self::Manuscript => {
+                format!("# {title}\n\n<!-- twome: manuscript -->\n\noutline =\n")
+            }
+            Self::Outline => format!("# {title}\n\n<!-- twome: outline -->\n\n"),
+            Self::Wiki => {
+                format!("# {title}\n\n<!-- twome: wiki -->\n\n*Also known as:*\n\n## Overview\n\n")
+            }
+        }
+    }
+
+    fn detect(path: &Path, text: &str) -> Self {
+        if path.parent().and_then(wiki_root).is_some() {
+            return Self::Wiki;
+        }
+        let text = &text[text_title_end(text)..];
+        for line in text.lines().take(12).map(str::trim) {
+            match line {
+                "<!-- twome: manuscript -->" => return Self::Manuscript,
+                "<!-- twome: outline -->" => return Self::Outline,
+                "<!-- twome: wiki -->" => return Self::Wiki,
+                _ => {}
+            }
+        }
+
+        if path.starts_with("Texts") {
+            return Self::Text;
+        }
+
+        let stem = path
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_lowercase();
+        if outline_field(text).is_some()
+            || ((path.starts_with("Manuscripts")
+                || stem == "manuscript"
+                || stem.ends_with(" manuscript"))
+                && section(text, "Chapters").is_some())
+        {
+            return Self::Manuscript;
+        }
+        if path.starts_with("Outlines")
+            || stem == "outline"
+            || stem.ends_with(" outline")
+            || stem.starts_with("outline_")
+        {
+            return Self::Outline;
+        }
+        Self::Text
+    }
+}
+
+#[derive(Debug)]
+pub struct Entry {
+    pub title: String,
+    pub kind: Kind,
+    pub text: String,
+    links: Vec<Link>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Link {
+    pub span: Range<usize>,
+    pub target: String,
+    pub label: String,
+    pub wiki: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Mention {
+    pub span: Range<usize>,
+    pub target: PathBuf,
+    pub label: String,
+}
+
+#[derive(Debug)]
+pub struct Chapter {
+    pub title: String,
+    pub path: Option<PathBuf>,
+    line: Range<usize>,
+}
+
+pub struct ChapterCreation {
+    pub path: PathBuf,
+    text: String,
+    changes: Vec<ChapterChange>,
+}
+
+pub struct ChapterRemoval {
+    changes: Vec<ChapterChange>,
+}
+
+impl ChapterRemoval {
+    pub fn touches(&self, path: &Path) -> bool {
+        self.changes.iter().any(|change| change.path == path)
+    }
+}
+
+pub enum OpenedChapter {
+    Linked(PathBuf),
+    Created(ChapterCreation),
+}
+
+struct ChapterChange {
+    path: PathBuf,
+    before: String,
+    after: String,
+}
+
+impl ChapterCreation {
+    pub fn touches(&self, path: &Path) -> bool {
+        self.path == path || self.changes.iter().any(|change| change.path == path)
+    }
+
+    pub fn restore_selection(&mut self, at: usize, text: &str) {
+        // Splits record the source chapter first.
+        self.changes[0].before.insert_str(at, text);
+    }
+}
+
+pub enum NextChapter {
+    Linked {
+        path: PathBuf,
+        title: String,
+    },
+    Planned {
+        outline: PathBuf,
+        row: usize,
+        title: String,
+    },
+}
+
+impl NextChapter {
+    pub fn title(&self) -> &str {
+        match self {
+            Self::Linked { title, .. } | Self::Planned { title, .. } => title,
+        }
+    }
+}
+
+struct ExportBook {
+    sources: Vec<PathBuf>,
+    outline: Option<PathBuf>,
+}
+
+const WIKI_CATEGORY_FILE: &str = ".twome-category.toml";
+
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+#[serde(default)]
+pub struct WikiCategory {
+    pub description: String,
+    pub facts: Vec<String>,
+}
+
+pub struct WikiFact<'a> {
+    pub name: &'a str,
+    pub value: &'a str,
+    span: Range<usize>,
+}
+
+pub struct Vault {
+    pub root: PathBuf,
+    pub entries: BTreeMap<PathBuf, Entry>,
+    pub skipped: usize,
+    exports: HashMap<PathBuf, ExportBook>,
+    pub exported_copies: HashSet<PathBuf>,
+    pub wiki_folders: BTreeSet<PathBuf>,
+    wiki_categories: BTreeMap<PathBuf, (WikiCategory, String)>,
+    wiki_names: HashMap<String, Vec<PathBuf>>,
+    wiki_pattern: Option<Regex>,
+}
+
+impl Vault {
+    pub fn open(path: &Path) -> Result<Self> {
+        let root = path
+            .canonicalize()
+            .with_context(|| format!("Open {}", path.display()))?;
+        ensure!(root.is_dir(), "{} is not a folder", root.display());
+
+        let mut vault = Self {
+            root,
+            entries: BTreeMap::new(),
+            skipped: 0,
+            wiki_folders: BTreeSet::new(),
+            wiki_categories: BTreeMap::new(),
+            exports: HashMap::new(),
+            exported_copies: HashSet::new(),
+            wiki_names: HashMap::new(),
+            wiki_pattern: None,
+        };
+        for item in WalkDir::new(&vault.root).into_iter().filter_entry(|item| {
+            item.depth() == 0 || !item.file_name().to_string_lossy().starts_with('.')
+        }) {
+            let Ok(item) = item else {
+                vault.skipped += 1;
+                continue;
+            };
+            let relative = item.path().strip_prefix(&vault.root)?.to_owned();
+            if item.file_type().is_dir() && wiki_root(&relative).is_some() {
+                let metadata = item.path().join(WIKI_CATEGORY_FILE);
+                match fs::symlink_metadata(&metadata) {
+                    Ok(info) if info.is_file() => {
+                        match fs::read_to_string(&metadata).ok().and_then(|raw| {
+                            let category = toml::from_str(&raw).ok()?;
+                            Some((category, raw))
+                        }) {
+                            Some(category) => {
+                                vault.wiki_categories.insert(relative.clone(), category);
+                            }
+                            None => vault.skipped += 1,
+                        }
+                    }
+                    Ok(_) => vault.skipped += 1,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {}
+                    Err(_) => vault.skipped += 1,
+                }
+                vault.wiki_folders.insert(relative);
+                continue;
+            }
+            if !item.file_type().is_file() || !is_markdown(item.path()) {
+                continue;
+            }
+            match fs::read_to_string(item.path()) {
+                Ok(text) => vault.index_entry(relative, text),
+                Err(_) => vault.skipped += 1,
+            }
+        }
+        vault.index_wiki();
+        vault.index_exports();
+        Ok(vault)
+    }
+
+    fn index_exports(&mut self) {
+        let mut exports = Vec::new();
+        for (path, entry) in &self.entries {
+            let Some(folder) = path.parent() else {
+                continue;
+            };
+            if !matches!(entry.kind, Kind::Text | Kind::Manuscript)
+                || folder.file_name() != path.file_stem()
+            {
+                continue;
+            }
+            let mut copies = Vec::new();
+            let mut sources = Vec::new();
+            let mut combined = Vec::new();
+            for (copy, content) in self
+                .entries
+                .iter()
+                .filter(|(file, _)| file.parent() == Some(folder))
+            {
+                let title = file_title(copy);
+                let Some((number, title)) = title.split_once(' ') else {
+                    continue;
+                };
+                let Ok(number) = number.parse::<usize>() else {
+                    continue;
+                };
+                copies.push((number, copy.clone(), title.to_owned(), &content.text));
+            }
+            copies.sort_by_key(|(number, _, _, _)| *number);
+            for (_, _, title, body) in &copies {
+                let mut matches = self.entries.iter().filter(|(other, original)| {
+                    other.parent() != Some(folder)
+                        && original.kind == Kind::Text
+                        && file_title(other) == *title
+                });
+                let Some((original, _)) = matches.next() else {
+                    break;
+                };
+                if matches.next().is_some() {
+                    break;
+                }
+                sources.push(original.clone());
+                combined.push(format!("# {title}\n\n{}", body.trim()));
+            }
+            if sources.is_empty() || sources.len() != copies.len() {
+                continue;
+            }
+            if entry.kind == Kind::Manuscript && entry.text.contains("<!-- twome: byok export -->")
+            {
+                exports.push((
+                    path.clone(),
+                    None,
+                    copies
+                        .into_iter()
+                        .map(|(_, copy, _, _)| copy)
+                        .collect::<Vec<_>>(),
+                ));
+                continue;
+            }
+            if entry.text[text_title_end(&entry.text)..].trim() != combined.join("\n\n") {
+                continue;
+            }
+            let mut outlines = self.entries.iter().filter(|(outline, e)| {
+                e.kind == Kind::Outline && {
+                    let links = self.outline_chapters(outline);
+                    sources.iter().all(|source| links.contains(source))
+                }
+            });
+            let outline = outlines
+                .next()
+                .map(|(path, _)| path.clone())
+                .filter(|_| outlines.next().is_none());
+            exports.push((
+                path.clone(),
+                Some(ExportBook { sources, outline }),
+                copies
+                    .into_iter()
+                    .map(|(_, copy, _, _)| copy)
+                    .collect::<Vec<_>>(),
+            ));
+        }
+        for (path, book, copies) in exports {
+            self.entries.get_mut(&path).unwrap().kind = Kind::Manuscript;
+            if let Some(book) = book {
+                self.exports.insert(path, book);
+            }
+            self.exported_copies.extend(copies);
+        }
+    }
+
+    pub fn is_export(&self, path: &Path) -> bool {
+        self.exports.contains_key(path)
+    }
+
+    pub fn convert_export(&mut self, path: &Path) -> Result<()> {
+        let export = self
+            .exports
+            .get(path)
+            .context("This manuscript is already linked")?;
+        let mut text = Kind::Manuscript
+            .template(&self.entries[path].title)
+            .replace(
+                "<!-- twome: manuscript -->",
+                "<!-- twome: manuscript -->\n<!-- twome: byok export -->",
+            );
+        if let Some(outline) = &export.outline {
+            let link = self.wikilink(path, outline)?;
+            set_outline_field(&mut text, &link);
+        }
+        for chapter in self
+            .chapters(path)
+            .into_iter()
+            .filter_map(|chapter| chapter.path)
+        {
+            self.append_manuscript_link(path, &mut text, &chapter)?;
+        }
+        if let Some(title) = text_title(&self.entries[path].text) {
+            text = with_document_title(&text, &title);
+        }
+        self.save(path, text)?;
+        self.exports.remove(path);
+        Ok(())
+    }
+
+    fn index_entry(&mut self, path: PathBuf, text: String) {
+        let kind = if self.is_export(&path) {
+            Kind::Manuscript
+        } else {
+            Kind::detect(&path, &text)
+        };
+        let title = text_title(&text)
+            .or_else(|| (kind == Kind::Wiki).then(|| wiki_title(&text)).flatten())
+            .unwrap_or_else(|| file_title(&path));
+        let links = if kind == Kind::Outline {
+            explicit_links(&text)
+        } else {
+            written_links(&text)
+        };
+        self.entries.insert(
+            path,
+            Entry {
+                title,
+                kind,
+                text,
+                links,
+            },
+        );
+    }
+
+    fn index_wiki(&mut self) {
+        let mut names = HashMap::<String, Vec<PathBuf>>::new();
+        for (path, entry) in &self.entries {
+            if entry.kind != Kind::Wiki {
+                continue;
+            }
+            for name in std::iter::once(entry.title.clone())
+                .chain(std::iter::once(file_title(path)))
+                .chain(wiki_title(&entry.text))
+                .chain(wiki_aliases(&entry.text))
+            {
+                let candidates = names.entry(name.to_lowercase()).or_default();
+                if candidates.last() != Some(path) {
+                    candidates.push(path.clone());
+                }
+            }
+        }
+
+        self.wiki_names = names;
+        let mut names: Vec<_> = self.wiki_names.keys().collect();
+        names.sort_by(|a, b| {
+            b.chars()
+                .count()
+                .cmp(&a.chars().count())
+                .then_with(|| a.cmp(b))
+        });
+        self.wiki_pattern = if names.is_empty() {
+            None
+        } else {
+            let pattern = names
+                .into_iter()
+                .map(|name| regex::escape(name))
+                .collect::<Vec<_>>()
+                .join("|");
+            RegexBuilder::new(&pattern)
+                .case_insensitive(true)
+                .size_limit(32 << 20)
+                .build()
+                .ok()
+        };
+    }
+
+    fn match_wiki_name(&self, from: &Path, name: &str) -> Option<&PathBuf> {
+        let candidates = self.wiki_names.get(&name.to_lowercase())?;
+        if let Some(root) = from.parent().and_then(wiki_root) {
+            let mut local = candidates.iter().filter(|path| path.starts_with(&root));
+            if let Some(first) = local.next() {
+                return local.next().is_none().then_some(first);
+            }
+        }
+        (candidates.len() == 1).then(|| &candidates[0])
+    }
+
+    pub fn resolve(&self, from: &Path, target: &str, wiki: bool) -> Option<PathBuf> {
+        let target = target.split_once('#').map_or(target, |(path, _)| path);
+        if target.is_empty() || (!wiki && target.contains(':')) {
+            return None;
+        }
+        let decoded;
+        let target = if wiki {
+            target
+        } else {
+            decoded = percent_decode_str(target).decode_utf8().ok()?;
+            &decoded
+        };
+
+        let from_folder = from.parent().unwrap_or(Path::new(""));
+        let target = Path::new(target);
+        for base in [from_folder, Path::new("")] {
+            let Some(path) = normalized_join(base, target) else {
+                continue;
+            };
+            if self.entries.contains_key(&path) {
+                return Some(path);
+            }
+            let with_md = append_md(&path);
+            if wiki && self.entries.contains_key(&with_md) {
+                return Some(with_md);
+            }
+        }
+        if !wiki || target.components().count() != 1 {
+            return None;
+        }
+        let name = target.to_str()?.trim();
+        if let Some(root) = wiki_root(from_folder)
+            && let Some(candidate) = self.match_wiki_name(from, name)
+            && candidate.starts_with(root)
+        {
+            return Some(candidate.clone());
+        }
+        let lowered = name.to_lowercase();
+        let mut files = self.entries.iter().filter(|(path, entry)| {
+            (entry.kind != Kind::Text && entry.title.to_lowercase() == lowered)
+                || file_title(path).to_lowercase() == lowered
+        });
+        match (files.next(), files.next()) {
+            (Some((path, _)), None) => Some(path.clone()),
+            (None, _) => self.match_wiki_name(from, name).cloned(),
+            _ => None,
+        }
+    }
+
+    fn resolve_link(&self, from: &Path, link: &Link) -> Option<PathBuf> {
+        if !link.wiki && link.target.starts_with("#wiki-") {
+            self.resolve(from, &link.label, true)
+                .filter(|target| self.entries[target].kind == Kind::Wiki)
+        } else {
+            self.resolve(from, &link.target, link.wiki)
+        }
+    }
+
+    pub fn wiki_link_between(&self, from: &Path, to: &Path) -> Result<String> {
+        if self
+            .entries
+            .get(to)
+            .is_some_and(|entry| entry.kind == Kind::Wiki)
+        {
+            self.wikilink(from, to)
+        } else {
+            self.link_between(from, to)
+        }
+    }
+
+    pub fn wikilink(&self, from: &Path, to: &Path) -> Result<String> {
+        let entry = self.entries.get(to).context("The linked file is missing")?;
+        if text_title_line(&entry.text).is_none()
+            && self.resolve(from, &entry.title, true).as_deref() == Some(to)
+            && !entry.title.contains(['[', ']', '|', '#'])
+        {
+            return Ok(format!("[[{}]]", entry.title));
+        }
+        Ok(full_wikilink(from, to, &entry.title))
+    }
+
+    pub fn rename_document(&mut self, path: &Path, title: &str) -> Result<()> {
+        let entry = self.entries.get(path).context("The document is missing")?;
+        let title = title.trim();
+        ensure!(
+            !title.is_empty() && !title.chars().any(char::is_control),
+            "Enter a title on one line"
+        );
+        let text = with_document_title(&entry.text, title);
+        if entry.kind != Kind::Text {
+            return self.save(path, text);
+        }
+        let mut changes = vec![self.chapter_change(path, text)];
+        for (document, entry) in &self.entries {
+            let mut updated = entry.text.clone();
+            match entry.kind {
+                Kind::Outline => {
+                    let structure = Outline::read(self, document);
+                    for (row, item) in structure.rows.iter().enumerate().rev() {
+                        if item.chapters.first().is_some_and(|chapter| chapter == path) {
+                            updated = structure.rename(&updated, row, title)?;
+                        }
+                    }
+                }
+                Kind::Manuscript if !self.is_export(document) => {
+                    for chapter in self.explicit_chapters(document).into_iter().rev() {
+                        if chapter.path.as_deref() == Some(path)
+                            && let Some(link) = written_links(&entry.text[chapter.line.clone()])
+                                .into_iter()
+                                .next()
+                        {
+                            let start = chapter.line.start;
+                            updated.replace_range(
+                                start + link.span.start..start + link.span.end,
+                                &full_wikilink(document, path, title),
+                            );
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            if updated != entry.text {
+                changes.push(self.chapter_change(document, updated));
+            }
+        }
+        self.save_chapter_changes(&changes)
+    }
+
+    pub fn normalize_wiki_links(&self, from: &Path, text: &str) -> String {
+        let mut normalized = text.to_owned();
+        for link in written_links(text)
+            .into_iter()
+            .rev()
+            .filter(|link| link.target.starts_with("#wiki-"))
+        {
+            if let Some(path) = self.resolve_link(from, &link)
+                && let Ok(replacement) = self.wiki_link_between(from, &path)
+            {
+                normalized.replace_range(link.span, &replacement);
+            }
+        }
+        normalized
+    }
+
+    pub fn relations(&self, path: &Path, relation: usize) -> Vec<PathBuf> {
+        if relation == 2 {
+            let mut seen = HashSet::new();
+            return self.entries[path]
+                .links
+                .iter()
+                .filter_map(|link| self.resolve_link(path, link))
+                .filter(|target| target != path && seen.insert(target.clone()))
+                .collect();
+        }
+        self.entries
+            .iter()
+            .filter(|(from, _)| {
+                *from != path && !self.exported_copies.contains(*from) && !self.is_export(from)
+            })
+            .filter_map(|(from, entry)| {
+                let matches = if relation == 0 {
+                    entry
+                        .links
+                        .iter()
+                        .any(|link| self.resolve_link(from, link).as_deref() == Some(path))
+                } else {
+                    self.mentions(from, &entry.text).iter().any(|mention| {
+                        mention.target == path
+                            && !entry.text[mention.span.clone()].starts_with(['[', '→'])
+                    })
+                };
+                matches.then(|| from.clone())
+            })
+            .collect()
+    }
+
+    pub fn mentions(&self, from: &Path, text: &str) -> Vec<Mention> {
+        let mut mentions = Vec::new();
+        let mut omitted = 0usize;
+        let mut explicit = None;
+        for (event, span) in markdown(text) {
+            match event {
+                Event::Start(Tag::Link {
+                    link_type: LinkType::WikiLink { .. },
+                    dest_url,
+                    ..
+                }) if omitted == 0 => {
+                    explicit = self.resolve(from, &dest_url, true).map(|target| Mention {
+                        label: wiki_label(&text[span.clone()]).to_owned(),
+                        span,
+                        target,
+                    });
+                    omitted += 1;
+                }
+                Event::Start(
+                    Tag::Link { .. } | Tag::Image { .. } | Tag::CodeBlock(_) | Tag::HtmlBlock,
+                ) => omitted += 1,
+                Event::End(
+                    TagEnd::Link | TagEnd::Image | TagEnd::CodeBlock | TagEnd::HtmlBlock,
+                ) => {
+                    omitted = omitted.saturating_sub(1);
+                    if omitted == 0 {
+                        mentions.extend(explicit.take());
+                    }
+                }
+                Event::Text(_) if omitted == 0 => {
+                    let Some(pattern) = &self.wiki_pattern else {
+                        continue;
+                    };
+                    let segment = &text[span.clone()];
+                    for found in pattern.find_iter(segment) {
+                        let left = text[..span.start + found.start()].chars().next_back();
+                        let right = text[span.start + found.end()..].chars().next();
+                        if left.is_some_and(word_char) || right.is_some_and(word_char) {
+                            continue;
+                        }
+                        if let Some(target) = self.match_wiki_name(from, found.as_str())
+                            && target != from
+                        {
+                            mentions.push(Mention {
+                                span: span.start + found.start()..span.start + found.end(),
+                                target: target.clone(),
+                                label: found.as_str().to_owned(),
+                            });
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // BYOK exports outline attachments as arrow-prefixed text.
+        if self
+            .entries
+            .get(from)
+            .is_some_and(|entry| entry.kind == Kind::Outline)
+        {
+            for link in legacy_outline_links(text) {
+                if let Some(target) = self.resolve(from, &link.target, true) {
+                    mentions.retain(|mention| !ranges_overlap(&mention.span, &link.span));
+                    mentions.push(Mention {
+                        span: link.span,
+                        target,
+                        label: link.label,
+                    });
+                }
+            }
+        }
+        mentions.sort_by_key(|mention| mention.span.start);
+        mentions
+    }
+
+    pub fn reading_markdown(&self, from: &Path, text: &str) -> String {
+        let mut rendered = self.normalize_wiki_links(from, text);
+        for mention in self.mentions(from, &rendered).into_iter().rev() {
+            let link = markdown_link(&mention.label, &internal_url(&mention.target));
+            rendered.replace_range(mention.span, &link);
+        }
+        rendered
+    }
+
+    pub fn chapters(&self, path: &Path) -> Vec<Chapter> {
+        let outline_path = self.outline(path);
+        let originals = if let Some(outline) = &outline_path {
+            self.outline_chapters(outline)
+        } else if let Some(export) = self.exports.get(path) {
+            export.sources.clone()
+        } else {
+            Vec::new()
+        };
+        let outline = outline_path
+            .as_ref()
+            .map(|path| (Outline::read(self, path), self.entries[path].text.as_str()));
+        let mut chapters: Vec<_> = originals
+            .iter()
+            .map(|path| Chapter {
+                title: text_title(&self.entries[path].text)
+                    .or_else(|| {
+                        outline
+                            .as_ref()
+                            .and_then(|(outline, source)| {
+                                let row = outline.chapter_row(path)?;
+                                // A row can own several drafts. Its title names the primary chapter.
+                                (outline.rows[row].chapters.first()? == path)
+                                    .then(|| outline.title(row, source))
+                            })
+                            .filter(|title| !title.is_empty())
+                    })
+                    .unwrap_or_else(|| self.entries[path].title.clone()),
+                path: Some(path.clone()),
+                line: 0..0,
+            })
+            .collect();
+        chapters.extend(self.explicit_chapters(path).into_iter().filter(|chapter| {
+            chapter
+                .path
+                .as_ref()
+                .is_none_or(|path| !originals.contains(path))
+        }));
+        chapters
+    }
+
+    pub fn next_chapter(&self, manuscript: &Path, current: &Path) -> Option<NextChapter> {
+        let chapters = self.chapters(manuscript);
+        let index = chapters
+            .iter()
+            .position(|chapter| chapter.path.as_deref() == Some(current))?;
+        let outline_path = chapters[index]
+            .line
+            .is_empty()
+            .then(|| self.outline(manuscript))
+            .flatten();
+        let mut following = chapters
+            .into_iter()
+            .skip(index + 1)
+            .filter_map(|chapter| Some((chapter.path?, chapter.title)));
+        if let Some(path) = outline_path {
+            let outline = Outline::read(self, &path);
+            if let Some(index) = outline.chapter_row(current) {
+                let current = &outline.rows[index];
+                // Older outlines may have multiple attached files on a single row.
+                let next = following.find(|(path, _)| !current.chapters.contains(path));
+                let end = next
+                    .as_ref()
+                    .and_then(|(path, _)| outline.chapter_row(path))
+                    .unwrap_or(outline.rows.len());
+                for row in index + 1..end {
+                    let candidate = &outline.rows[row];
+                    let has_children = outline
+                        .rows
+                        .get(row + 1)
+                        .is_some_and(|child| child.parent == Some(row));
+                    if candidate.depth == current.depth
+                        && candidate.chapters.is_empty()
+                        && !has_children
+                    {
+                        let title = outline.title(row, &self.entries[&path].text);
+                        if !title.is_empty() {
+                            return Some(NextChapter::Planned {
+                                outline: path,
+                                row,
+                                title,
+                            });
+                        }
+                    }
+                }
+                return next.map(|(path, title)| NextChapter::Linked { path, title });
+            }
+        }
+        following
+            .next()
+            .map(|(path, title)| NextChapter::Linked { path, title })
+    }
+
+    pub fn open_next_chapter(
+        &mut self,
+        manuscript: &Path,
+        current: &Path,
+    ) -> Result<Option<OpenedChapter>> {
+        match self.next_chapter(manuscript, current) {
+            None => Ok(None),
+            Some(NextChapter::Linked { path, .. }) => Ok(Some(OpenedChapter::Linked(path))),
+            Some(NextChapter::Planned {
+                outline,
+                row,
+                title,
+            }) => {
+                let stem = title.replace(['/', '\\'], " - ");
+                let stem = visible_path(&stem)
+                    .ok()
+                    .and_then(Path::to_str)
+                    .unwrap_or("Chapter");
+                let folder = current.parent().unwrap_or(Path::new(""));
+                let candidate = folder.join(format!("{stem}.md"));
+                let folder = if Kind::detect(&candidate, "") == Kind::Text {
+                    folder
+                } else {
+                    Path::new(Kind::Text.folder())
+                };
+                let wanted = folder.join(format!("{stem}.md"));
+                let path = if self.chapter_path_available(&wanted) {
+                    wanted
+                } else {
+                    (2..)
+                        .map(|n| folder.join(format!("{stem} - {n}.md")))
+                        .find(|path| self.chapter_path_available(path))
+                        .context("No free name for the chapter")?
+                };
+                let source = &self.entries[&outline].text;
+                let link = full_wikilink(&outline, &path, &title);
+                let updated = Outline::read(self, &outline).attach(source, row, &link)?;
+                let mut changes = vec![self.chapter_change(&outline, updated)];
+                if !self.is_export(manuscript) {
+                    changes.push(self.record_chapter_after(manuscript, current, &path, &title)?);
+                }
+                self.create_linked_chapter(&changes, &path, String::new())?;
+                Ok(Some(OpenedChapter::Created(ChapterCreation {
+                    path,
+                    text: String::new(),
+                    changes,
+                })))
+            }
+        }
+    }
+
+    fn explicit_chapters(&self, path: &Path) -> Vec<Chapter> {
+        let Some(entry) = self.entries.get(path) else {
+            return Vec::new();
+        };
+        let old_format = section(&entry.text, "Chapters");
+        let section = old_format.clone().unwrap_or(0..entry.text.len());
+        let mut offset = section.start;
+        let mut chapters = Vec::new();
+        for line in entry.text[section].split_inclusive('\n') {
+            let line_span = offset..offset + line.len();
+            offset = line_span.end;
+            if old_format.is_none() && chapter_list_prefix(line).is_none() {
+                continue;
+            }
+            if let Some(link) = written_links(line).into_iter().next() {
+                let target = self
+                    .resolve(path, &link.target, link.wiki)
+                    .filter(|target| self.entries[target].kind == Kind::Text);
+                chapters.push(Chapter {
+                    title: target
+                        .as_ref()
+                        .and_then(|path| text_title(&self.entries[path].text))
+                        .unwrap_or(link.label),
+                    path: target,
+                    line: line_span,
+                });
+            }
+        }
+        chapters
+    }
+
+    pub fn outline(&self, manuscript: &Path) -> Option<PathBuf> {
+        if let Some(export) = self.exports.get(manuscript) {
+            return export.outline.clone();
+        }
+        let entry = self.entries.get(manuscript)?;
+        let section = outline_field(&entry.text).or_else(|| section(&entry.text, "Outline"))?;
+        written_links(&entry.text[section])
+            .into_iter()
+            .find_map(|link| {
+                let path = self.resolve(manuscript, &link.target, link.wiki)?;
+                (self.entries[&path].kind == Kind::Outline).then_some(path)
+            })
+    }
+
+    pub fn outline_chapters(&self, path: &Path) -> Vec<PathBuf> {
+        let Some(entry) = self.entries.get(path) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        entry
+            .links
+            .iter()
+            .filter_map(|link| {
+                let target = self.resolve(path, &link.target, link.wiki)?;
+                (self.entries[&target].kind == Kind::Text && seen.insert(target.clone()))
+                    .then_some(target)
+            })
+            .collect()
+    }
+
+    pub fn backlinks(&self, path: &Path) -> Vec<PathBuf> {
+        self.entries
+            .iter()
+            .filter(|(from, _)| *from != path)
+            .filter_map(|(from, entry)| {
+                let explicit = entry
+                    .links
+                    .iter()
+                    .any(|link| self.resolve_link(from, link).as_deref() == Some(path));
+                let implicit = self.entries[path].kind == Kind::Wiki
+                    && self
+                        .mentions(from, &entry.text)
+                        .iter()
+                        .any(|mention| mention.target == path);
+                (explicit || implicit).then(|| from.clone())
+            })
+            .collect()
+    }
+
+    pub fn create(&mut self, kind: Kind, name: &str) -> Result<PathBuf> {
+        self.create_in(kind, Path::new(kind.folder()), name)
+    }
+
+    pub fn create_in(&mut self, kind: Kind, directory: &Path, name: &str) -> Result<PathBuf> {
+        let mut path = directory.join(visible_path(name)?);
+        if !is_markdown(&path) {
+            path = append_md(&path);
+        }
+        let mut text = kind.template(&file_title(&path));
+        if kind == Kind::Wiki
+            && let Some(category) = path.parent().and_then(|folder| self.wiki_category(folder))
+        {
+            let at = metadata_line(&text, "Also known as")
+                .map_or_else(|| wiki_prefix_end(&text), |(line, _)| line.end);
+            let facts: String = category
+                .facts
+                .iter()
+                .map(|name| format!("- **{name}** : \n"))
+                .collect();
+            if !facts.is_empty() {
+                text.insert_str(at, &format!("\n{facts}"));
+            }
+        }
+        self.create_file(&path, text)?;
+        if kind == Kind::Wiki {
+            self.wiki_folders.extend(
+                path.ancestors()
+                    .skip(1)
+                    .take_while(|folder| wiki_root(folder).is_some())
+                    .map(Path::to_owned),
+            );
+        }
+        Ok(path)
+    }
+
+    pub fn create_wiki(&mut self, name: &str) -> Result<PathBuf> {
+        self.create_wiki_directory(Path::new("Wikis"), name)
+    }
+
+    pub fn create_wiki_category(&mut self, parent: &Path, name: &str) -> Result<PathBuf> {
+        ensure!(
+            self.wiki_folders.contains(parent),
+            "This wiki category no longer exists"
+        );
+        self.create_wiki_directory(parent, name)
+    }
+
+    fn create_wiki_directory(&mut self, parent: &Path, name: &str) -> Result<PathBuf> {
+        let name = visible_path(name)?;
+        ensure!(name.components().count() == 1, "Enter one folder name");
+        let path = parent.join(name);
+        let absolute = self.safe_file(&path, true)?;
+        fs::create_dir(&absolute).with_context(|| format!("Create {}", absolute.display()))?;
+        self.wiki_folders.insert(path.clone());
+        Ok(path)
+    }
+
+    pub fn wikis(&self) -> impl Iterator<Item = &PathBuf> {
+        self.wiki_folders
+            .iter()
+            .filter(|path| wiki_root(path).as_ref() == Some(path))
+    }
+
+    pub fn aliases(&self, path: &Path) -> impl Iterator<Item = String> + '_ {
+        self.entries
+            .get(path)
+            .into_iter()
+            .flat_map(|entry| wiki_aliases(&entry.text))
+    }
+
+    pub fn saved_tags(&self, path: &Path) -> Vec<String> {
+        metadata(&self.entries[path].text, "Tags")
+            .split(',')
+            .map(str::trim)
+            .filter(|tag| !tag.is_empty())
+            .map(|tag| tag.trim_start_matches('#').to_owned())
+            .collect()
+    }
+
+    pub fn tags(&self, path: &Path) -> Vec<String> {
+        static TAG: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?:^|[\s(])#([\pL\pN][\pL\pN_/-]*)").unwrap());
+        let source = &self.entries[path].text;
+        let mut tags = self.saved_tags(path);
+        let mut seen: HashSet<_> = tags.iter().map(|tag| tag.to_lowercase()).collect();
+        let mut skip: usize = 0;
+        for (event, span) in markdown(source) {
+            match event {
+                Event::Start(Tag::CodeBlock(_) | Tag::Link { .. } | Tag::Image { .. }) => skip += 1,
+                Event::End(TagEnd::CodeBlock | TagEnd::Link | TagEnd::Image) => {
+                    skip = skip.saturating_sub(1)
+                }
+                Event::Text(_) if skip == 0 => {
+                    for tag in TAG
+                        .captures_iter(&source[span])
+                        .filter_map(|capture| capture.get(1))
+                    {
+                        let name = tag.as_str();
+                        if seen.insert(name.to_lowercase()) {
+                            tags.push(name.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        tags
+    }
+
+    pub fn wiki_category(&self, folder: &Path) -> Option<&WikiCategory> {
+        self.wiki_categories
+            .get(folder)
+            .map(|(category, _)| category)
+    }
+
+    pub fn save_wiki_category(&mut self, folder: &Path, category: WikiCategory) -> Result<()> {
+        ensure!(
+            self.wiki_folders.contains(folder),
+            "The wiki category is missing"
+        );
+        let path = self.safe_file(&folder.join(WIKI_CATEGORY_FILE), false)?;
+        let raw = toml::to_string(&category)?;
+        let expected = self
+            .wiki_categories
+            .get(folder)
+            .map(|(_, raw)| raw.as_str());
+        atomic_write(&path, &raw, expected)?;
+        self.wiki_categories
+            .insert(folder.to_owned(), (category, raw));
+        Ok(())
+    }
+
+    pub fn wiki_fact_target(&self, path: &Path, value: &str) -> Option<PathBuf> {
+        let target = self
+            .resolve(path, value.trim(), true)
+            .filter(|target| self.entries[target].kind == Kind::Wiki && target != path);
+        target.or_else(|| {
+            self.mentions(path, value).into_iter().find_map(|mention| {
+                (mention.target != path && self.entries[&mention.target].kind == Kind::Wiki)
+                    .then_some(mention.target)
+            })
+        })
+    }
+
+    pub fn set_wiki_fact(
+        &mut self,
+        path: &Path,
+        index: Option<usize>,
+        input: Option<&str>,
+    ) -> Result<()> {
+        let saved = self.entries.get(path).context("The wiki page is missing")?;
+        ensure!(saved.kind == Kind::Wiki, "Choose a wiki entry");
+        let source = &saved.text;
+        let facts = wiki_facts(source);
+        let mut updated = source.clone();
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        if let Some(index) = index {
+            let fact = facts.get(index).context("The fact has changed")?;
+            let replacement = input.map_or(String::new(), |value| {
+                format!("- **{}** : {}{newline}", fact.name, value.trim())
+            });
+            updated.replace_range(fact.span.clone(), &replacement);
+        } else if let Some(input) = input {
+            let (name, value) = input.split_once(':').unwrap_or((input, ""));
+            let name = wiki_fact_name(name)?;
+            ensure!(
+                !facts
+                    .iter()
+                    .any(|fact| fact.name.eq_ignore_ascii_case(name)),
+                "That fact already exists"
+            );
+            let at = facts
+                .last()
+                .map_or_else(|| wiki_prefix_end(source), |fact| fact.span.end);
+            let separator = if at > 0 && !source[..at].ends_with('\n') {
+                newline
+            } else {
+                ""
+            };
+            updated.insert_str(
+                at,
+                &format!(
+                    "{separator}- **{name}** : {}{newline}{newline}",
+                    value.trim()
+                ),
+            );
+        }
+        self.save(path, updated)
+    }
+
+    pub fn editor_text(&self, path: &Path, source: &str) -> String {
+        if self.entries[path].kind == Kind::Wiki {
+            self.normalize_wiki_links(path, &wiki_body(source))
+        } else {
+            self.normalize_wiki_links(path, source)
+        }
+    }
+
+    pub fn save_editor_text(&mut self, path: &Path, mut text: String) -> Result<()> {
+        if self.entries[path].kind == Kind::Wiki {
+            let source = &self.entries[path].text;
+            let entered: HashSet<_> = wiki_fields(&text)
+                .into_iter()
+                .map(|span| text[span].trim_end())
+                .collect();
+            let mut fields: Vec<_> = wiki_fields(source)
+                .into_iter()
+                .filter(|span| !entered.contains(source[span.clone()].trim_end()))
+                .collect();
+            if !fields.is_empty() {
+                let at = wiki_prefix_end(&text);
+                let newline = if source.contains("\r\n") {
+                    "\r\n"
+                } else {
+                    "\n"
+                };
+                let separator = if at > 0 && !text[..at].ends_with('\n') {
+                    newline
+                } else {
+                    ""
+                };
+                let alias = metadata_line(source, "Also known as").map(|(range, _)| range);
+                fields.sort_by_key(|span| (Some(span) != alias.as_ref(), span.start));
+                let header: String = fields
+                    .into_iter()
+                    .map(|span| format!("{}{newline}", source[span].trim_end_matches(['\r', '\n'])))
+                    .collect();
+                text.insert_str(at, &format!("{separator}{header}{newline}"));
+            }
+        }
+        self.save(path, text)
+    }
+
+    pub fn set_metadata(&mut self, path: &Path, aliases: bool, input: &str) -> Result<()> {
+        let key = if aliases { "Also known as" } else { "Tags" };
+        let mut source = self.entries[path].text.clone();
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let replacement = format!(
+            "*{key}: {}*{newline}",
+            input
+                .split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let line = metadata_line(&source, key).map(|(range, _)| range);
+        if let Some(range) = line {
+            source.replace_range(range, &replacement);
+        } else {
+            let start = text_title_end(&source).max(frontmatter_end(&source));
+            let offset = if source[start..].starts_with("# ") {
+                source[start..]
+                    .find('\n')
+                    .map_or(source.len(), |at| start + at + 1)
+            } else {
+                start
+            };
+            let separator = if offset > 0 && !source[..offset].ends_with('\n') {
+                newline
+            } else {
+                ""
+            };
+            source.insert_str(
+                offset,
+                &format!("{separator}{newline}{replacement}{newline}"),
+            );
+        }
+        self.save(path, source)
+    }
+
+    pub fn outline_links<'a>(
+        &'a self,
+        path: &'a Path,
+    ) -> impl Iterator<Item = (&'a Link, PathBuf)> {
+        self.entries
+            .get(path)
+            .into_iter()
+            .flat_map(|entry| &entry.links)
+            .filter_map(move |link| {
+                let target = self.resolve(path, &link.target, link.wiki)?;
+                (self.entries[&target].kind == Kind::Text).then_some((link, target))
+            })
+    }
+
+    fn create_file(&mut self, path: &Path, text: String) -> Result<()> {
+        let absolute = self.safe_file(path, true)?;
+        atomic_write(&absolute, &text, None)?;
+        self.index_entry(path.to_owned(), text);
+        if self.entries[path].kind == Kind::Wiki {
+            self.index_wiki();
+        }
+        Ok(())
+    }
+
+    pub fn save(&mut self, path: &Path, text: String) -> Result<()> {
+        let old = self
+            .entries
+            .get(path)
+            .context("The file is no longer indexed")?;
+        if old.text == text {
+            return Ok(());
+        }
+        let wiki = old.kind == Kind::Wiki;
+        let absolute = self.safe_file(path, false)?;
+        atomic_write(&absolute, &text, Some(&old.text))?;
+        self.index_entry(path.to_owned(), text);
+        if wiki || self.entries[path].kind == Kind::Wiki {
+            self.index_wiki();
+        }
+        Ok(())
+    }
+
+    pub fn create_chapter(&mut self, manuscript: &Path, title: &str) -> Result<PathBuf> {
+        let chapter = self.create(Kind::Text, title)?;
+        if let Err(error) = self.attach(manuscript, &chapter) {
+            return self.recover_new_file(&chapter, error);
+        }
+        Ok(chapter)
+    }
+
+    pub fn attach(&mut self, parent: &Path, child: &Path) -> Result<()> {
+        ensure!(
+            !self.is_export(parent),
+            "Convert the exported manuscript to chapter links first"
+        );
+
+        let entry = self
+            .entries
+            .get(parent)
+            .context("The parent file is missing")?;
+        let child_entry = self
+            .entries
+            .get(child)
+            .context("The linked file is missing")?;
+        ensure!(parent != child, "A document cannot attach to itself");
+        let link = self.wikilink(parent, child)?;
+        let mut text = entry.text.clone();
+        match (entry.kind, child_entry.kind) {
+            (Kind::Manuscript, Kind::Text) => {
+                ensure!(
+                    !self
+                        .chapters(parent)
+                        .iter()
+                        .any(|chapter| chapter.path.as_deref() == Some(child)),
+                    "This chapter is already in the manuscript"
+                );
+                if let Some(outline) = self.outline(parent) {
+                    self.ensure_manuscript_links(
+                        parent,
+                        &mut text,
+                        self.chapters(parent)
+                            .into_iter()
+                            .filter_map(|chapter| chapter.path),
+                    )?;
+                    insert_manuscript_link(&mut text, &link);
+                    let updated = self.merge_outline_chapters(&outline, std::iter::once(child))?;
+                    return self.save_chapter_changes(&[
+                        self.chapter_change(parent, text),
+                        self.chapter_change(&outline, updated),
+                    ]);
+                }
+                insert_manuscript_link(&mut text, &link);
+            }
+            (Kind::Manuscript, Kind::Outline) => {
+                let heading = "Outline";
+                if outline_field(&text).is_some() || section(&text, "Chapters").is_none() {
+                    set_outline_field(&mut text, &link);
+                } else if let Some(range) = section(&text, heading) {
+                    // Keep any surrounding notes when replacing the previous outline link.
+                    if let Some(previous) =
+                        written_links(&text[range.clone()])
+                            .into_iter()
+                            .find(|link| {
+                                self.resolve(parent, &link.target, link.wiki)
+                                    .is_some_and(|path| self.entries[&path].kind == Kind::Outline)
+                            })
+                    {
+                        text.replace_range(
+                            range.start + previous.span.start..range.start + previous.span.end,
+                            &link,
+                        );
+                    } else {
+                        insert_in_section(&mut text, heading, &format!("- {link}"));
+                    }
+                } else {
+                    insert_in_section(&mut text, heading, &format!("- {link}"));
+                }
+                let chapters = self
+                    .chapters(parent)
+                    .into_iter()
+                    .filter_map(|chapter| chapter.path)
+                    .collect::<Vec<_>>();
+                let updated =
+                    self.merge_outline_chapters(child, chapters.iter().map(PathBuf::as_path))?;
+                self.ensure_manuscript_links(
+                    parent,
+                    &mut text,
+                    chapters.into_iter().chain(self.outline_chapters(child)),
+                )?;
+                return self.save_chapter_changes(&[
+                    self.chapter_change(parent, text),
+                    self.chapter_change(child, updated),
+                ]);
+            }
+            (Kind::Outline, Kind::Text) => {
+                ensure!(
+                    !self.outline_chapters(parent).contains(&child.to_owned()),
+                    "This chapter is already in the outline"
+                );
+                append_line(&mut text, &format!("- {link}"));
+            }
+            _ => bail!("These documents cannot be attached here"),
+        }
+        self.save(parent, text)
+    }
+
+    fn merge_outline_chapters<'a>(
+        &self,
+        path: &Path,
+        chapters: impl Iterator<Item = &'a Path>,
+    ) -> Result<String> {
+        let structure = Outline::read(self, path);
+        let source = &self.entries[path].text;
+        let mut updated = source.clone();
+        let mut linked: HashSet<_> = self.outline_chapters(path).into_iter().collect();
+        let mut claimed = HashSet::new();
+        let mut attach_to = Vec::new();
+        let mut append = Vec::new();
+        for chapter in chapters.filter(|chapter| linked.insert(chapter.to_path_buf())) {
+            let title = &self.entries[chapter].title;
+            let link = self.wikilink(path, chapter)?;
+            let mut matching = structure.rows.iter().enumerate().filter(|(index, row)| {
+                row.chapters.is_empty()
+                    && structure.title(*index, source).eq_ignore_ascii_case(title)
+            });
+            if let Some((row, _)) = matching.next()
+                && matching.next().is_none()
+                && claimed.insert(row)
+            {
+                attach_to.push((row, link));
+            } else {
+                append.push(format!("- {title} {link}"));
+            }
+        }
+        attach_to.sort_unstable_by_key(|(row, _)| std::cmp::Reverse(*row));
+        for (row, link) in attach_to {
+            updated = structure.attach(&updated, row, &link)?;
+        }
+        if !append.is_empty() {
+            let newline = if source.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            if !updated.is_empty() && !updated.ends_with('\n') {
+                updated.push_str(newline);
+            }
+            updated.push_str(newline);
+            for row in append {
+                updated.push_str(&row);
+                updated.push_str(newline);
+            }
+        }
+        Ok(updated)
+    }
+
+    fn append_manuscript_link(
+        &self,
+        manuscript: &Path,
+        text: &mut String,
+        chapter: &Path,
+    ) -> Result<()> {
+        let link = self.wikilink(manuscript, chapter)?;
+        insert_manuscript_link(text, &link);
+        Ok(())
+    }
+
+    fn ensure_manuscript_links(
+        &self,
+        manuscript: &Path,
+        text: &mut String,
+        chapters: impl Iterator<Item = PathBuf>,
+    ) -> Result<()> {
+        let mut existing: HashSet<_> = self
+            .explicit_chapters(manuscript)
+            .into_iter()
+            .filter_map(|chapter| chapter.path)
+            .collect();
+        for chapter in chapters {
+            if existing.insert(chapter.clone()) {
+                self.append_manuscript_link(manuscript, text, &chapter)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn chapter_change(&self, path: &Path, after: String) -> ChapterChange {
+        ChapterChange {
+            path: path.to_owned(),
+            before: self.entries[path].text.clone(),
+            after,
+        }
+    }
+
+    fn save_chapter_changes(&mut self, changes: &[ChapterChange]) -> Result<()> {
+        for (index, change) in changes.iter().enumerate() {
+            if let Err(error) = self.save(&change.path, change.after.clone()) {
+                for saved in changes[..index].iter().rev() {
+                    self.save(&saved.path, saved.before.clone())
+                        .with_context(|| {
+                            format!("{error:#}. Could not restore {}", saved.path.display())
+                        })?;
+                }
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn link_between(&self, from: &Path, to: &Path) -> Result<String> {
+        let entry = self.entries.get(to).context("The linked file is missing")?;
+        Ok(markdown_link(&entry.title, &relative_url(from, to)))
+    }
+
+    pub fn split_text(
+        &mut self,
+        path: &Path,
+        head: String,
+        tail: String,
+    ) -> Result<ChapterCreation> {
+        let title = &self
+            .entries
+            .get(path)
+            .context("The text file is missing")?
+            .title;
+        let folder = path.parent().unwrap_or(Path::new(""));
+        let next = (2..)
+            .map(|part| folder.join(format!("{title} - {part}.md")))
+            .find(|candidate| {
+                !self.entries.contains_key(candidate) && !self.root.join(candidate).exists()
+            })
+            .context("No free name for the continuation")?;
+        self.create_file(&next, tail.clone())?;
+        if let Err(error) = self.save(path, head.clone()) {
+            return self.recover_new_file(&next, error);
+        }
+        Ok(ChapterCreation {
+            path: next,
+            changes: vec![ChapterChange {
+                path: path.to_owned(),
+                before: format!("{head}{tail}"),
+                after: head,
+            }],
+            text: tail,
+        })
+    }
+
+    pub fn split_chapter(
+        &mut self,
+        manuscript: &Path,
+        chapter: &Path,
+        head: String,
+        tail: String,
+    ) -> Result<ChapterCreation> {
+        let chapters = self.chapters(manuscript);
+        let index = chapters
+            .iter()
+            .position(|item| item.path.as_deref() == Some(chapter))
+            .context("The chapter is no longer linked from the manuscript")?;
+        let folder = chapter.parent().unwrap_or(Path::new(""));
+        let mut number = index + 2;
+        let (title, new_path) = loop {
+            let title = format!("Chapter {number}");
+            let path = folder.join(format!("{title}.md"));
+            if self.chapter_path_available(&path) {
+                break (title, path);
+            }
+            number += 1;
+        };
+
+        let (index_path, updated_index) = if chapters[index].line.is_empty() {
+            let outline = self
+                .outline(manuscript)
+                .context("Convert the exported manuscript to chapter links first")?;
+            let structure = Outline::read(self, &outline);
+            let row = structure
+                .chapter_row(chapter)
+                .context("The chapter has no row in the linked outline")?;
+            let source = &self.entries[&outline].text;
+            let link = full_wikilink(&outline, &new_path, &title);
+            let updated = structure.add_after(source, row, &format!("{title} {link}"))?;
+            (outline, updated)
+        } else {
+            let mut source = self.entries[manuscript].text.clone();
+            let link = full_wikilink(manuscript, &new_path, &title);
+            insert_chapter_after_line(&mut source, chapters[index].line.clone(), &link);
+            (manuscript.to_owned(), source)
+        };
+        let mut changes = vec![self.chapter_change(&index_path, updated_index)];
+        if index_path != manuscript && !self.is_export(manuscript) {
+            changes.push(self.record_chapter_after(manuscript, chapter, &new_path, &title)?);
+        }
+        changes.push(self.chapter_change(chapter, head.clone()));
+        self.create_linked_chapter(&changes, &new_path, tail.clone())?;
+        changes.rotate_right(1);
+        changes[0].before = format!("{head}{tail}");
+        Ok(ChapterCreation {
+            path: new_path,
+            changes,
+            text: tail,
+        })
+    }
+
+    pub fn undo_chapter_creation(&mut self, creation: &ChapterCreation) -> Result<()> {
+        self.unchanged_file(&creation.path, &creation.text)?;
+        for change in &creation.changes {
+            self.unchanged_file(&change.path, &change.after)?;
+        }
+        ensure!(
+            !self.entries.iter().any(|(path, entry)| {
+                !creation.touches(path)
+                    && entry.links.iter().any(|link| {
+                        self.resolve_link(path, link).as_deref() == Some(creation.path.as_path())
+                    })
+            }),
+            "The new chapter is linked from another document"
+        );
+        for (index, change) in creation.changes.iter().enumerate() {
+            if let Err(error) = self.save(&change.path, change.before.clone()) {
+                return self.rollback_chapter_undo(&creation.changes[..index], error);
+            }
+        }
+        if let Err(error) = self
+            .unchanged_file(&creation.path, &creation.text)
+            .and_then(|path| fs::remove_file(path).map_err(Into::into))
+        {
+            return self.rollback_chapter_undo(&creation.changes, error);
+        }
+        if self
+            .entries
+            .remove(&creation.path)
+            .is_some_and(|entry| entry.kind == Kind::Wiki)
+        {
+            self.index_wiki();
+        }
+        Ok(())
+    }
+
+    pub fn redo_chapter_creation(&mut self, creation: &ChapterCreation) -> Result<()> {
+        for change in &creation.changes {
+            self.unchanged_file(&change.path, &change.before)?;
+        }
+        self.create_linked_chapter(&creation.changes, &creation.path, creation.text.clone())
+    }
+
+    pub fn remove_manuscript_chapter(
+        &mut self,
+        book: &Path,
+        chapter: &Path,
+    ) -> Result<ChapterRemoval> {
+        ensure!(
+            !self.is_export(book),
+            "Convert the manuscript to chapter links first"
+        );
+        let book_source = &self.entries[book].text;
+        let mut updated = book_source.clone();
+        for item in self.explicit_chapters(book).into_iter().rev() {
+            if item.path.as_deref() == Some(chapter) {
+                updated.replace_range(item.line, "");
+            }
+        }
+        let mut changes = Vec::new();
+        if updated != *book_source {
+            changes.push(self.chapter_change(book, updated));
+        }
+        if let Some(outline) = self.outline(book) {
+            let source = &self.entries[&outline].text;
+            let structure = Outline::read(self, &outline);
+            let mut updated = source.clone();
+            let links: Vec<_> = self
+                .outline_links(&outline)
+                .filter(|(_, path)| path == chapter)
+                .collect();
+            for (link, _) in links.into_iter().rev() {
+                let span = link.span.clone();
+                let row = structure
+                    .rows
+                    .iter()
+                    .find(|row| row.title.start <= span.start && span.end <= row.title.end);
+                let start = source[..span.start].rfind('\n').map_or(0, |at| at + 1);
+                let end = source[span.end..]
+                    .find('\n')
+                    .map_or(source.len(), |at| span.end + at + 1);
+                if row.is_none()
+                    && chapter_list_prefix(&source[start..end])
+                        .is_some_and(|prefix| start + prefix.len() == span.start)
+                    && source[span.end..end].trim().is_empty()
+                {
+                    // Legacy attachment rows belong to their parent outline item.
+                    updated.replace_range(start..end, "");
+                } else if row.is_some_and(|row| row.title == span) {
+                    updated.replace_range(span, &link.label);
+                } else {
+                    let space = source[..span.start]
+                        .trim_end_matches([' ', '\t'])
+                        .len()
+                        .max(start);
+                    updated.replace_range(space..span.end, "");
+                }
+            }
+            if updated != *source {
+                changes.push(self.chapter_change(&outline, updated));
+            }
+        }
+        ensure!(
+            !changes.is_empty(),
+            "This chapter is no longer in the manuscript"
+        );
+        self.save_chapter_changes(&changes)?;
+        Ok(ChapterRemoval { changes })
+    }
+
+    pub fn apply_chapter_removal(&mut self, removal: &ChapterRemoval, redo: bool) -> Result<()> {
+        if redo {
+            for change in &removal.changes {
+                self.unchanged_file(&change.path, &change.before)?;
+            }
+            self.save_chapter_changes(&removal.changes)
+        } else {
+            let mut changes = Vec::new();
+            for change in &removal.changes {
+                self.unchanged_file(&change.path, &change.after)?;
+                changes.push(self.chapter_change(&change.path, change.before.clone()));
+            }
+            self.save_chapter_changes(&changes)
+        }
+    }
+
+    fn unchanged_file(&self, path: &Path, expected: &str) -> Result<PathBuf> {
+        let absolute = self.safe_file(path, false)?;
+        ensure!(
+            self.entries
+                .get(path)
+                .is_some_and(|entry| entry.text == expected)
+                && fs::symlink_metadata(&absolute)?.is_file()
+                && fs::read_to_string(&absolute)? == expected,
+            "{} changed since the chapter break",
+            path.display()
+        );
+        Ok(absolute)
+    }
+
+    fn rollback_chapter_undo(
+        &mut self,
+        changes: &[ChapterChange],
+        error: anyhow::Error,
+    ) -> Result<()> {
+        for change in changes.iter().rev() {
+            self.save(&change.path, change.after.clone())
+                .with_context(|| {
+                    format!("{error:#}. Could not restore {}", change.path.display())
+                })?;
+        }
+        Err(error)
+    }
+
+    fn chapter_path_available(&self, path: &Path) -> bool {
+        !self.entries.contains_key(path) && !self.root.join(path).exists()
+    }
+
+    fn record_chapter_after(
+        &self,
+        manuscript: &Path,
+        current: &Path,
+        new: &Path,
+        title: &str,
+    ) -> Result<ChapterChange> {
+        let mut source = self.entries[manuscript].text.clone();
+        let existing: HashMap<_, _> = self
+            .explicit_chapters(manuscript)
+            .into_iter()
+            .filter_map(|chapter| Some((chapter.path?, chapter.line)))
+            .collect();
+        let link = full_wikilink(manuscript, new, title);
+        if let Some(line) = existing.get(current) {
+            insert_chapter_after_line(&mut source, line.clone(), &link);
+        }
+        for chapter in self
+            .chapters(manuscript)
+            .into_iter()
+            .filter_map(|chapter| chapter.path)
+        {
+            if !existing.contains_key(&chapter) {
+                self.append_manuscript_link(manuscript, &mut source, &chapter)?;
+                if chapter == current {
+                    insert_manuscript_link(&mut source, &link);
+                }
+            }
+        }
+        Ok(self.chapter_change(manuscript, source))
+    }
+
+    fn create_linked_chapter(
+        &mut self,
+        changes: &[ChapterChange],
+        path: &Path,
+        text: String,
+    ) -> Result<()> {
+        self.create_file(path, text)?;
+        if let Err(error) = self.save_chapter_changes(changes) {
+            if changes
+                .iter()
+                .any(|change| self.entries[&change.path].text != change.before)
+            {
+                return Err(error.context(format!(
+                    "The new chapter was retained at {}",
+                    path.display()
+                )));
+            }
+            return self.recover_new_file(path, error);
+        }
+        Ok(())
+    }
+
+    fn recover_new_file<T>(&mut self, path: &Path, error: anyhow::Error) -> Result<T> {
+        let cleanup = (|| {
+            let absolute = self.safe_file(path, false)?;
+            ensure!(
+                fs::read_to_string(&absolute)? == self.entries[path].text,
+                "The new file was changed"
+            );
+            fs::remove_file(absolute)?;
+            self.entries.remove(path);
+            Ok::<_, anyhow::Error>(())
+        })();
+        if let Err(cleanup) = cleanup {
+            bail!(
+                "{error:#}. Could not remove {}: {cleanup:#}",
+                path.display()
+            );
+        }
+        Err(error)
+    }
+
+    fn safe_file(&self, path: &Path, create_parent: bool) -> Result<PathBuf> {
+        let parent = path.parent().context("Missing file folder")?;
+        let mut folder = self.root.clone();
+        for part in parent.components() {
+            let Component::Normal(part) = part else {
+                bail!("Invalid file path")
+            };
+            folder.push(part);
+            match fs::symlink_metadata(&folder) {
+                Ok(metadata) => ensure!(
+                    metadata.is_dir() && !metadata.is_symlink(),
+                    "Unsafe folder {}",
+                    folder.display()
+                ),
+                Err(error) if create_parent && error.kind() == ErrorKind::NotFound => {
+                    fs::create_dir(&folder)
+                        .with_context(|| format!("Create {}", folder.display()))?
+                }
+                Err(error) => {
+                    return Err(error).with_context(|| format!("Open {}", folder.display()));
+                }
+            }
+        }
+        Ok(folder.join(path.file_name().context("Missing file name")?))
+    }
+}
+
+pub fn wiki_root(path: &Path) -> Option<PathBuf> {
+    let mut pieces = path.components();
+    let first = pieces.next()?.as_os_str();
+    let mut root = PathBuf::from(first);
+    if first.eq_ignore_ascii_case("wikis") {
+        root.push(pieces.next()?.as_os_str());
+    } else if !first.eq_ignore_ascii_case("wiki") {
+        return None;
+    }
+    Some(root)
+}
+
+fn visible_path(name: &str) -> Result<&Path> {
+    let name = name.trim();
+    ensure!(!name.is_empty(), "Enter a name");
+    let path = Path::new(name);
+    ensure!(
+        path.components()
+            .all(|part| matches!(part, Component::Normal(_)))
+            && !name
+                .split('/')
+                .any(|part| part.starts_with('.') || part.is_empty())
+            && !name.chars().any(char::is_control),
+        "Use visible names inside the vault"
+    );
+    Ok(path)
+}
+
+fn atomic_write(path: &Path, text: &str, expected: Option<&str>) -> Result<()> {
+    let write = || -> Result<()> {
+        let mut temporary =
+            tempfile::NamedTempFile::new_in(path.parent().context("Missing parent folder")?)?;
+        temporary.write_all(text.as_bytes())?;
+        if let Some(expected) = expected {
+            let metadata = fs::symlink_metadata(path)?;
+            ensure!(
+                metadata.is_file() && !metadata.is_symlink(),
+                "The original is no longer a regular file"
+            );
+            ensure!(
+                fs::read_to_string(path)? == expected,
+                "The file changed outside Twome. Your edits are still in the editor"
+            );
+            temporary
+                .as_file()
+                .set_permissions(metadata.permissions())?;
+            temporary.as_file().sync_all()?;
+            temporary.persist(path)?;
+        } else {
+            temporary.as_file().sync_all()?;
+            temporary.persist_noclobber(path)?;
+        }
+        Ok(())
+    };
+    write().with_context(|| format!("Save {}", path.display()))
+}
+
+pub(crate) fn markdown(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
+    Parser::new_ext(
+        text,
+        Options::ENABLE_WIKILINKS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES,
+    )
+    .into_offset_iter()
+}
+
+fn written_links(text: &str) -> Vec<Link> {
+    let mut links = Vec::new();
+    let mut current: Option<Link> = None;
+    for (event, span) in markdown(text) {
+        match event {
+            Event::Start(Tag::Link {
+                link_type,
+                dest_url,
+                ..
+            }) => {
+                current = Some(Link {
+                    span,
+                    target: dest_url.into_string(),
+                    label: String::new(),
+                    wiki: matches!(link_type, LinkType::WikiLink { .. }),
+                });
+            }
+            Event::Text(text) | Event::Code(text) => {
+                if let Some(link) = &mut current {
+                    link.label.push_str(&text);
+                }
+            }
+            Event::End(TagEnd::Link) => links.extend(current.take()),
+            _ => {}
+        }
+    }
+    links
+}
+
+fn explicit_links(text: &str) -> Vec<Link> {
+    let mut links = written_links(text);
+    links.extend(legacy_outline_links(text));
+    links.sort_by_key(|link| link.span.start);
+    links
+}
+
+fn legacy_outline_links(text: &str) -> impl Iterator<Item = Link> + '_ {
+    static ATTACHMENT: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?m)^[ \t]*[-*][ \t]+(→[ \t]+(.+?)[ \t]+\(text file\))[ \t]*\r?$").unwrap()
+    });
+    ATTACHMENT.captures_iter(text).filter_map(|captures| {
+        let span = captures.get(1)?.range();
+        let label = captures.get(2)?.as_str().to_owned();
+        Some(Link {
+            span,
+            target: label.clone(),
+            label,
+            wiki: true,
+        })
+    })
+}
+
+pub fn wiki_title(text: &str) -> Option<String> {
+    text.lines()
+        .find_map(|line| line.strip_prefix("# ").map(str::trim))
+        .filter(|title| !title.is_empty())
+        .map(str::to_owned)
+}
+
+fn outline_field(text: &str) -> Option<Range<usize>> {
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        if let Some((key, _)) = line.split_once('=')
+            && key.trim().eq_ignore_ascii_case("outline")
+        {
+            return Some(start..start + line.trim_end_matches(['\r', '\n']).len());
+        }
+    }
+    None
+}
+
+fn set_outline_field(source: &mut String, link: &str) {
+    let line = format!("outline = {link}");
+    if let Some(range) = outline_field(source) {
+        source.replace_range(range, &line);
+    } else {
+        append_line(source, &line);
+    }
+}
+
+fn chapter_list_prefix(line: &str) -> Option<&str> {
+    let item = line.trim_start_matches([' ', '\t']);
+    let end = item.find([' ', '\t'])?;
+    let marker = &item[..end];
+    (matches!(marker, "-" | "+" | "*")
+        || marker
+            .strip_suffix(['.', ')'])
+            .is_some_and(|value| value.parse::<usize>().is_ok()))
+    .then(|| &line[..line.len() - item.len() + end + 1])
+}
+
+fn append_chapter(source: &mut String, link: &str) {
+    let count = source
+        .lines()
+        .filter(|line| chapter_list_prefix(line).is_some())
+        .count();
+    if count == 0 && !source.ends_with("\n\n") {
+        append_line(source, "");
+    }
+    append_line(source, &format!("{}. {link}", count + 1));
+}
+
+fn insert_manuscript_link(text: &mut String, link: &str) {
+    if section(text, "Chapters").is_some() {
+        insert_in_section(text, "Chapters", &format!("- {link}"));
+    } else {
+        append_chapter(text, link);
+    }
+}
+
+fn insert_chapter_after_line(source: &mut String, line: Range<usize>, link: &str) {
+    let prefix = chapter_list_prefix(&source[line.clone()]).unwrap_or("- ");
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let separator = if source[..line.end].ends_with('\n') {
+        ""
+    } else {
+        newline
+    };
+    source.insert_str(line.end, &format!("{separator}{prefix}{link}{newline}"));
+}
+
+fn with_document_title(source: &str, title: &str) -> String {
+    let mut text = source.to_owned();
+    let newline = if source.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let encoded = utf8_percent_encode(title, TITLE_ESCAPES);
+    let line = format!("{TEXT_TITLE}{encoded} -->{newline}");
+    if let Some((range, _)) = text_title_line(source) {
+        text.replace_range(range, &line);
+    } else {
+        text.insert_str(frontmatter_end(source), &format!("{line}{newline}"));
+    }
+    text
+}
+
+fn text_title_line(text: &str) -> Option<(Range<usize>, &str)> {
+    let start = frontmatter_end(text);
+    let line = text[start..].split_inclusive('\n').next()?;
+    let value = line
+        .trim_end()
+        .strip_prefix(TEXT_TITLE)?
+        .strip_suffix(" -->")?;
+    Some((start..start + line.len(), value))
+}
+
+fn text_title(text: &str) -> Option<String> {
+    let (_, title) = text_title_line(text)?;
+    percent_decode_str(title)
+        .decode_utf8()
+        .ok()
+        .map(|title| title.into_owned())
+}
+
+pub fn text_title_end(text: &str) -> usize {
+    text_title_line(text).map_or(0, |(range, _)| {
+        text.len() - text[range.end..].trim_start_matches(['\r', '\n']).len()
+    })
+}
+
+pub fn word_count(text: &str) -> usize {
+    text[text_title_end(text)..].split_whitespace().count()
+}
+
+fn full_wikilink(from: &Path, to: &Path, title: &str) -> String {
+    let target = to.to_string_lossy();
+    if !target.contains(['[', ']', '|', '#']) && !title.contains(['[', ']', '|', '#']) {
+        format!("[[{target}|{title}]]")
+    } else {
+        markdown_link(title, &relative_url(from, to))
+    }
+}
+
+fn frontmatter_end(text: &str) -> usize {
+    let mut lines = text.split_inclusive('\n');
+    let Some(first) = lines.next().filter(|line| line.trim_end() == "---") else {
+        return 0;
+    };
+    let mut offset = first.len();
+    for line in lines {
+        offset += line.len();
+        if line.trim_end() == "---" {
+            return offset;
+        }
+    }
+    0
+}
+
+pub fn wiki_fact_name(name: &str) -> Result<&str> {
+    let name = name.trim();
+    ensure!(
+        !name.is_empty() && !name.contains(['*', ':', '\n', '\r']),
+        "Enter a fact name without a colon or asterisk"
+    );
+    Ok(name)
+}
+
+// Category facts are top-level definitions in the entry header.
+pub fn wiki_facts(source: &str) -> Vec<WikiFact<'_>> {
+    static FACT: LazyLock<Regex> =
+        LazyLock::new(|| Regex::new(r"^[-*+] +\*\*([^*:]+?)(?::\*\*|\*\* *:) *(.*)$").unwrap());
+    let mut at = wiki_prefix_end(source);
+    let mut facts = Vec::new();
+    for line in source[at..].split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        let content = line.trim_end();
+        if content.is_empty()
+            || content == "<!-- twome: wiki -->"
+            || metadata_line(content, "Also known as").is_some()
+            || metadata_line(content, "Tags").is_some()
+        {
+            continue;
+        }
+        let Some(parts) = FACT.captures(content) else {
+            break;
+        };
+        facts.push(WikiFact {
+            name: parts.get(1).unwrap().as_str().trim(),
+            value: parts.get(2).unwrap().as_str().trim(),
+            span: start..at,
+        });
+    }
+    facts
+}
+
+fn wiki_prefix_end(source: &str) -> usize {
+    let mut at = text_title_end(source).max(frontmatter_end(source));
+    for line in source[at..].split_inclusive('\n') {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with("# ") || trimmed == "<!-- twome: wiki -->" {
+            at += line.len();
+        } else {
+            break;
+        }
+    }
+    at
+}
+
+fn wiki_fields(source: &str) -> Vec<Range<usize>> {
+    let mut fields: Vec<_> = wiki_facts(source)
+        .into_iter()
+        .map(|fact| fact.span)
+        .collect();
+    fields.extend(
+        ["Also known as", "Tags"]
+            .into_iter()
+            .filter_map(|key| metadata_line(source, key).map(|(span, _)| span)),
+    );
+    fields.sort_unstable_by_key(|range| range.start);
+    fields
+}
+
+pub fn wiki_body(source: &str) -> String {
+    let fields = wiki_fields(source);
+    let mut body = source.to_owned();
+    for span in fields.into_iter().rev() {
+        let end = span.end + body[span.end..].len()
+            - body[span.end..].trim_start_matches(['\r', '\n']).len();
+        body.replace_range(span.start..end, "");
+    }
+    body
+}
+
+fn metadata_line<'a>(text: &'a str, key: &str) -> Option<(Range<usize>, &'a str)> {
+    let mut offset = frontmatter_end(text);
+    for line in text[offset..].split_inclusive('\n').take(18) {
+        let range = offset..offset + line.len();
+        offset = range.end;
+        let clean = line.trim().trim_matches('*').trim();
+        if let Some((label, value)) = clean.split_once(':')
+            && label.trim_matches('*').trim().eq_ignore_ascii_case(key)
+        {
+            return Some((range, value.trim_matches('*').trim()));
+        }
+    }
+    None
+}
+
+fn metadata<'a>(text: &'a str, key: &str) -> &'a str {
+    metadata_line(text, key).map_or("", |(_, value)| value)
+}
+
+fn wiki_aliases(text: &str) -> impl Iterator<Item = String> + '_ {
+    metadata(text, "Also known as")
+        .split(',')
+        .map(str::trim)
+        .filter(|alias| !alias.is_empty())
+        .map(str::to_owned)
+}
+
+fn wiki_label(source: &str) -> &str {
+    let inner = source
+        .strip_prefix("[[")
+        .and_then(|source| source.strip_suffix("]]"))
+        .unwrap_or(source);
+    inner.rsplit_once('|').map_or(inner, |(_, label)| label)
+}
+
+fn section(text: &str, name: &str) -> Option<Range<usize>> {
+    use pulldown_cmark::HeadingLevel;
+    let mut start = None;
+    let mut heading = None;
+    for (event, span) in markdown(text) {
+        match event {
+            Event::Start(Tag::Heading {
+                level: HeadingLevel::H1 | HeadingLevel::H2,
+                ..
+            }) => {
+                if let Some(start) = start {
+                    return Some(start..span.start);
+                }
+                heading = Some(span);
+            }
+            Event::End(TagEnd::Heading(HeadingLevel::H1 | HeadingLevel::H2)) => {
+                if let Some(range) = heading.take() {
+                    let line = text[range.clone()].trim();
+                    if line.strip_prefix("## ").is_some_and(|label| {
+                        label
+                            .trim_end_matches('#')
+                            .trim()
+                            .eq_ignore_ascii_case(name)
+                    }) {
+                        start = Some(range.end);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    start.map(|start| start..text.len())
+}
+
+fn append_line(text: &mut String, line: &str) {
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+    text.push_str(line);
+    text.push('\n');
+}
+
+fn insert_in_section(text: &mut String, name: &str, line: &str) {
+    if let Some(range) = section(text, name) {
+        let end = range.start + text[range.clone()].trim_end_matches(['\r', '\n']).len();
+        let leading = if text[..end].ends_with('\n') {
+            ""
+        } else {
+            "\n"
+        };
+        let trailing = if end < range.end { "" } else { "\n" };
+        text.insert_str(end, &format!("{leading}{line}{trailing}"));
+    } else {
+        append_line(text, &format!("\n## {name}\n\n{line}"));
+    }
+}
+
+fn normalized_join(base: &Path, path: &Path) -> Option<PathBuf> {
+    let mut result = base.to_owned();
+    for part in path.components() {
+        match part {
+            Component::Normal(name) => result.push(name),
+            Component::CurDir => {}
+            Component::ParentDir if result.pop() => {}
+            _ => return None,
+        }
+    }
+    Some(result)
+}
+
+pub fn file_title(path: &Path) -> String {
+    path.file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("md"))
+}
+
+fn append_md(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".md");
+    name.into()
+}
+
+fn relative_url(from: &Path, to: &Path) -> String {
+    let base: Vec<_> = from
+        .parent()
+        .unwrap_or(Path::new(""))
+        .components()
+        .collect();
+    let target: Vec<_> = to.components().collect();
+    let common = base
+        .iter()
+        .zip(&target)
+        .take_while(|(left, right)| left == right)
+        .count();
+    let mut parts = vec!["..".to_owned(); base.len() - common];
+    parts.extend(target[common..].iter().map(|part| {
+        utf8_percent_encode(&part.as_os_str().to_string_lossy(), NON_ALPHANUMERIC).to_string()
+    }));
+    parts.join("/")
+}
+
+fn markdown_link(label: &str, url: &str) -> String {
+    let mut safe = String::new();
+    for character in label.chars() {
+        if matches!(
+            character,
+            '\\' | '[' | ']' | '*' | '_' | '`' | '<' | '>' | '&'
+        ) {
+            safe.push('\\');
+        }
+        safe.push(character);
+    }
+    format!("[{safe}]({url})")
+}
+
+fn internal_url(path: &Path) -> String {
+    format!(
+        "twome:{}",
+        utf8_percent_encode(&path.to_string_lossy(), NON_ALPHANUMERIC)
+    )
+}
+
+pub fn internal_path(url: &str) -> Option<PathBuf> {
+    let wrapped = url.strip_prefix("twome:")?;
+    let path = percent_decode_str(wrapped).decode_utf8().ok()?;
+    Some(PathBuf::from(path.as_ref()))
+}
+
+fn ranges_overlap(left: &Range<usize>, right: &Range<usize>) -> bool {
+    left.start < right.end && right.start < left.end
+}
+
+fn word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wiki_aliases_and_links_are_resolved_without_rewriting_source() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(directory.path()).unwrap();
+        let entry = vault.create(Kind::Wiki, "Characters/Wize").unwrap();
+        let note = vault.create(Kind::Text, "Boar Hunt").unwrap();
+        vault
+            .save(
+                &entry,
+                "# Wize\n\n*Also known as: Little Vesper, Vesper*\n".into(),
+            )
+            .unwrap();
+        let source = "The **Little Vesper** met Wize's friend. [[Wize|the hero]]! \n\n`Wize` and [Wize](https://example.org) and Vesperian.\n\n```\nWize\n```\n";
+        vault.save(&note, source.into()).unwrap();
+
+        let mentions = vault.mentions(&note, source);
+        assert_eq!(
+            mentions
+                .iter()
+                .map(|mention| mention.label.as_str())
+                .collect::<Vec<_>>(),
+            ["Little Vesper", "Wize", "the hero"]
+        );
+        assert!(mentions.iter().all(|mention| mention.target == entry));
+        let preview = vault.reading_markdown(&note, source);
+        assert!(preview.contains("**[Little Vesper](twome:"));
+        assert!(preview.contains("[the hero](twome:"));
+        assert!(preview.contains("`Wize` and [Wize](https://example.org) and Vesperian."));
+        assert_eq!(vault.backlinks(&entry), std::slice::from_ref(&note));
+        assert_eq!(
+            fs::read_to_string(directory.path().join(note)).unwrap(),
+            source
+        );
+    }
+
+    #[test]
+    fn wiki_collections_keep_categories_and_scope_shared_names() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(directory.path()).unwrap();
+        let people = vault.create_wiki("People").unwrap();
+        let places = vault.create_wiki("Places").unwrap();
+        let category = vault.create_wiki_category(&people, "Main cast").unwrap();
+        let first = vault.create_in(Kind::Wiki, &category, "Mercury").unwrap();
+        let second = vault.create_in(Kind::Wiki, &places, "Mercury").unwrap();
+        let witness = vault.create_in(Kind::Wiki, &people, "Witness").unwrap();
+        let outside = vault.create(Kind::Text, "Unrelated").unwrap();
+
+        let vault = Vault::open(directory.path()).unwrap();
+        assert_eq!(vault.wikis().collect::<Vec<_>>(), [&people, &places]);
+        assert!(vault.wiki_folders.contains(&category));
+        assert_eq!(vault.entries[&first].kind, Kind::Wiki);
+        assert_eq!(vault.entries[&second].kind, Kind::Wiki);
+        assert_eq!(
+            vault.resolve(&witness, "Mercury", true),
+            Some(first.clone())
+        );
+        assert_eq!(vault.mentions(&witness, "I met Mercury.")[0].target, first);
+        assert!(vault.mentions(&outside, "I met Mercury.").is_empty());
+        assert_eq!(
+            vault.resolve(&outside, "Wikis/Places/Mercury", true),
+            Some(second)
+        );
+    }
+
+    #[test]
+    fn recognizes_compiled_exports_and_uses_originals_in_outline_order() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        fs::create_dir(root.join("Book")).unwrap();
+        fs::create_dir(root.join("Chapters")).unwrap();
+        for (file, content) in [
+            ("Book/01 First.md", "First draft."),
+            ("Book/02 Second.md", "Second draft."),
+            ("Chapters/First.md", "Updated first draft."),
+            ("Chapters/Second.md", "Second draft."),
+            (
+                "Book/Book.md",
+                "# First\n\nFirst draft.\n\n# Second\n\nSecond draft.",
+            ),
+            (
+                "Story Outline.md",
+                "- Second part [[Second]]\n  Second note.\n- First part [[First]]\n",
+            ),
+        ] {
+            fs::write(root.join(file), content).unwrap();
+        }
+        let book = Path::new("Book/Book.md");
+        let mut vault = Vault::open(root).unwrap();
+        assert!(vault.is_export(book));
+        vault.rename_document(book, "Collected Drafts").unwrap();
+        assert_eq!(vault.entries[book].kind, Kind::Manuscript);
+        let mut vault = Vault::open(root).unwrap();
+        assert!(vault.is_export(book));
+        assert_eq!(vault.entries[book].title, "Collected Drafts");
+        assert!(
+            vault
+                .exported_copies
+                .contains(Path::new("Book/01 First.md"))
+        );
+        let paths = |vault: &Vault| {
+            vault
+                .chapters(book)
+                .into_iter()
+                .map(|chapter| chapter.path.unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            paths(&vault),
+            [
+                PathBuf::from("Chapters/Second.md"),
+                PathBuf::from("Chapters/First.md")
+            ]
+        );
+        let part = vault
+            .split_chapter(
+                book,
+                Path::new("Chapters/Second.md"),
+                "Second".into(),
+                "draft.".into(),
+            )
+            .unwrap()
+            .path;
+        assert_eq!(paths(&vault)[1], part);
+        assert!(
+            vault.entries[Path::new("Story Outline.md")]
+                .text
+                .contains("Second note.\n- Chapter 2 [[Chapters/Chapter 2.md|Chapter 2]]")
+        );
+        vault.convert_export(book).unwrap();
+        assert!(
+            vault.entries[book]
+                .text
+                .contains("outline = [[Story Outline]]")
+        );
+        assert!(!vault.entries[book].text.contains("First draft."));
+        let reopened = Vault::open(root).unwrap();
+        assert_eq!(paths(&reopened), paths(&vault));
+        assert_eq!(reopened.entries[book].title, "Collected Drafts");
+        assert_eq!(
+            fs::read_to_string(root.join("Book/01 First.md")).unwrap(),
+            "First draft."
+        );
+    }
+
+    #[test]
+    fn imported_wiki_addresses_resolve_by_label_and_normalize_to_wikilinks() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(directory.path()).unwrap();
+        let coin = vault.create(Kind::Wiki, "Currency/Vanian Copper").unwrap();
+        let currency = vault
+            .create(Kind::Wiki, "Currency/Vanian Currency")
+            .unwrap();
+        let text = "A coin: [Vanian Copper](#wiki-exported-id). #trade";
+        vault.save(&currency, text.to_owned()).unwrap();
+        assert_eq!(
+            vault.normalize_wiki_links(&currency, text),
+            "A coin: [[Vanian Copper]]. #trade"
+        );
+        assert_eq!(vault.relations(&currency, 2), std::slice::from_ref(&coin));
+        assert_eq!(vault.relations(&coin, 0), std::slice::from_ref(&currency));
+        assert!(vault.relations(&coin, 1).is_empty());
+        assert_eq!(vault.tags(&currency), ["trade"]);
+        assert_eq!(
+            fs::read_to_string(directory.path().join(currency)).unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn linked_markdown_files_keep_order_and_external_edits_survive_a_failed_split() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(directory.path()).unwrap();
+        let book = vault.create(Kind::Manuscript, "Draft").unwrap();
+        let chapter = vault.create(Kind::Text, "Part I/First [chapter]").unwrap();
+        let next = vault.create(Kind::Text, "Part I/Last").unwrap();
+        let outline = vault.create(Kind::Outline, "Plan").unwrap();
+        vault.attach(&book, &chapter).unwrap();
+        vault.attach(&book, &outline).unwrap();
+        vault.attach(&book, &next).unwrap();
+        assert!(vault.entries[&book].text.contains("outline = [[Plan]]"));
+
+        assert_eq!(vault.outline(&book), Some(outline.clone()));
+        assert_eq!(
+            vault.outline_chapters(&outline),
+            [chapter.clone(), next.clone()]
+        );
+        assert_eq!(
+            vault
+                .chapters(&book)
+                .into_iter()
+                .map(|item| item.path)
+                .collect::<Vec<_>>(),
+            [Some(chapter.clone()), Some(next)]
+        );
+        let previous = vault.entries[&book].text.clone();
+        fs::write(directory.path().join(&chapter), "External edit").unwrap();
+        assert!(
+            vault
+                .split_chapter(&book, &chapter, "head".into(), "tail".into())
+                .is_err()
+        );
+        assert_eq!(
+            fs::read_to_string(directory.path().join(chapter)).unwrap(),
+            "External edit"
+        );
+        assert_eq!(
+            fs::read_to_string(directory.path().join(book)).unwrap(),
+            previous
+        );
+        assert!(!directory.path().join("Texts/Part I/Chapter 2.md").exists());
+    }
+}

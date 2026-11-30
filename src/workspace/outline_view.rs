@@ -1,0 +1,416 @@
+use std::path::{Path, PathBuf};
+
+use ely_core::{
+    buttons::IconButton,
+    primitives::IconName,
+    theme::{ActiveTheme, ControlSize},
+};
+use gpui::{
+    AppContext, Context, Div, IntoElement, ParentElement, Render, Styled, Window, div, prelude::*,
+    px,
+};
+
+use super::{
+    Form, Workspace,
+    view::{button, column, icon, icon_button, row, small_label},
+};
+use crate::{
+    outline::Outline,
+    vault::{Kind, Vault, word_count},
+};
+
+struct OutlineDrag {
+    slot: usize,
+    path: PathBuf,
+    index: usize,
+    label: String,
+}
+
+struct DragLabel(String);
+
+impl Render for DragLabel {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = &cx.theme().colors;
+        div()
+            .font_family(cx.theme().font_family.clone())
+            .px_3()
+            .py_2()
+            .rounded(px(5.))
+            .bg(colors.overlay)
+            .text_color(colors.fg)
+            .child(self.0.clone())
+    }
+}
+
+impl Workspace {
+    pub(super) fn structured_outline(
+        &self,
+        slot: usize,
+        path: &Path,
+        vault: &Vault,
+        cx: &Context<Self>,
+    ) -> Div {
+        let colors = &cx.theme().colors;
+        let writing = &self.appearance.typography;
+        let outline = Outline::read(vault, path);
+        let source = &vault.entries[path].text;
+        let pane = &self.panes[slot];
+        let form = self
+            .form
+            .filter(|(owner, _)| *owner == slot)
+            .map(|(_, form)| form);
+        let numbering = outline.numbering();
+        let mut hidden = vec![false; outline.rows.len()];
+        for (index, item) in outline.rows.iter().enumerate() {
+            if let Some(parent) = item.parent {
+                hidden[index] = hidden[parent] || pane.outline_closed.contains(&parent);
+            }
+        }
+        let nested_draft = match form {
+            Some(Form::OutlineAdd(Some(index)) | Form::OutlineAfter(index)) => {
+                let branch = &outline.rows[index];
+                let depth = branch.depth + usize::from(form == Some(Form::OutlineAdd(Some(index))));
+                let after = outline
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .rfind(|(index, row)| {
+                        !hidden[*index] && (branch.start..branch.end).contains(&row.start)
+                    })
+                    .map(|(index, _)| index);
+                after.map(|after| (after, px(18. * depth.min(12) as f32 + 26.)))
+            }
+            _ => None,
+        };
+        let mut rows = Vec::new();
+        let books = vault.entries.iter().filter(|(book, entry)| {
+            entry.kind == Kind::Manuscript && vault.outline(book).as_deref() == Some(path)
+        });
+        for (index, item) in outline.rows.iter().enumerate() {
+            if hidden[index] {
+                continue;
+            }
+            let has_children = outline
+                .rows
+                .get(index + 1)
+                .is_some_and(|next| next.parent == Some(index));
+            let closed = pane.outline_closed.contains(&index);
+            let editing_title = form == Some(Form::OutlineTitle(index));
+            let editing_note = form == Some(Form::OutlineNote(index));
+            let number = numbering[index].clone();
+            // Mount the toolbar during render so hover cannot change its display during paint.
+            let show_actions = pane.outline_hover == Some(index);
+            let title = outline.title(index, source);
+            let title = if title.is_empty() {
+                item.chapters
+                    .first()
+                    .map_or_else(String::new, |path| vault.entries[path].title.clone())
+            } else {
+                title
+            };
+            let note = outline.note(index, source);
+            let label = if title.is_empty() {
+                "Untitled section".to_owned()
+            } else {
+                title
+            };
+            let inset = px(18. * item.depth.min(12) as f32);
+            let drag = OutlineDrag {
+                slot,
+                path: path.to_owned(),
+                index,
+                label: label.clone(),
+            };
+            let label = gpui::StyledText::new(label);
+            let label_layout = label.layout().clone();
+            let drop_path = path.to_owned();
+
+            rows.push(
+                column()
+                    .id(gpui::SharedString::from(format!("{}/outline-row/{index}", path.display())))
+                    .debug_selector(move || format!("outline-row-{index}"))
+                    .group("outline-row")
+                    .ml(inset)
+                    .border_l_1()
+                    .border_color(if item.depth > 0 {
+                        colors.border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .pl_2()
+                    .py_1()
+                    .gap_1()
+                    .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
+                        let current = &mut view.panes[slot].outline_hover;
+                        if *hovered && *current != Some(index) {
+                            *current = Some(index);
+                            cx.notify();
+                        } else if !hovered && *current == Some(index) {
+                            *current = None;
+                            cx.notify();
+                        }
+                    }))
+                    .drag_over::<OutlineDrag>(|style, _, _, cx| {
+                        style.bg(cx.theme().colors.accent.opacity(0.15))
+                    })
+                    .on_drop(cx.listener(move |view, drag: &OutlineDrag, _, cx| {
+                        if view.flush_inline(cx)
+                            && drag.slot == slot
+                            && drag.path == drop_path
+                            && view.panes[slot].document() == Some(&drop_path)
+                            && let Err(error) = view.update_outline(slot, |outline, source| {
+                                outline.move_row(source, drag.index, index)
+                            })
+                        {
+                            view.set_status(error, cx);
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        row()
+                            .min_h(px(33.))
+                            .gap_1()
+                            .child(
+                                div()
+                                    .id(("drag-section", index))
+                                    .cursor(gpui::CursorStyle::OpenHand)
+                                    .p_1()
+                                    .opacity(0.)
+                                    .group_hover("outline-row", |style| style.opacity(1.))
+                                    .tooltip(|_, cx| {
+                                        cx.new(|_| DragLabel("Drag to reorder this section".into()))
+                                            .into()
+                                    })
+                                    .on_drag(drag, |drag, _, _, cx| {
+                                        cx.new(|_| DragLabel(drag.label.clone()))
+                                    })
+                                    .child(icon(IconName::GripVertical, colors.fg_muted)),
+                            )
+                            .when(has_children, |line| {
+                                line.child(
+                                    IconButton::new(
+                                        ("fold", index),
+                                        if closed {
+                                            IconName::ChevronRight
+                                        } else {
+                                            IconName::ChevronDown
+                                        },
+                                    )
+                                    .tooltip(if closed {
+                                        "Expand section"
+                                    } else {
+                                        "Collapse section"
+                                    })
+                                    .size(ControlSize::Sm)
+                                    .on_click(cx.listener(
+                                        move |view, _, _, cx| {
+                                            let pane = &mut view.panes[slot];
+                                            if !pane.outline_closed.remove(&index) {
+                                                pane.outline_closed.insert(index);
+                                            }
+                                            cx.notify();
+                                        },
+                                    )),
+                                )
+                            })
+                            .child(div().min_w(px(23.)).text_size(px(11.)).text_color(colors.fg_muted).child(number))
+                            .when_else(
+                                editing_title,
+                                |line| {
+                                    line.child(
+                                        self.inline_outline_field(
+                                            slot,
+                                            Form::OutlineTitle(index),
+                                            cx,
+                                        )
+                                        .flex_1()
+                                        .min_w_0()
+                                        .when(item.depth == 0, |el| {
+                                            el.font_weight(gpui::FontWeight::SEMIBOLD)
+                                        }),
+                                    )
+                                },
+                                |line| {
+                                    line.child(
+                                        div()
+                                            .id(("edit-outline-title", index))
+                                            .cursor(gpui::CursorStyle::IBeam)
+                                            .flex_1()
+                                            .px_1()
+                                            .py_1()
+                                            .min_w_0()
+                                            .text_size(px(writing.writing_size))
+                                            .line_height(px(writing.line_height))
+                                            .when(item.depth == 0, |label| {
+                                                label.font_weight(gpui::FontWeight::SEMIBOLD)
+                                            })
+                                            .child(label)
+                                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                                                let offset = label_layout.index_for_position(event.position).unwrap_or_else(|offset| offset);
+                                                view.show_form(slot, Form::OutlineTitle(index), window, cx);
+                                                if view.form == Some((slot, Form::OutlineTitle(index))) {
+                                                    view.form_input.update(cx, |input, cx| {
+                                                        let offset = input.text().floor_char_boundary(offset.min(input.text().len()));
+                                                        input.select(offset..offset, cx);
+                                                    });
+                                                }
+                                            })),
+                                    )
+                                },
+                            )
+                            .children(item.chapters.iter().enumerate().map(|(index, path)| {
+                                let target = path.clone();
+                                let chapter = &vault.entries[path];
+                                let hint = chapter.title.clone();
+                                div()
+                                    .id(("chapter-word-count", index))
+                                    .flex_shrink_0()
+                                    .px_2()
+                                    .py_1()
+                                    .rounded(px(5.))
+                                    .bg(colors.surface)
+                                    .text_color(colors.fg_muted)
+                                    .text_size(px(11.))
+                                    .cursor_pointer()
+                                    .hover(|style| {
+                                        style.text_color(colors.accent)
+                                    })
+                                    .child(format!(
+                                        "{} words",
+                                        word_count(&chapter.text)
+                                    ))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| DragLabel(hint.clone())).into()
+                                    })
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.open_document(slot, target.clone(), window, cx)
+                                    }))
+                            }))
+                            .when(show_actions, |line| line.child(row()
+                                .flex_shrink_0().px_1().rounded(px(5.)).bg(colors.overlay)
+                                .child(icon_button(("row-add", index), "Add subsection", IconName::Plus, cx,
+                                    move |view, window, cx| view.show_form(slot, Form::OutlineAdd(Some(index)), window, cx)))
+                                .child(icon_button(("row-note", index), "Edit note", IconName::StickyNote, cx,
+                                    move |view, window, cx| view.show_form(slot, Form::OutlineNote(index), window, cx)))
+                                .child(icon_button(("row-link", index), "Attach text", IconName::Link, cx,
+                                    move |view, window, cx| view.show_form(slot, Form::Attach(Some(index)), window, cx)))
+                                .child(icon_button(("row-remove", index), "Remove section", IconName::Trash2, cx,
+                                    move |view, window, cx| view.show_form(slot, Form::OutlineDelete(index), window, cx)))))
+                    )
+                    .when_else(
+                        editing_note,
+                        |body| {
+                            body.child(
+                                self.inline_outline_field(slot, Form::OutlineNote(index), cx)
+                                    .ml_5(),
+                            )
+                        },
+                        |body| {
+                            body.when(!note.is_empty(), |body| {
+                                body.child(
+                                    div()
+                                        .id(("edit-note", index))
+                                        .ml_5()
+                                        .text_size(px(writing.writing_size))
+                                        .line_height(px(writing.line_height))
+                                        .text_color(colors.fg_muted)
+                                        .cursor_pointer()
+                                        .child(note)
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.show_form(
+                                                slot,
+                                                Form::OutlineNote(index),
+                                                window,
+                                                cx,
+                                            )
+                                        })),
+                                )
+                            })
+                        },
+                    )
+                    .into_any_element(),
+            );
+
+            if let Some((after, inset)) = nested_draft
+                && index == after
+            {
+                rows.push(
+                    self.inline_outline_field(slot, form.unwrap(), cx)
+                        .ml(inset)
+                        .into_any_element(),
+                );
+            }
+        }
+        column()
+            .gap_3()
+            .children(books.map(|(path, entry)| {
+                let target = path.clone();
+                row()
+                    .gap_2()
+                    .child(small_label("Followed by", colors.fg_muted))
+                    .child(button(
+                        format!("followed-by/{}", path.display()),
+                        entry.title.clone(),
+                        IconName::BookOpen,
+                        cx,
+                        move |view, window, cx| {
+                            view.open_document(slot, target.clone(), window, cx)
+                        },
+                    ))
+            }))
+            .child(column().gap_1().children(rows))
+            .when(form == Some(Form::OutlineAdd(None)), |body| {
+                body.child(self.inline_outline_field(slot, Form::OutlineAdd(None), cx))
+            })
+            .when(form.is_some_and(Form::inline), |body| {
+                body.children(
+                    self.form_error
+                        .as_ref()
+                        .map(|message| div().text_color(colors.danger).child(message.clone())),
+                )
+            })
+            .child(
+                row()
+                    .gap_2()
+                    .child(icon_button(
+                        ("append-section", slot),
+                        "Add section",
+                        IconName::Plus,
+                        cx,
+                        move |view, window, cx| {
+                            view.show_form(slot, Form::OutlineAdd(None), window, cx)
+                        },
+                    ))
+                    .child(icon_button(
+                        ("append-text", slot),
+                        "Attach text",
+                        IconName::Link,
+                        cx,
+                        move |view, window, cx| {
+                            view.show_form(slot, Form::Attach(None), window, cx)
+                        },
+                    )),
+            )
+    }
+    fn inline_outline_field(
+        &self,
+        slot: usize,
+        form: Form,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let writing = &self.appearance.typography;
+        div()
+            .id("inline-outline-input")
+            .px_1()
+            .py_1()
+            .min_w_0()
+            .text_size(px(writing.writing_size))
+            .line_height(px(writing.line_height))
+            .child(self.form_input.clone())
+            .on_mouse_down_out(cx.listener(move |view, _, window, cx| {
+                if view.form == Some((slot, form)) {
+                    view.close_form(window, cx);
+                }
+            }))
+    }
+}
