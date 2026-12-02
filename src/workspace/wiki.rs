@@ -473,6 +473,10 @@ impl Workspace {
                                             .filter(|entry| entry.starts_with(path))
                                             .count();
                                         let category = (*path).clone();
+                                        let description = vault
+                                            .wiki_category(path)
+                                            .map(|metadata| metadata.description.trim())
+                                            .filter(|description| !description.is_empty());
                                         row()
                                             .id(SharedString::from(format!(
                                                 "category-card/{}",
@@ -485,11 +489,34 @@ impl Workspace {
                                             .hover(|style| style.bg(colors.hover))
                                             .child(icon(IconName::Folder, colors.accent))
                                             .child(
-                                                div()
+                                                column()
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .truncate()
-                                                    .child(display_name(path)),
+                                                    .gap_1()
+                                                    .child(
+                                                        div().truncate().child(display_name(path)),
+                                                    )
+                                                    .children(description.map(|description| {
+                                                        let paragraph_end = description
+                                                            .split_inclusive('\n')
+                                                            .take_while(|line| {
+                                                                !line.trim().is_empty()
+                                                            })
+                                                            .map(str::len)
+                                                            .sum();
+                                                        div()
+                                                            .debug_selector(|| {
+                                                                "wiki-category-description".into()
+                                                            })
+                                                            .text_size(px(12.))
+                                                            .line_height(px(17.))
+                                                            .text_color(colors.fg_muted)
+                                                            .child(
+                                                                description[..paragraph_end]
+                                                                    .trim_end()
+                                                                    .to_owned(),
+                                                            )
+                                                    })),
                                             )
                                             .child(
                                                 div()
@@ -555,6 +582,24 @@ impl Workspace {
 }
 
 impl Workspace {
+    pub(super) fn save_category_description(
+        &mut self,
+        slot: usize,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let text = self.form_input.read(cx).text().to_owned();
+        match self.submit_wiki_field(slot, Form::CategoryDescription, &text, cx) {
+            Ok(()) => {
+                self.form_error = None;
+                true
+            }
+            Err(error) => {
+                self.set_status(error, cx);
+                false
+            }
+        }
+    }
+
     pub(super) fn submit_wiki_field(
         &mut self,
         slot: usize,
@@ -571,6 +616,9 @@ impl Workspace {
             let vault = self.vault.as_mut().unwrap();
             let mut category = vault.wiki_category(&folder).cloned().unwrap_or_default();
             if form == Form::CategoryDescription {
+                if category.description == input {
+                    return Ok(());
+                }
                 category.description = input.to_owned();
             } else {
                 let name = wiki_fact_name(input)?;
@@ -837,7 +885,10 @@ impl Workspace {
             .min_w_0()
             .child(self.form_input.clone())
             .on_mouse_down_out(cx.listener(move |view, _, window, cx| {
-                if view.form == Some((slot, form)) {
+                if view.form == Some((slot, form))
+                    && (form != Form::CategoryDescription
+                        || view.save_category_description(slot, cx))
+                {
                     view.close_form(window, cx);
                 }
             }))
@@ -859,8 +910,7 @@ impl Workspace {
                 })
                 .child(self.wiki_inline_input(slot, form, cx));
         }
-        let direct_click = matches!(form, Form::WikiFact(_))
-            || (form == Form::CategoryDescription && label == "Add a description");
+        let direct_click = matches!(form, Form::WikiFact(_) | Form::CategoryDescription);
         div().child(
             div()
                 .id(format!("wiki-editable-{form:?}"))

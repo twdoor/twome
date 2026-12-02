@@ -25,7 +25,7 @@ The library remembers opened vaults. **Remove from library** forgets a vault and
 
 Use **Ctrl+Space** to find a document. Use **Ctrl+N** to create a text, **Ctrl+O** for a vault folder path, **Ctrl+S** to save, and **Ctrl+K** to insert a local link while editing. On macOS, use Command for those four shortcuts.
 
-Click the chapter count in a manuscript to open its contents. A manuscript can keep an ordered list of chapter links with an empty `outline` field. Use **Link outline** to match existing drafts to uniquely named outline rows and add any remaining drafts as new rows. The outline controls reading order when linked, and the manuscript keeps its own chapter links. Chapters linked only from the outline also appear in the manuscript.
+Hover a mark at the left edge of a manuscript pane to preview its chapter. Click the mark to jump there, or click the chapter count to open the full contents. A manuscript can keep an ordered list of chapter links with an empty `outline` field. Use **Link outline** to match existing drafts to uniquely named outline rows and add any remaining drafts as new rows. The outline controls reading order when linked, and the manuscript keeps its own chapter links. Chapters linked only from the outline also appear in the manuscript.
 
 ```markdown
 <!-- twome: manuscript -->

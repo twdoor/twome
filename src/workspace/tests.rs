@@ -2,6 +2,42 @@ use super::*;
 use gpui::{KeyDownEvent, Keystroke, TestAppContext, px, size};
 
 #[gpui::test]
+fn vault_home_browses_one_category_in_a_grid(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    vault.create(Kind::Manuscript, "First").unwrap();
+    vault.create(Kind::Manuscript, "Second").unwrap();
+    let wiki = vault.create_wiki("World").unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let first = app.debug_bounds("home-card/Manuscripts/First.md").unwrap();
+    let second = app.debug_bounds("home-card/Manuscripts/Second.md").unwrap();
+    assert_eq!(first.top(), second.top());
+    assert!(first.right() < second.left());
+    assert!(app.debug_bounds("home-card/Wikis/World").is_none());
+    let wikis = app.debug_bounds("home-category-Wikis").unwrap();
+    app.simulate_click(wikis.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("home-card/Manuscripts/First.md").is_none());
+    let world = app.debug_bounds("home-card/Wikis/World").unwrap();
+    app.simulate_click(world.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.panes[0].page == Page::Wiki(wiki))
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn enter_splits_chapters_and_standalone_texts(cx: &mut TestAppContext) {
     let vault_dir = tempfile::tempdir().unwrap();
     let config_dir = tempfile::tempdir().unwrap();
@@ -580,13 +616,20 @@ fn manuscript_chapters_keep_their_edits_when_focus_and_panes_change(cx: &mut Tes
         })
         .unwrap();
     cx.simulate_input(handle.into(), " continues");
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let marker = app.debug_bounds("chapter-marker-0-1").unwrap();
+    app.simulate_mouse_move(marker.center(), None, gpui::Modifiers::default());
+    cx.dispatcher.advance_clock(Duration::from_millis(500));
+    cx.run_until_parked();
+    assert!(app.debug_bounds("chapter-preview-title").is_some());
+    assert!(app.debug_bounds("chapter-preview-excerpt").is_some());
+    app.simulate_click(marker.center(), gpui::Modifiers::default());
     handle
-        .update(cx, |view, window, cx| {
-            view.start_editor(0, second.clone(), None, window, cx);
+        .update(cx, |view, _, _| {
+            assert_eq!(view.panes[0].editor().unwrap().path, second);
             assert!(view.panes[1].editor().is_none());
         })
         .unwrap();
-    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     let body = app.debug_bounds("click-to-edit").unwrap();
     app.simulate_click(body.center(), gpui::Modifiers::default());
     handle
@@ -1155,6 +1198,38 @@ fn wiki_category_defaults_and_infobox_stay_connected_to_markdown(cx: &mut TestAp
     assert!(app.debug_bounds("wiki-inline-field").is_some());
     cx.simulate_input(handle.into(), "People in the story.");
     cx.simulate_keystrokes(handle.into(), "enter");
+    cx.simulate_input(handle.into(), "Includes major and minor characters.");
+    cx.simulate_keystrokes(handle.into(), "enter enter");
+    cx.simulate_input(handle.into(), "A second paragraph.");
+    assert!(app.debug_bounds("wiki-inline-field").is_some());
+    assert_eq!(
+        Vault::open(directory.path())
+            .unwrap()
+            .wiki_category(&category)
+            .unwrap()
+            .description,
+        "People in the story.\nIncludes major and minor characters.\n\nA second paragraph."
+    );
+    handle
+        .update(cx, |view, window, cx| {
+            view.navigate(0, Page::Wiki(root.clone()), window, cx);
+        })
+        .unwrap();
+    let summary = app.debug_bounds("wiki-category-description").unwrap();
+    assert!(summary.size.height >= px(34.));
+    assert!(summary.size.height < px(51.));
+    app.simulate_click(summary.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.panes[0].page == Page::Wiki(category.clone()));
+        })
+        .unwrap();
+    let saved_description = app
+        .debug_bounds("wiki-editable-CategoryDescription")
+        .unwrap();
+    app.simulate_click(saved_description.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("wiki-inline-field").is_some());
+    cx.simulate_keystrokes(handle.into(), "escape");
     let edit = |cx: &mut TestAppContext, form, value: &str| {
         handle
             .update(cx, |view, window, cx| view.show_form(0, form, window, cx))
@@ -1238,7 +1313,7 @@ fn wiki_category_defaults_and_infobox_stay_connected_to_markdown(cx: &mut TestAp
     let mut reopened = Vault::open(directory.path()).unwrap();
     assert_eq!(
         reopened.wiki_category(&category).unwrap().description,
-        "People in the story."
+        "People in the story.\nIncludes major and minor characters.\n\nA second paragraph."
     );
     assert_eq!(reopened.aliases(&entry).collect::<Vec<_>>(), ["Vesper"]);
     assert_eq!(reopened.saved_tags(&entry), ["character"]);

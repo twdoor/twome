@@ -13,20 +13,44 @@ use ely_documents::{
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    SharedString, Styled, Window, canvas, div, point, prelude::*, px,
+    Render, SharedString, Styled, Window, canvas, div, point, prelude::*, px,
 };
 
 use super::{
     Form, WikiHover, Workspace,
     editor::Editor,
     live, references,
-    view::{button, column, icon_button, row, small_label},
+    view::{button, column, icon_button, preview_card, preview_excerpt, row, small_label},
 };
 use crate::vault::{Chapter, Kind, Vault, file_title, text_title_end, wiki_title, word_count};
 
 pub(super) const READING_TEXT_SIZE: TextSize = TextSize::Lg;
 // MarkdownRenderer uses this leading for its body.
 pub(super) const READING_LINE_SPACING: f32 = 1.6;
+
+struct ChapterPreview {
+    title: SharedString,
+    excerpt: SharedString,
+}
+
+impl Render for ChapterPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().pt(cx.theme().cursor_offset()).child(
+            preview_card(cx)
+                .child(
+                    small_label(self.title.clone(), cx.theme().colors.accent)
+                        .debug_selector(|| "chapter-preview-title".into())
+                        .truncate(),
+                )
+                .when(!self.excerpt.is_empty(), |card| {
+                    card.child(
+                        preview_excerpt(self.excerpt.clone())
+                            .debug_selector(|| "chapter-preview-excerpt".into()),
+                    )
+                }),
+        )
+    }
+}
 
 // Ely sizes Markdown in rems. Scope the rem size to the rendered Markdown so that
 // its body matches the writing preference and its headings and code scale with it.
@@ -165,6 +189,9 @@ impl Workspace {
         let chapter = pane.editor().filter(|editor| editor.path != path);
         let raw = pane.editors.contains_key(path);
         let chapters = (entry.kind == Kind::Manuscript && !raw).then(|| vault.chapters(path));
+        let chapter_markers = chapters
+            .as_ref()
+            .map(|chapters| self.chapter_markers(slot, chapters, vault, cx));
         let chapter_title = chapter.map(|editor| {
             chapters
                 .as_ref()
@@ -215,28 +242,35 @@ impl Workspace {
             .min_h_0()
             .children(pane.links.then(|| self.connections(slot, path, vault, cx)))
             .child(
-                ScrollArea::new(("writing", slot))
-                    .vertical()
-                    .track_scroll(&pane.scroll)
+                column()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .child(
-                        column()
-                            .max_w(px(self.appearance.layout.writing_width))
-                            .w_full()
-                            .mx_auto()
-                            .px_6()
-                            .pt(px(22.))
-                            .pb(px(76.))
-                            .gap_5()
-                            .when(entry.kind == Kind::Wiki, |body| {
-                                body.child(self.wiki_metadata(slot, path, vault, cx))
-                            })
-                            .child(body)
-                            .when(entry.kind == Kind::Wiki && !pane.links, |body| {
-                                body.child(self.wiki_relations(slot, path, vault, cx))
-                            }),
-                    ),
+                        ScrollArea::new(("writing", slot))
+                            .vertical()
+                            .track_scroll(&pane.scroll)
+                            .flex_1()
+                            .min_h_0()
+                            .child(
+                                column()
+                                    .max_w(px(self.appearance.layout.writing_width))
+                                    .w_full()
+                                    .mx_auto()
+                                    .px_6()
+                                    .pt(px(22.))
+                                    .pb(px(76.))
+                                    .gap_5()
+                                    .when(entry.kind == Kind::Wiki, |body| {
+                                        body.child(self.wiki_metadata(slot, path, vault, cx))
+                                    })
+                                    .child(body)
+                                    .when(entry.kind == Kind::Wiki && !pane.links, |body| {
+                                        body.child(self.wiki_relations(slot, path, vault, cx))
+                                    }),
+                            ),
+                    )
+                    .children(chapter_markers),
             )
             .child(
                 row()
@@ -254,6 +288,81 @@ impl Workspace {
                     })),
             )
             .into_any_element()
+    }
+
+    fn chapter_markers(
+        &self,
+        slot: usize,
+        chapters: &[Chapter],
+        vault: &Vault,
+        cx: &Context<Self>,
+    ) -> Div {
+        let pane = &self.panes[slot];
+        let colors = &cx.theme().colors;
+        column()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .justify_center()
+            .py_2()
+            .child(
+                column()
+                    .id(("chapter-markers", slot))
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .children(chapters.iter().enumerate().filter_map(|(index, chapter)| {
+                        let path = chapter.path.clone()?;
+                        let text = pane
+                            .editors
+                            .get(&path)
+                            .or_else(|| self.other_editor(slot, &path))
+                            .map_or(vault.entries[&path].text.as_str(), |editor| {
+                                editor.input.read(cx).text()
+                            });
+                        let body = body_without_title(text, &[&chapter.title, &file_title(&path)]);
+                        let title = SharedString::from(chapter.title.clone());
+                        let excerpt = SharedString::from(
+                            body.trim_start().chars().take(240).collect::<String>(),
+                        );
+                        let selected = pane.selected_editor.as_ref() == Some(&path);
+                        let muted = colors.fg_muted;
+                        let accent = colors.accent;
+                        Some(
+                            row()
+                                .id(index)
+                                .debug_selector(move || format!("chapter-marker-{slot}-{index}"))
+                                .w(px(24.))
+                                .h(px(15.))
+                                .flex_shrink_0()
+                                .justify_center()
+                                .cursor_pointer()
+                                .group("chapter-marker")
+                                .child(
+                                    div()
+                                        .w(px(if selected { 12. } else { 8. }))
+                                        .h(px(2.))
+                                        .rounded(px(1.))
+                                        .bg(if selected {
+                                            accent
+                                        } else {
+                                            muted.opacity(0.55)
+                                        })
+                                        .group_hover("chapter-marker", |mark| mark.bg(accent)),
+                                )
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| ChapterPreview {
+                                        title: title.clone(),
+                                        excerpt: excerpt.clone(),
+                                    })
+                                    .into()
+                                })
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.start_editor(slot, path.clone(), None, window, cx);
+                                })),
+                        )
+                    })),
+            )
     }
 
     fn manuscript(

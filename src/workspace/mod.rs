@@ -64,6 +64,10 @@ enum Form {
 }
 
 impl Form {
+    fn multiline(self) -> bool {
+        matches!(self, Self::OutlineNote(_) | Self::CategoryDescription)
+    }
+
     fn inline(self) -> bool {
         matches!(
             self,
@@ -105,6 +109,7 @@ struct WikiHover {
 #[derive(Default)]
 struct Pane {
     page: Page,
+    home_category: Option<Kind>,
     history: Vec<Page>,
     forward: Vec<Page>,
     editors: BTreeMap<PathBuf, Editor>,
@@ -649,6 +654,13 @@ impl Workspace {
     }
 
     fn flush_inline(&mut self, cx: &mut Context<Self>) -> bool {
+        if let Some((slot, Form::CategoryDescription)) = self.form {
+            if !self.save_category_description(slot, cx) {
+                return false;
+            }
+            self.form = None;
+            return true;
+        }
         let Some((slot, form)) = self.form.filter(|(_, form)| form.inline()) else {
             return true;
         };
@@ -759,13 +771,13 @@ impl Workspace {
         };
         self.form_input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx).placeholder(placeholder);
-            if matches!(form, Form::OutlineNote(_)) {
+            if form.multiline() {
                 input = input.multi_line(2, usize::MAX);
             }
             let len = initial.len();
             input.set_text(initial, cx);
             input.select(
-                if matches!(form, Form::OutlineTitle(_)) {
+                if matches!(form, Form::OutlineTitle(_) | Form::CategoryDescription) {
                     len..len
                 } else {
                     0..len
@@ -774,15 +786,23 @@ impl Workspace {
             );
             input
         });
-        self.form_subscription =
-            Some(
-                cx.subscribe_in(&self.form_input, window, |view, _, event, window, cx| {
-                    if *event == InputEvent::Submit {
-                        view.submit_form(window, cx);
+        self.form_subscription = Some(cx.subscribe_in(
+            &self.form_input,
+            window,
+            |view, input, event, window, cx| {
+                if *input != view.form_input {
+                    return;
+                }
+                if let Some((slot, Form::CategoryDescription)) = view.form {
+                    if *event == InputEvent::Changed {
+                        view.save_category_description(slot, cx);
                     }
-                    cx.notify();
-                }),
-            );
+                } else if *event == InputEvent::Submit {
+                    view.submit_form(window, cx);
+                }
+                cx.notify();
+            },
+        ));
         let focus = matches!(
             form,
             Form::Settings
@@ -1029,10 +1049,10 @@ impl Workspace {
             }
             return true;
         }
-        self.outline_keys(key, window, cx)
+        self.inline_form_keys(key, window, cx)
     }
 
-    fn outline_keys(
+    fn inline_form_keys(
         &mut self,
         key: &Keystroke,
         window: &mut Window,
@@ -1049,7 +1069,7 @@ impl Workspace {
             return false;
         }
         let notes = key.modifiers.secondary(cx);
-        if matches!(form, Form::OutlineNote(_)) {
+        if form.multiline() {
             if !key.modifiers.modified() || (notes && !key.modifiers.shift && !key.modifiers.alt) {
                 self.submit_form(window, cx);
                 return true;

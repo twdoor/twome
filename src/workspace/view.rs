@@ -8,7 +8,7 @@ use ely_core::{
     theme::{ActiveTheme, ControlSize, IconSize},
 };
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    AnyElement, App, ClickEvent, Context, Div, Hsla, IntoElement, KeyDownEvent, MouseButton,
     ParentElement, Render, SharedString, Styled, Window, div, prelude::*, px,
 };
 
@@ -42,6 +42,28 @@ pub(super) fn small_label(label: impl Into<SharedString>, color: Hsla) -> Div {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(color)
         .child(label.into())
+}
+
+pub(super) fn preview_card(cx: &App) -> Div {
+    let theme = cx.theme();
+    column()
+        .w(px(255.))
+        .p_3()
+        .gap_1()
+        .rounded(px(5.))
+        .bg(theme.colors.overlay)
+        .shadow_lg()
+        .font_family(theme.font_family.clone())
+        .text_size(px(13.))
+        .text_color(theme.colors.fg)
+}
+
+pub(super) fn preview_excerpt(excerpt: impl Into<SharedString>) -> Div {
+    div()
+        .line_height(px(16.))
+        .line_clamp(3)
+        .text_ellipsis()
+        .child(excerpt.into())
 }
 
 pub(super) fn display_name(path: &Path) -> String {
@@ -155,7 +177,9 @@ impl Workspace {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         if key == "escape" && !modifiers.modified() && self.form.is_some() {
-            self.close_form(window, cx);
+            if !matches!(self.form, Some((_, Form::CategoryDescription))) || self.flush_inline(cx) {
+                self.close_form(window, cx);
+            }
         } else if key == "escape"
             && !modifiers.modified()
             && self.panes[self.active].wiki_block.take().is_some()
@@ -446,7 +470,7 @@ impl Workspace {
                     ),
             )
             .child(match &pane.page {
-                Page::Home => self.vault_home(slot, vault, cx),
+                Page::Home => self.vault_home(slot, vault, pane_width, cx),
                 Page::Wiki(folder) => self.wiki(slot, folder, None, vault, pane_width, cx),
                 Page::Document(path) => {
                     if let Some((folder, _)) = self.wiki_context(slot) {
@@ -473,7 +497,7 @@ impl Workspace {
         }
         let label = match &self.panes[slot].page {
             Page::Home if self.split && slot == 1 => "Open beside".to_owned(),
-            Page::Home => "Vault home".to_owned(),
+            Page::Home => return div(),
             Page::Wiki(folder) => display_name(folder),
             Page::Document(path) => vault.entries[path].title.clone(),
         };
@@ -492,9 +516,22 @@ impl Workspace {
             .child(title.into())
     }
 
-    fn vault_home(&self, slot: usize, vault: &Vault, cx: &Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        let recent = self
+    fn vault_home(
+        &self,
+        slot: usize,
+        vault: &Vault,
+        pane_width: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = &cx.theme().colors;
+        let columns = if pane_width >= 820. {
+            3
+        } else if pane_width >= 480. {
+            2
+        } else {
+            1
+        };
+        let recent: Vec<_> = self
             .session
             .vaults
             .iter()
@@ -504,58 +541,47 @@ impl Workspace {
             .filter(|path| {
                 vault.entries.contains_key(*path) && !vault.exported_copies.contains(*path)
             })
-            .take(5);
-        let books = vault
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.kind == Kind::Manuscript);
-        let outlines = vault
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.kind == Kind::Outline);
-        let texts = vault.entries.iter().filter(|(path, entry)| {
-            entry.kind == Kind::Text && !vault.exported_copies.contains(*path)
-        });
-        let wikis: Vec<_> = vault.wikis().collect();
-
-        let sections = [
+            .take(3)
+            .collect();
+        let categories = [
             (
-                "Recent",
-                "recent",
-                recent
-                    .map(|path| self.document_row(slot, path, "recent", cx))
-                    .collect::<Vec<_>>(),
-            ),
-            (
+                Kind::Manuscript,
                 "Manuscripts",
-                "books",
-                books
-                    .map(|(path, _)| self.document_row(slot, path, "books", cx))
-                    .collect(),
+                "New manuscript",
+                Form::New(Kind::Manuscript),
             ),
             (
+                Kind::Outline,
                 "Outlines",
-                "outlines",
-                outlines
-                    .map(|(path, _)| self.document_row(slot, path, "outlines", cx))
-                    .collect(),
+                "New outline",
+                Form::New(Kind::Outline),
             ),
-            (
-                "Wikis",
-                "wikis",
-                wikis
-                    .into_iter()
-                    .map(|path| self.wiki_row(slot, path, cx))
-                    .collect(),
-            ),
-            (
-                "Texts",
-                "texts",
-                texts
-                    .map(|(path, _)| self.document_row(slot, path, "texts", cx))
-                    .collect(),
-            ),
+            (Kind::Wiki, "Wikis", "New wiki", Form::NewWiki),
+            (Kind::Text, "Texts", "New text", Form::New(Kind::Text)),
         ];
+        let groups = categories.map(|(kind, _, _, _)| {
+            if kind == Kind::Wiki {
+                vault.wikis().cloned().map(Page::Wiki).collect::<Vec<_>>()
+            } else {
+                vault
+                    .entries
+                    .iter()
+                    .filter_map(|(path, entry)| {
+                        (entry.kind == kind && !vault.exported_copies.contains(path))
+                            .then(|| Page::Document(path.clone()))
+                    })
+                    .collect()
+            }
+        });
+        let first = groups.iter().position(|pages| !pages.is_empty());
+        let category = self.panes[slot]
+            .home_category
+            .and_then(|kind| {
+                categories
+                    .iter()
+                    .position(|(candidate, _, _, _)| *candidate == kind)
+            })
+            .or(first);
         ScrollArea::new(("vault-home", slot))
             .vertical()
             .track_scroll(&self.panes[slot].scroll)
@@ -564,90 +590,197 @@ impl Workspace {
             .child(
                 column()
                     .w_full()
-                    .max_w(px(830.))
+                    .max_w(px(1120.))
                     .mx_auto()
                     .px_6()
-                    .pt(px(43.))
+                    .pt(px(28.))
                     .pb_8()
                     .gap_6()
-                    .child(self.page_title(display_name(&vault.root)))
                     .child(
-                        column()
-                            .gap_2()
-                            .child(small_label("Create from a template", colors.fg_muted))
+                        row()
+                            .justify_between()
+                            .flex_wrap()
+                            .gap_3()
                             .child(
-                                row().flex_wrap().gap_2().children(
-                                    [
-                                        ("Text", IconName::FileText, Form::New(Kind::Text)),
-                                        (
-                                            "Manuscript",
-                                            IconName::BookOpen,
-                                            Form::New(Kind::Manuscript),
-                                        ),
-                                        ("Outline", IconName::List, Form::New(Kind::Outline)),
-                                        ("Wiki", IconName::Globe, Form::NewWiki),
-                                    ]
-                                    .into_iter()
-                                    .map(
-                                        |(label, glyph, form)| {
-                                            Button::new(label, label)
-                                                .variant(ButtonVariant::Subtle)
-                                                .icon(glyph)
-                                                .on_click(cx.listener(
-                                                    move |view, _, window, cx| {
-                                                        view.show_form(slot, form, window, cx)
-                                                    },
-                                                ))
+                                self.page_title(display_name(&vault.root))
+                                    .min_w_0()
+                                    .truncate(),
+                            )
+                            .child(row().flex_wrap().gap_1().children(categories.map(
+                                |(kind, _, label, form)| {
+                                    button(
+                                        label,
+                                        label,
+                                        kind_icon(kind),
+                                        cx,
+                                        move |view, window, cx| {
+                                            view.show_form(slot, form, window, cx)
                                         },
-                                    ),
-                                ),
-                            ),
-                    )
-                    .when(
-                        vault.entries.is_empty() && vault.wikis().next().is_none(),
-                        |body| {
-                            body.child(div().text_color(colors.fg_muted).child(
-                                "Start with a template or add a Markdown file to this folder.",
-                            ))
-                        },
-                    )
-                    .children(
-                        sections
-                            .into_iter()
-                            .filter(|(_, _, rows)| !rows.is_empty())
-                            .map(|(label, key, rows)| {
-                                column()
-                                    .id((key, slot))
-                                    .gap_2()
-                                    .child(small_label(label, colors.fg_muted))
-                                    .child(
-                                        column()
-                                            .rounded(px(5.))
-                                            .bg(colors.surface)
-                                            .overflow_hidden()
-                                            .children(rows),
                                     )
-                            }),
-                    ),
+                                },
+                            ))),
+                    )
+                    .when(!recent.is_empty(), |home| {
+                        home.child(
+                            column()
+                                .gap_2()
+                                .child(small_label("Recent", colors.fg_muted))
+                                .child(
+                                    div()
+                                        .id("recent-documents")
+                                        .grid()
+                                        .grid_cols(columns)
+                                        .gap_3()
+                                        .children(recent.into_iter().enumerate().map(
+                                            |(index, path)| {
+                                                self.home_card(
+                                                    slot,
+                                                    Page::Document(path.clone()),
+                                                    index == 0,
+                                                    cx,
+                                                )
+                                            },
+                                        )),
+                                ),
+                        )
+                    })
+                    .when_some(category, |home, category| {
+                        home.child(
+                            column()
+                                .gap_3()
+                                .child(
+                                    row().flex_wrap().gap_2().children(
+                                        categories
+                                            .iter()
+                                            .zip(&groups)
+                                            .enumerate()
+                                            .filter(|(index, (_, pages))| {
+                                                *index == category || !pages.is_empty()
+                                            })
+                                            .map(|(index, (&(kind, label, _, _), _))| {
+                                                let tab = Button::new(label, label)
+                                                    .size(ControlSize::Sm)
+                                                    .variant(if index == category {
+                                                        ButtonVariant::Subtle
+                                                    } else {
+                                                        ButtonVariant::Ghost
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |view, _, _, cx| {
+                                                            view.panes[slot].home_category =
+                                                                Some(kind);
+                                                            cx.notify();
+                                                        },
+                                                    ));
+                                                div()
+                                                    .debug_selector(move || {
+                                                        format!("home-category-{label}")
+                                                    })
+                                                    .child(tab)
+                                            }),
+                                    ),
+                                )
+                                .child(
+                                    div()
+                                        .id("browse-documents")
+                                        .grid()
+                                        .grid_cols(columns)
+                                        .gap_3()
+                                        .children(
+                                            groups[category]
+                                                .iter()
+                                                .cloned()
+                                                .map(|page| self.home_card(slot, page, false, cx)),
+                                        ),
+                                )
+                                .when(groups[category].is_empty(), |section| {
+                                    section.child(div().text_color(colors.fg_muted).child(format!(
+                                        "No {} in this vault.",
+                                        categories[category].1.to_lowercase()
+                                    )))
+                                }),
+                        )
+                    })
+                    .when(first.is_none() && category.is_none(), |home| {
+                        home.child(
+                            div()
+                                .text_color(colors.fg_muted)
+                                .child("Create a document or add a Markdown file to this folder."),
+                        )
+                    }),
             )
             .into_any_element()
     }
 
-    fn wiki_row(&self, slot: usize, path: &Path, cx: &Context<Self>) -> AnyElement {
-        let path = path.to_owned();
+    fn home_card(
+        &self,
+        slot: usize,
+        page: Page,
+        recent: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        self.pick_row(
-            format!("wiki/{}", path.display()),
-            display_name(&path),
-            IconName::Globe,
-            None,
-            cx,
-        )
-        .child(icon(IconName::ChevronRight, colors.fg_muted))
-        .on_click(cx.listener(move |view, _, window, cx| {
-            view.navigate(slot, Page::Wiki(path.clone()), window, cx)
-        }))
-        .into_any_element()
+        let (path, title, kind) = match &page {
+            Page::Document(path) => {
+                let entry = &self.vault.as_ref().unwrap().entries[path];
+                (path, entry.title.clone(), entry.kind)
+            }
+            Page::Wiki(path) => (path, display_name(path), Kind::Wiki),
+            Page::Home => unreachable!(),
+        };
+        let default_folder = match &page {
+            Page::Wiki(_) => "Wikis",
+            _ => kind.folder(),
+        };
+        let folder = path
+            .parent()
+            .filter(|folder| !folder.as_os_str().is_empty() && *folder != Path::new(default_folder))
+            .map(|folder| folder.to_string_lossy().into_owned());
+        let id = format!("home-card/{}", path.display());
+        row()
+            .id(SharedString::from(id.clone()))
+            .debug_selector(move || id.clone())
+            .tab_index(0)
+            .min_w_0()
+            .min_h(px(68.))
+            .px_3()
+            .py_2()
+            .gap_3()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(if recent {
+                colors.accent.opacity(0.35)
+            } else {
+                colors.border
+            })
+            .bg(if recent { colors.hover } else { colors.surface })
+            .hover(|style| style.bg(colors.active))
+            .focus_visible(|style| style.border_color(colors.focus))
+            .cursor_pointer()
+            .child(icon(kind_icon(kind), colors.accent))
+            .child(
+                column()
+                    .min_w_0()
+                    .flex_1()
+                    .child(
+                        div()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(title),
+                    )
+                    .children(folder.map(|folder| {
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(colors.fg_muted)
+                            .child(folder)
+                    })),
+            )
+            .on_click(
+                cx.listener(move |view, _, window, cx| {
+                    view.navigate(slot, page.clone(), window, cx)
+                }),
+            )
     }
 
     pub(super) fn document_row(
@@ -735,20 +868,14 @@ impl Workspace {
             location.y - height - px(5.)
         };
         Some(
-            column()
+            preview_card(cx)
                 .id(("wiki-preview", slot))
                 .absolute()
                 .left(left)
                 .top(top.max(px(3.)))
-                .w(px(255.))
                 .h(height)
                 .overflow_hidden()
-                .p_3()
-                .gap_1()
                 .cursor_pointer()
-                .rounded(px(5.))
-                .bg(colors.overlay)
-                .shadow_lg()
                 .occlude()
                 .hover(|style| style.bg(colors.surface))
                 .on_hover(cx.listener(move |view, inside: &bool, _, cx| {
@@ -777,14 +904,7 @@ impl Workspace {
                         .child(icon(IconName::ArrowUpRight, colors.fg_muted)),
                 )
                 .when(!excerpt.is_empty(), |card| {
-                    card.child(
-                        div()
-                            .text_color(colors.fg)
-                            .line_height(px(16.))
-                            .line_clamp(3)
-                            .text_ellipsis()
-                            .child(excerpt.to_owned()),
-                    )
+                    card.child(preview_excerpt(excerpt.to_owned()))
                 })
                 .into_any_element(),
         )
