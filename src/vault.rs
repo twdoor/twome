@@ -735,6 +735,21 @@ impl Vault {
         mentions
     }
 
+    pub fn editor_references(&self, from: &Path, text: &str) -> Vec<Mention> {
+        let mut references = self.mentions(from, text);
+        references.extend(written_links(text).into_iter().filter_map(|link| {
+            if link.wiki {
+                return None;
+            }
+            Some(Mention {
+                target: self.resolve_link(from, &link)?,
+                span: link.span,
+                label: link.label,
+            })
+        }));
+        references
+    }
+
     pub fn reading_markdown(&self, from: &Path, text: &str) -> String {
         let mut rendered = self.normalize_wiki_links(from, text);
         for mention in self.mentions(from, &rendered).into_iter().rev() {

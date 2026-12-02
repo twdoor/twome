@@ -25,7 +25,7 @@ use gpui::{
 };
 
 use crate::{
-    config::{self, Appearance, Session},
+    config::{self, Appearance, Preference, Session},
     outline::Outline,
     vault::{Kind, Vault, internal_path, text_title_end},
 };
@@ -116,6 +116,7 @@ struct Pane {
     selected_editor: Option<PathBuf>,
     enter: Option<EnterSequence>,
     chapter_history: ChapterHistory,
+    chapter_marker_hover: Option<usize>,
     scroll: ScrollHandle,
     outline_closed: HashSet<usize>,
     outline_hover: Option<usize>,
@@ -169,6 +170,8 @@ pub struct Workspace {
     panes: [Pane; 2],
     active: usize,
     split: bool,
+    split_fraction: f32,
+    split_resize: Option<(gpui::Pixels, f32)>,
     status: Option<String>,
     form_error: Option<String>,
     autosave: Option<Task<()>>,
@@ -178,6 +181,7 @@ pub struct Workspace {
     form_subscription: Option<Subscription>,
     wiki_search: [Entity<TextInput>; 2],
     form: Option<(usize, Form)>,
+    settings_color: Option<(Preference, gpui::Hsla)>,
     pending_document: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
@@ -278,6 +282,8 @@ impl Workspace {
             panes: std::array::from_fn(|_| Pane::default()),
             active: 0,
             split: false,
+            split_fraction: 0.5,
+            split_resize: None,
             status,
             form_error: None,
             autosave: None,
@@ -287,6 +293,7 @@ impl Workspace {
             form_subscription: None,
             wiki_search,
             form: None,
+            settings_color: None,
             pending_document: None,
             _subscriptions: subscriptions,
         }
@@ -348,6 +355,8 @@ impl Workspace {
     fn reset_vault_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.active = 0;
         self.split = false;
+        self.split_fraction = 0.5;
+        self.split_resize = None;
         self.panes = std::array::from_fn(|_| Pane::default());
         for input in &self.wiki_search {
             input.update(cx, |input, cx| input.set_text("", cx));
@@ -446,6 +455,22 @@ impl Workspace {
         }
     }
 
+    fn swap_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.split || !self.flush_inline(cx) {
+            return;
+        }
+        for slot in 0..2 {
+            self.clear_hover(slot);
+            self.panes[slot].chapter_marker_hover = None;
+            self.panes[slot].wiki_resize = None;
+        }
+        self.split_resize = None;
+        self.panes.swap(0, 1);
+        self.wiki_search.swap(0, 1);
+        self.active = 1 - self.active;
+        self.close_form(window, cx);
+    }
+
     fn close_pane(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         if !self.flush_inline(cx) {
             return;
@@ -463,6 +488,7 @@ impl Workspace {
         self.panes[1] = Pane::default();
         self.wiki_search[1].update(cx, |input, cx| input.set_text("", cx));
         self.split = false;
+        self.split_resize = None;
         self.form = None;
         self.focus_pane(0, window, cx);
     }
@@ -631,6 +657,7 @@ impl Workspace {
         };
         let pane = &mut self.panes[slot];
         pane.page = page;
+        pane.chapter_marker_hover = None;
         pane.close_editor();
         pane.links = false;
         pane.relation_open = [false; 3];
@@ -690,6 +717,7 @@ impl Workspace {
             return;
         }
         self.active = slot;
+        self.settings_color = None;
         self.form = Some((slot, form));
         self.form_error = None;
         self.panes[slot].enter = None;
@@ -822,6 +850,7 @@ impl Workspace {
     }
 
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_color = None;
         self.pending_document = None;
         self.form = None;
         self.focus_pane(self.active, window, cx);
@@ -1380,7 +1409,7 @@ impl Workspace {
     ) {
         let path = internal_path(url).or_else(|| self.vault.as_ref()?.resolve(from, url, false));
         if let Some(path) = path {
-            self.open_document(slot, path, window, cx);
+            self.open_link(slot, path, window.modifiers().secondary(cx), window, cx);
         } else if ["https://", "http://", "mailto:"]
             .into_iter()
             .any(|prefix| url.starts_with(prefix))
@@ -1389,6 +1418,30 @@ impl Workspace {
         } else if !url.starts_with('#') {
             self.set_status(anyhow::anyhow!("Link could not be opened: {url}"), cx);
         }
+    }
+
+    fn open_link(
+        &mut self,
+        slot: usize,
+        path: PathBuf,
+        beside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !beside || self.panes[slot].document() == Some(path.as_path()) {
+            self.open_document(slot, path, window, cx);
+            return;
+        }
+        if !self
+            .vault
+            .as_ref()
+            .is_some_and(|vault| vault.entries.contains_key(&path))
+            || !self.flush_inline(cx)
+        {
+            return;
+        }
+        self.split = true;
+        self.open_document(1 - slot, path, window, cx);
     }
 }
 

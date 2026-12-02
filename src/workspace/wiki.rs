@@ -32,6 +32,7 @@ impl Workspace {
     ) -> AnyElement {
         let root = wiki_root(folder).expect("folder is within a wiki");
         let colors = &cx.theme().colors;
+        let sidebar_right = self.split && slot == 1;
         let compact = pane_width < 520.;
         let hidden = self.panes[slot].wiki_hidden.unwrap_or(compact);
         let default = if compact {
@@ -54,17 +55,24 @@ impl Workspace {
             .border_b_1()
             .border_color(colors.border)
             .child(
-                IconButton::new(("wiki-tree", slot), IconName::PanelLeft)
-                    .size(ControlSize::Sm)
-                    .tooltip(if hidden {
-                        "Show wiki categories"
+                IconButton::new(
+                    ("wiki-tree", slot),
+                    if sidebar_right {
+                        IconName::PanelRight
                     } else {
-                        "Hide wiki categories"
-                    })
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        view.panes[slot].wiki_hidden = Some(!hidden);
-                        cx.notify();
-                    })),
+                        IconName::PanelLeft
+                    },
+                )
+                .size(ControlSize::Sm)
+                .tooltip(if hidden {
+                    "Show wiki categories"
+                } else {
+                    "Hide wiki categories"
+                })
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    view.panes[slot].wiki_hidden = Some(!hidden);
+                    cx.notify();
+                })),
             )
             .child(button(
                 ("wiki-root", slot),
@@ -92,13 +100,15 @@ impl Workspace {
 
         row()
             .id(("wiki-body", slot))
+            .when(sidebar_right, |body| body.flex_row_reverse())
             .on_mouse_move(
                 cx.listener(move |view, event: &gpui::MouseMoveEvent, _, cx| {
                     let pane = &mut view.panes[slot];
                     if event.pressed_button == Some(MouseButton::Left) {
                         if let Some((origin, start)) = pane.wiki_resize {
-                            let width =
-                                (start + f32::from(event.position.x - origin)).clamp(124., limit);
+                            let delta = f32::from(event.position.x - origin);
+                            let width = (start + if sidebar_right { -delta } else { delta })
+                                .clamp(124., limit);
                             if pane.wiki_width != Some(width) {
                                 pane.wiki_width = Some(width);
                                 cx.notify();
@@ -126,10 +136,12 @@ impl Workspace {
                 let query = self.wiki_search[slot].read(cx).text().trim().to_lowercase();
                 body.child(
                     column()
+                        .debug_selector(|| "wiki-sidebar".into())
                         .w(px(width))
                         .flex_shrink_0()
                         .min_h_0()
-                        .border_r_1()
+                        .when(sidebar_right, |sidebar| sidebar.border_l_1())
+                        .when(!sidebar_right, |sidebar| sidebar.border_r_1())
                         .border_color(colors.border)
                         .bg(colors.surface)
                         .child(
@@ -850,7 +862,13 @@ impl Workspace {
                                     IconName::ArrowUpRight,
                                     cx,
                                     move |view, window, cx| {
-                                        view.open_document(slot, target.clone(), window, cx)
+                                        view.open_link(
+                                            slot,
+                                            target.clone(),
+                                            window.modifiers().secondary(cx),
+                                            window,
+                                            cx,
+                                        )
                                     },
                                 )
                             }))

@@ -311,57 +311,84 @@ impl Workspace {
                     .id(("chapter-markers", slot))
                     .min_h_0()
                     .overflow_y_scroll()
-                    .children(chapters.iter().enumerate().filter_map(|(index, chapter)| {
-                        let path = chapter.path.clone()?;
-                        let text = pane
-                            .editors
-                            .get(&path)
-                            .or_else(|| self.other_editor(slot, &path))
-                            .map_or(vault.entries[&path].text.as_str(), |editor| {
-                                editor.input.read(cx).text()
-                            });
-                        let body = body_without_title(text, &[&chapter.title, &file_title(&path)]);
-                        let title = SharedString::from(chapter.title.clone());
-                        let excerpt = SharedString::from(
-                            body.trim_start().chars().take(240).collect::<String>(),
-                        );
-                        let selected = pane.selected_editor.as_ref() == Some(&path);
-                        let muted = colors.fg_muted;
-                        let accent = colors.accent;
-                        Some(
-                            row()
-                                .id(index)
-                                .debug_selector(move || format!("chapter-marker-{slot}-{index}"))
-                                .w(px(24.))
-                                .h(px(15.))
-                                .flex_shrink_0()
-                                .justify_center()
-                                .cursor_pointer()
-                                .group("chapter-marker")
-                                .child(
-                                    div()
-                                        .w(px(if selected { 12. } else { 8. }))
-                                        .h(px(2.))
-                                        .rounded(px(1.))
-                                        .bg(if selected {
-                                            accent
-                                        } else {
-                                            muted.opacity(0.55)
-                                        })
-                                        .group_hover("chapter-marker", |mark| mark.bg(accent)),
-                                )
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| ChapterPreview {
-                                        title: title.clone(),
-                                        excerpt: excerpt.clone(),
+                    .children(
+                        chapters
+                            .iter()
+                            .filter_map(|chapter| Some((chapter, chapter.path.clone()?)))
+                            .enumerate()
+                            .map(|(index, (chapter, path))| {
+                                let text = pane
+                                    .editors
+                                    .get(&path)
+                                    .or_else(|| self.other_editor(slot, &path))
+                                    .map_or(vault.entries[&path].text.as_str(), |editor| {
+                                        editor.input.read(cx).text()
+                                    });
+                                let body =
+                                    body_without_title(text, &[&chapter.title, &file_title(&path)]);
+                                let title = SharedString::from(chapter.title.clone());
+                                let excerpt = SharedString::from(
+                                    body.trim_start().chars().take(240).collect::<String>(),
+                                );
+                                let selected = pane.selected_editor.as_ref() == Some(&path);
+                                let muted = colors.fg_muted;
+                                let accent = colors.accent;
+                                let width = match pane
+                                    .chapter_marker_hover
+                                    .map(|hover| hover.abs_diff(index))
+                                {
+                                    Some(0) => 20.,
+                                    Some(1) => 15.,
+                                    _ => 10.,
+                                };
+                                row()
+                                    .id(index)
+                                    .debug_selector(move || {
+                                        format!("chapter-marker-{slot}-{index}")
                                     })
-                                    .into()
-                                })
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.start_editor(slot, path.clone(), None, window, cx);
-                                })),
-                        )
-                    })),
+                                    .w(px(24.))
+                                    .h(px(12.))
+                                    .flex_shrink_0()
+                                    .pl(px(3.))
+                                    .cursor_pointer()
+                                    .child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("chapter-mark-{slot}-{index}")
+                                            })
+                                            .w(px(width))
+                                            .h(px(2.))
+                                            .rounded(px(1.))
+                                            .bg(if selected {
+                                                accent
+                                            } else {
+                                                muted.opacity(0.55)
+                                            }),
+                                    )
+                                    .on_hover(cx.listener(move |view, inside: &bool, _, cx| {
+                                        let hovered = &mut view.panes[slot].chapter_marker_hover;
+                                        let next = if *inside {
+                                            Some(index)
+                                        } else {
+                                            hovered.filter(|previous| *previous != index)
+                                        };
+                                        if *hovered != next {
+                                            *hovered = next;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .tooltip(move |_, cx| {
+                                        cx.new(|_| ChapterPreview {
+                                            title: title.clone(),
+                                            excerpt: excerpt.clone(),
+                                        })
+                                        .into()
+                                    })
+                                    .on_click(cx.listener(move |view, _, window, cx| {
+                                        view.start_editor(slot, path.clone(), None, window, cx);
+                                    }))
+                            }),
+                    ),
             )
     }
 
@@ -723,7 +750,7 @@ impl Workspace {
             self.vault
                 .as_ref()
                 .unwrap()
-                .mentions(path, text)
+                .editor_references(path, text)
                 .into_iter()
                 .map(|mut mention| {
                     mention.span = references::label_span(text, mention.span);
@@ -789,7 +816,7 @@ impl Workspace {
                                 .any(|bounds| bounds.contains(&event.position))
                         }) {
                             cx.stop_propagation();
-                            view.open_document(slot, mention.target.clone(), window, cx);
+                            view.open_link(slot, mention.target.clone(), true, window, cx);
                         }
                     }
                 }),

@@ -20,6 +20,76 @@ pub struct Appearance {
     colors: Colors,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Preference {
+    Font,
+    Size,
+    Leading,
+    Measure,
+    Sidebar,
+    Background,
+    SidebarColor,
+    Surface,
+    Text,
+    Muted,
+    Accent,
+    AccentText,
+    Border,
+    Error,
+}
+
+impl Preference {
+    pub const PALETTE: [Self; 9] = [
+        Self::Background,
+        Self::SidebarColor,
+        Self::Surface,
+        Self::Text,
+        Self::Muted,
+        Self::Accent,
+        Self::AccentText,
+        Self::Border,
+        Self::Error,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Font => "Writing font",
+            Self::Size => "Font size",
+            Self::Leading => "Line height",
+            Self::Measure => "Writing width",
+            Self::Sidebar => "Wiki sidebar width",
+            Self::Background => "Background",
+            Self::SidebarColor => "Pane background",
+            Self::Surface => "Surface",
+            Self::Text => "Text",
+            Self::Muted => "Muted text",
+            Self::Accent => "Accent",
+            Self::AccentText => "Text on accent",
+            Self::Border => "Border",
+            Self::Error => "Error",
+        }
+    }
+
+    fn key(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Font => ("typography", "writing_font"),
+            Self::Size => ("typography", "writing_size"),
+            Self::Leading => ("typography", "line_height"),
+            Self::Measure => ("layout", "writing_width"),
+            Self::Sidebar => ("layout", "sidebar_width"),
+            Self::Background => ("colors", "background"),
+            Self::SidebarColor => ("colors", "sidebar"),
+            Self::Surface => ("colors", "surface"),
+            Self::Text => ("colors", "text_primary"),
+            Self::Muted => ("colors", "text_muted"),
+            Self::Accent => ("colors", "accent_primary"),
+            Self::AccentText => ("colors", "accent_text"),
+            Self::Border => ("colors", "border"),
+            Self::Error => ("colors", "error"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 enum ColorMode {
@@ -94,6 +164,26 @@ impl From<HexColor> for Hsla {
 }
 
 impl Appearance {
+    pub fn is_dark(&self) -> bool {
+        self.mode == ColorMode::Dark
+    }
+
+    pub fn palette_color(&self, preference: Preference) -> Hsla {
+        match preference {
+            Preference::Background => self.colors.background,
+            Preference::SidebarColor => self.colors.sidebar,
+            Preference::Surface => self.colors.surface,
+            Preference::Text => self.colors.text_primary,
+            Preference::Muted => self.colors.text_muted,
+            Preference::Accent => self.colors.accent_primary,
+            Preference::AccentText => self.colors.accent_text,
+            Preference::Border => self.colors.border,
+            Preference::Error => self.colors.error,
+            _ => unreachable!("only palette preferences have colors"),
+        }
+        .into()
+    }
+
     pub fn defaults() -> Self {
         let table: Table = toml::from_str(DEFAULT).expect("embedded config is valid");
         table["appearance"]
@@ -104,12 +194,16 @@ impl Appearance {
 
     pub fn load(directory: &Path) -> Result<Self> {
         let path = directory.join("config.toml");
+        Self::load_config(&path, read_toml(&path, true)?)
+    }
+
+    fn load_config(path: &Path, config: Option<Table>) -> Result<Self> {
         let mut merged: Table = toml::from_str(DEFAULT)?;
         merged.remove("include");
-        if let Some(config) = read_toml(&path, true)? {
-            add_layer(&mut merged, &path, config, &mut Vec::new())?;
+        if let Some(config) = config {
+            add_layer(&mut merged, path, config, &mut Vec::new())?;
         } else {
-            let theme = directory.join("theme.toml");
+            let theme = path.with_file_name("theme.toml");
             if let Some(layer) = read_toml(&theme, true)? {
                 add_layer(&mut merged, &theme, layer, &mut Vec::new())?;
             }
@@ -368,28 +462,59 @@ fn write_toml(directory: &Path, path: &Path, content: &str, replace: bool) -> Re
     Ok(())
 }
 
-pub fn write_preference(
-    directory: &Path,
-    preset: Option<bool>,
-    size: Option<f32>,
-    width: Option<f32>,
-) -> Result<()> {
-    let path = directory.join("config.toml");
-    let mut document: toml_edit::DocumentMut = fs::read_to_string(&path)?.parse()?;
-    if let Some(dark) = preset {
-        let scheme: toml_edit::DocumentMut = if dark { DEFAULT } else { LEGACY_DEFAULT }.parse()?;
+pub fn write_preset(directory: &Path, dark: bool) -> Result<Appearance> {
+    let scheme: toml_edit::DocumentMut = if dark { DEFAULT } else { LEGACY_DEFAULT }.parse()?;
+    update_config(directory, |document| {
         document["appearance"]["mode"] = scheme["appearance"]["mode"].clone();
         document["appearance"]["colors"] = scheme["appearance"]["colors"].clone();
-    }
-    if let Some(size) = size {
-        document["appearance"]["typography"]["writing_size"] = toml_edit::value(f64::from(size));
-        document["appearance"]["typography"]["line_height"] =
-            toml_edit::value(f64::from((size * 1.7).round()));
-    }
-    if let Some(width) = width {
-        document["appearance"]["layout"]["writing_width"] = toml_edit::value(f64::from(width));
-    }
-    write_toml(directory, &path, &document.to_string(), true)
+    })
+}
+
+pub fn write_preference(
+    directory: &Path,
+    preference: Preference,
+    input: &str,
+) -> Result<Appearance> {
+    let (table, key) = preference.key();
+    let mut minimum_line_height = None;
+    let value = match preference {
+        Preference::Font => {
+            ensure!(!input.is_empty(), "Enter a font family");
+            toml_edit::value(input)
+        }
+        Preference::Size | Preference::Leading | Preference::Measure | Preference::Sidebar => {
+            let pixels = input.parse::<f64>().context("Enter a number in pixels")?;
+            if preference == Preference::Size
+                && pixels > f64::from(Appearance::load(directory)?.typography.line_height)
+            {
+                minimum_line_height = Some(pixels);
+            }
+            toml_edit::value(pixels)
+        }
+        _ => {
+            HexColor::try_from(input.to_owned())?;
+            toml_edit::value(input)
+        }
+    };
+    update_config(directory, |document| {
+        document["appearance"][table][key] = value;
+        if let Some(height) = minimum_line_height {
+            document["appearance"]["typography"]["line_height"] = toml_edit::value(height);
+        }
+    })
+}
+
+fn update_config(
+    directory: &Path,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut),
+) -> Result<Appearance> {
+    let path = directory.join("config.toml");
+    let mut document: toml_edit::DocumentMut = fs::read_to_string(&path)?.parse()?;
+    edit(&mut document);
+    let source = document.to_string();
+    let appearance = Appearance::load_config(&path, Some(toml::from_str(&source)?))?;
+    write_toml(directory, &path, &source, true)?;
+    Ok(appearance)
 }
 
 #[cfg(test)]
@@ -405,7 +530,9 @@ mod tests {
             "[appearance.colors]\nbackground = \"#281d36\"\n",
         )
         .unwrap();
-        write_preference(root.path(), Some(false), Some(19.), Some(680.)).unwrap();
+        write_preset(root.path(), false).unwrap();
+        write_preference(root.path(), Preference::Size, "19").unwrap();
+        write_preference(root.path(), Preference::Measure, "680").unwrap();
         let source = fs::read_to_string(root.path().join("config.toml")).unwrap();
         assert!(source.contains("# Paths are relative"));
         let theme = Appearance::load(root.path()).unwrap();
@@ -413,6 +540,20 @@ mod tests {
         assert_eq!(theme.colors.background, HexColor(0x281d36));
         assert_eq!(theme.typography.writing_size, 19.);
         assert_eq!(theme.layout.writing_width, 680.);
+        write_preference(root.path(), Preference::Font, "Inter").unwrap();
+        write_preference(root.path(), Preference::Sidebar, "250").unwrap();
+        write_preference(root.path(), Preference::Accent, "#112233").unwrap();
+        let theme = write_preference(root.path(), Preference::Size, "32").unwrap();
+        assert_eq!(theme.typography.writing_font, "Inter");
+        assert_eq!(theme.typography.line_height, 32.);
+        assert_eq!(theme.layout.sidebar_width, 250.);
+        assert_eq!(theme.colors.accent_primary, HexColor(0x112233));
+        assert_eq!(theme.colors.background, HexColor(0x281d36));
+        let file = root.path().join("config.toml");
+        let saved = fs::read_to_string(&file).unwrap();
+        assert!(write_preference(root.path(), Preference::Leading, "20").is_err());
+        assert!(write_preference(root.path(), Preference::Accent, "invalid").is_err());
+        assert_eq!(fs::read_to_string(file).unwrap(), saved);
     }
 
     #[test]

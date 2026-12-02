@@ -2,6 +2,36 @@ use super::*;
 use gpui::{KeyDownEvent, Keystroke, TestAppContext, px, size};
 
 #[gpui::test]
+fn settings_color_picker_opens_inline(cx: &mut TestAppContext) {
+    let config = tempfile::tempdir().unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(None, config.path().to_owned(), window, cx)
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.show_form(0, Form::Settings, window, cx)
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let swatch = app.debug_bounds("settings-swatch-Background").unwrap();
+    app.simulate_click(swatch.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.form, Some((0, Form::Settings)));
+            assert_eq!(view.settings_color.unwrap().0, Preference::Background);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "escape");
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.form, Some((0, Form::Settings)));
+            assert!(view.settings_color.is_none());
+        })
+        .unwrap();
+}
+
+#[gpui::test]
 fn vault_home_browses_one_category_in_a_grid(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
@@ -618,7 +648,17 @@ fn manuscript_chapters_keep_their_edits_when_focus_and_panes_change(cx: &mut Tes
     cx.simulate_input(handle.into(), " continues");
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     let marker = app.debug_bounds("chapter-marker-0-1").unwrap();
+    let resting_mark = app.debug_bounds("chapter-mark-0-1").unwrap();
+    assert_eq!(resting_mark.size.width, px(10.));
     app.simulate_mouse_move(marker.center(), None, gpui::Modifiers::default());
+    let hovered_mark = app.debug_bounds("chapter-mark-0-1").unwrap();
+    assert_eq!(hovered_mark.size.width, px(20.));
+    assert_eq!(hovered_mark.left(), resting_mark.left());
+    assert!(hovered_mark.right() <= marker.right());
+    assert_eq!(
+        app.debug_bounds("chapter-mark-0-0").unwrap().size.width,
+        px(15.)
+    );
     cx.dispatcher.advance_clock(Duration::from_millis(500));
     cx.run_until_parked();
     assert!(app.debug_bounds("chapter-preview-title").is_some());
@@ -867,6 +907,100 @@ fn live_markdown_hides_delimiters_outside_the_active_line(cx: &mut TestAppContex
 }
 
 #[gpui::test]
+fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let draft = vault.create(Kind::Text, "Draft").unwrap();
+    let target = vault.create(Kind::Text, "Target").unwrap();
+    let wiki = vault.create_wiki("World").unwrap();
+    let label = "[A link]";
+    vault.save(&draft, format!("{label}(Target.md)")).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, draft.clone(), window, cx)
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let link = handle
+        .update(cx, |view, _, cx| {
+            let input = view.panes[0].editor().unwrap().input.read(cx);
+            input.bounds_for_range(0..label.len())[0].center()
+        })
+        .unwrap();
+    app.simulate_click(
+        link,
+        gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.split);
+            assert_eq!(view.panes[0].document(), Some(draft.as_path()));
+            assert_eq!(view.panes[1].document(), Some(target.as_path()));
+        })
+        .unwrap();
+
+    let divider = app.debug_bounds("split-divider").unwrap().center();
+    let modifiers = gpui::Modifiers::default();
+    app.simulate_event(gpui::MouseDownEvent {
+        position: divider,
+        modifiers,
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    let moved = divider + gpui::point(px(100.), px(0.));
+    app.simulate_mouse_move(moved, gpui::MouseButton::Left, modifiers);
+    assert_eq!(
+        app.debug_bounds("split-divider").unwrap().center().x,
+        moved.x
+    );
+    app.simulate_event(gpui::MouseUpEvent {
+        position: moved,
+        modifiers,
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            assert!(view.split_resize.is_none());
+            view.navigate(1, Page::Wiki(wiki.clone()), window, cx);
+            view.panes[1].wiki_hidden = Some(false);
+        })
+        .unwrap();
+    let sidebar = app.debug_bounds("wiki-sidebar").unwrap();
+    let wiki_divider = app.debug_bounds("wiki-sidebar-divider").unwrap();
+    assert!(sidebar.left() >= wiki_divider.right());
+    handle
+        .update(cx, |view, window, cx| {
+            view.swap_panes(window, cx);
+            assert_eq!(view.active, 0);
+            assert!(view.panes[0].page == Page::Wiki(wiki));
+            assert_eq!(view.panes[1].document(), Some(draft.as_path()));
+        })
+        .unwrap();
+    assert_eq!(
+        app.debug_bounds("split-divider").unwrap().center().x,
+        moved.x
+    );
+    let sidebar = app.debug_bounds("wiki-sidebar").unwrap();
+    let wiki_divider = app.debug_bounds("wiki-sidebar-divider").unwrap();
+    assert!(sidebar.right() <= wiki_divider.left());
+}
+
+#[gpui::test]
 fn links_follow_pane_history_and_search_allows_a_side_choice(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
@@ -887,6 +1021,24 @@ fn links_follow_pane_history_and_search_allows_a_side_choice(cx: &mut TestAppCon
         .update(cx, |view, window, cx| {
             view.open_document(0, draft.clone(), window, cx);
             assert!(!view.split);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let result = app.debug_bounds("picker/Wiki/A place.md").unwrap();
+    app.simulate_click(
+        result.center(),
+        gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+    handle
+        .update(cx, |view, window, cx| {
+            assert!(view.split && view.form.is_none());
+            assert_eq!(view.panes[0].document(), Some(draft.as_path()));
+            assert_eq!(view.panes[1].document(), Some(wiki.as_path()));
+            view.close_pane(1, window, cx);
         })
         .unwrap();
     cx.simulate_keystrokes(handle.into(), "ctrl-space");
@@ -1377,7 +1529,8 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
         .unwrap();
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     let original_heading = app.debug_bounds("markdown-heading-0").unwrap();
-    config::write_preference(config.path(), None, Some(25.), None).unwrap();
+    config::write_preference(config.path(), Preference::Leading, "43").unwrap();
+    config::write_preference(config.path(), Preference::Size, "25").unwrap();
     handle
         .update(cx, |view, _, cx| {
             view.update_theme(Appearance::load(config.path()), cx);
@@ -1535,6 +1688,20 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
         .update(cx, |view, _, _| {
             assert!(view.panes[0].wiki_block.is_none());
             assert_eq!(view.panes[0].wiki_hover.as_ref().unwrap().path, target);
+        })
+        .unwrap();
+    app.simulate_click(
+        link_position,
+        gpui::Modifiers {
+            control: true,
+            ..Default::default()
+        },
+    );
+    handle
+        .update(cx, |view, window, cx| {
+            assert_eq!(view.panes[0].document(), Some(page.as_path()));
+            assert_eq!(view.panes[1].document(), Some(target.as_path()));
+            view.close_pane(1, window, cx);
         })
         .unwrap();
     app.simulate_click(link_position, gpui::Modifiers::default());

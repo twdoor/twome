@@ -2,7 +2,7 @@ use std::path::Path;
 
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
-    forms::Input,
+    forms::{ColorPicker, ColorSwatch, FontPicker, Input, NumberInput, hex},
     layout::ScrollArea,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize},
@@ -13,7 +13,10 @@ use gpui::{
 };
 
 use super::{Form, Page, Workspace};
-use crate::vault::{Kind, Vault};
+use crate::{
+    config::{self, Preference},
+    vault::{Kind, Vault},
+};
 
 pub(super) fn kind_icon(kind: Kind) -> IconName {
     match kind {
@@ -108,15 +111,19 @@ impl Render for Workspace {
         }
         let colors = cx.theme().colors.clone();
         let width = f32::from(window.viewport_size().width);
-        let pane_width = if self.split {
-            (width - 36.) / 2.
-        } else {
-            width - 24.
-        };
+        let split_width = (width - 36.).max(1.);
+        let minimum = 220_f32.min(split_width / 2.);
+        let left_width = (split_width * self.split_fraction).clamp(minimum, split_width - minimum);
+        let settings_open = matches!(self.form, Some((_, Form::Settings)));
         column()
             .key_context("Twome")
             .track_focus(&self.focus)
-            .capture_key_down(cx.listener(Self::workspace_key))
+            .when(settings_open, |root| {
+                root.on_key_down(cx.listener(Self::workspace_key))
+            })
+            .when(!settings_open, |root| {
+                root.capture_key_down(cx.listener(Self::workspace_key))
+            })
             .size_full()
             .relative()
             .bg(colors.bg)
@@ -127,15 +134,65 @@ impl Render for Workspace {
             .child(if let Some(vault) = &self.vault {
                 row()
                     .items_stretch()
-                    .gap_3()
                     .px_3()
                     .pb_3()
                     .flex_1()
                     .min_h_0()
                     .overflow_hidden()
-                    .child(self.pane(0, vault, pane_width, cx))
+                    .child(self.pane(
+                        0,
+                        vault,
+                        if self.split { left_width } else { width - 24. },
+                        cx,
+                    ))
                     .when(self.split, |body| {
-                        body.child(self.pane(1, vault, pane_width, cx))
+                        body.on_mouse_move(cx.listener(
+                            move |view, event: &gpui::MouseMoveEvent, _, cx| {
+                                if event.pressed_button == Some(MouseButton::Left) {
+                                    if let Some((origin, start)) = view.split_resize {
+                                        let width = (start + f32::from(event.position.x - origin))
+                                            .clamp(minimum, split_width - minimum);
+                                        view.split_fraction = width / split_width;
+                                        cx.notify();
+                                    }
+                                } else {
+                                    view.split_resize = None;
+                                }
+                            },
+                        ))
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _, _| view.split_resize = None),
+                        )
+                        .on_mouse_up_out(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _, _| view.split_resize = None),
+                        )
+                        .child(
+                            div()
+                                .id("split-divider")
+                                .debug_selector(|| "split-divider".into())
+                                .w(px(12.))
+                                .flex_shrink_0()
+                                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                                .hover(|style| style.bg(colors.accent.opacity(0.25)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        move |view, event: &gpui::MouseDownEvent, _, cx| {
+                                            view.split_resize =
+                                                Some((event.position.x, left_width));
+                                            cx.stop_propagation();
+                                        },
+                                    ),
+                                ),
+                        )
+                        .child(self.pane(
+                            1,
+                            vault,
+                            split_width - left_width,
+                            cx,
+                        ))
                     })
                     .into_any_element()
             } else {
@@ -167,7 +224,7 @@ impl Render for Workspace {
                     .filter(|(_, form)| {
                         !form.inline() && !form.wiki_inline() && *form != Form::RenameDocument
                     })
-                    .map(|(slot, form)| self.form_view(slot, form, cx)),
+                    .map(|(slot, form)| self.form_view(slot, form, window, cx)),
             )
     }
 }
@@ -177,7 +234,11 @@ impl Workspace {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         if key == "escape" && !modifiers.modified() && self.form.is_some() {
-            if !matches!(self.form, Some((_, Form::CategoryDescription))) || self.flush_inline(cx) {
+            if self.settings_color.take().is_some() {
+                cx.notify();
+            } else if !matches!(self.form, Some((_, Form::CategoryDescription)))
+                || self.flush_inline(cx)
+            {
                 self.close_form(window, cx);
             }
         } else if key == "escape"
@@ -274,6 +335,15 @@ impl Workspace {
                         cx,
                         |view, window, cx| view.toggle_split(window, cx),
                     ))
+                    .when(self.split, |bar| {
+                        bar.child(icon_button(
+                            "swap-panes",
+                            "Swap panes",
+                            IconName::Repeat,
+                            cx,
+                            |view, window, cx| view.swap_panes(window, cx),
+                        ))
+                    })
             })
             .when(self.vault.is_none(), |bar| bar.child(div().flex_1()))
             .child(
@@ -412,6 +482,9 @@ impl Workspace {
             .rounded(px(5.))
             .overflow_hidden()
             .flex_1()
+            .when(self.split && slot == 0, |pane| {
+                pane.flex_none().w(px(pane_width))
+            })
             .min_w_0()
             .min_h_0()
             .on_mouse_down(
@@ -804,7 +877,13 @@ impl Workspace {
             cx,
         )
         .on_click(cx.listener(move |view, _, window, cx| {
-            view.open_document(slot, path.clone(), window, cx)
+            view.open_link(
+                slot,
+                path.clone(),
+                window.modifiers().secondary(cx),
+                window,
+                cx,
+            )
         }))
         .into_any_element()
     }
@@ -890,7 +969,13 @@ impl Workspace {
                 }))
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.clear_hover(slot);
-                    view.open_document(slot, path.clone(), window, cx);
+                    view.open_link(
+                        slot,
+                        path.clone(),
+                        window.modifiers().secondary(cx),
+                        window,
+                        cx,
+                    );
                     cx.notify();
                 }))
                 .child(
@@ -910,7 +995,13 @@ impl Workspace {
         )
     }
 
-    fn form_view(&self, slot: usize, form: Form, cx: &Context<Self>) -> AnyElement {
+    fn form_view(
+        &self,
+        slot: usize,
+        form: Form,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let colors = &cx.theme().colors;
         let title = match form {
             Form::Folder => "Open a vault".to_owned(),
@@ -939,7 +1030,10 @@ impl Workspace {
         let choice = matches!(form, Form::PlaceDocument | Form::ChapterBreak);
         let body = column().px_5().py_4().gap_3();
         let body = match form {
-            Form::Settings => body.child(self.settings_view(cx)),
+            Form::Settings => body.child(self.settings_view(
+                (f32::from(window.viewport_size().height) - 130.).max(120.),
+                cx,
+            )),
             Form::Contents => body.child(self.chapter_contents(slot, cx)),
             Form::ConvertExport => body.child(div().text_color(colors.fg_muted).child(
                 "Replace the compiled export with links to the original chapters. The numbered export files stay on disk.",
@@ -1157,17 +1251,28 @@ impl Workspace {
                     Some(path.to_string_lossy().into_owned()),
                     cx,
                 )
+                .debug_selector({
+                    let path = path.clone();
+                    move || format!("picker/{}", path.display())
+                })
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    view.choose_link(slot, form, path.clone(), window, cx)
+                    if form == Form::Find && window.modifiers().secondary(cx) {
+                        view.close_form(window, cx);
+                        view.open_link(slot, path.clone(), true, window, cx);
+                    } else {
+                        view.choose_link(slot, form, path.clone(), window, cx);
+                    }
                 }))
             }))
     }
 
-    fn settings_view(&self, cx: &Context<Self>) -> Div {
+    fn settings_view(&self, max_height: f32, cx: &Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        let size = self.appearance.typography.writing_size;
-        let width = self.appearance.layout.writing_width;
         column()
+            .id("appearance-settings")
+            .max_h(px(max_height))
+            .overflow_y_scroll()
+            .pr_2()
             .gap_4()
             .child(
                 row()
@@ -1175,122 +1280,262 @@ impl Workspace {
                     .child(small_label("Base theme", colors.fg))
                     .child(
                         row()
-                            .gap_2()
+                            .gap_1()
                             .children([("Dark", true), ("Light", false)].map(|(label, dark)| {
-                                Button::new(label, label).size(ControlSize::Sm).on_click(
-                                    cx.listener(move |view, _, _, cx| {
-                                        view.change_preference(Some(dark), None, None, cx)
-                                    }),
-                                )
+                                Button::new(label, label)
+                                    .size(ControlSize::Sm)
+                                    .variant(if self.appearance.is_dark() == dark {
+                                        ButtonVariant::Subtle
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    })
+                                    .on_click(cx.listener(move |view, _, _, cx| {
+                                        match config::write_preset(&view.config_dir, dark) {
+                                            Ok(appearance) => {
+                                                view.form_error = None;
+                                                view.update_theme(Ok(appearance), cx);
+                                                cx.notify();
+                                            }
+                                            Err(error) => view.set_status(error, cx),
+                                        }
+                                    }))
                             })),
                     ),
             )
             .child(
-                row()
-                    .justify_between()
-                    .child(small_label("Writing font size", colors.fg))
+                column()
+                    .gap_2()
+                    .child(small_label("Typography and layout", colors.fg_muted))
                     .child(
                         row()
+                            .justify_between()
                             .gap_2()
-                            .child(icon_button(
-                                "size-less",
-                                "Smaller",
-                                IconName::Minus,
-                                cx,
-                                move |view, _, cx| {
-                                    view.change_preference(
-                                        None,
-                                        Some((size - 1.).max(12.)),
-                                        None,
-                                        cx,
-                                    )
-                                },
-                            ))
-                            .child(div().child(format!("{size:.0} px")))
-                            .child(icon_button(
-                                "size-more",
-                                "Larger",
-                                IconName::Plus,
-                                cx,
-                                move |view, _, cx| {
-                                    view.change_preference(
-                                        None,
-                                        Some((size + 1.).min(32.)),
-                                        None,
-                                        cx,
-                                    )
-                                },
-                            )),
+                            .child(Preference::Font.label())
+                            .child(
+                                div().w(px(224.)).min_w_0().child(
+                                    FontPicker::new("writing-font", &self.form_input)
+                                        .selected(self.appearance.typography.writing_font.clone())
+                                        .on_change(cx.listener(
+                                            |view, font: &SharedString, _, cx| {
+                                                view.save_preference(Preference::Font, font, cx);
+                                            },
+                                        )),
+                                ),
+                            ),
+                    )
+                    .children(
+                        [
+                            (
+                                Preference::Size,
+                                self.appearance.typography.writing_size,
+                                12.,
+                                32.,
+                                1.,
+                            ),
+                            (
+                                Preference::Leading,
+                                self.appearance.typography.line_height,
+                                self.appearance.typography.writing_size,
+                                56.,
+                                1.,
+                            ),
+                            (
+                                Preference::Measure,
+                                self.appearance.layout.writing_width,
+                                340.,
+                                1100.,
+                                10.,
+                            ),
+                            (
+                                Preference::Sidebar,
+                                self.appearance.layout.sidebar_width,
+                                160.,
+                                350.,
+                                5.,
+                            ),
+                        ]
+                        .map(|(preference, value, min, max, step)| {
+                            let workspace = cx.weak_entity();
+                            row()
+                                .justify_between()
+                                .gap_2()
+                                .child(preference.label())
+                                .child(
+                                    div().w(px(130.)).child(
+                                        NumberInput::new(preference.label(), f64::from(value))
+                                            .label(preference.label())
+                                            .range(f64::from(min), f64::from(max))
+                                            .step(step)
+                                            .precision(1)
+                                            .size(ControlSize::Sm)
+                                            .suffix(div().child("px"))
+                                            .on_commit(move |value, _, cx| {
+                                                let _ = workspace.update(cx, |view, cx| {
+                                                    view.save_preference(
+                                                        preference,
+                                                        &value.to_string(),
+                                                        cx,
+                                                    );
+                                                });
+                                            }),
+                                    ),
+                                )
+                        }),
                     ),
             )
             .child(
-                row()
-                    .justify_between()
-                    .child(small_label("Writing measure", colors.fg))
-                    .child(
-                        row()
+                column()
+                    .gap_1()
+                    .child(small_label("Palette", colors.fg_muted))
+                    .children(Preference::PALETTE.map(|preference| {
+                        let color = self.appearance.palette_color(preference);
+                        let draft = self.settings_color.filter(|(key, _)| *key == preference);
+                        let shown = draft.map_or(color, |(_, color)| color);
+                        let toggle = cx.weak_entity();
+                        let picker = cx.weak_entity();
+                        column()
                             .gap_2()
-                            .child(icon_button(
-                                "width-less",
-                                "Narrower",
-                                IconName::Minus,
-                                cx,
-                                move |view, _, cx| {
-                                    view.change_preference(
-                                        None,
-                                        None,
-                                        Some((width - 40.).max(340.)),
-                                        cx,
-                                    )
-                                },
-                            ))
-                            .child(div().child(format!("{width:.0} px")))
-                            .child(icon_button(
-                                "width-more",
-                                "Wider",
-                                IconName::Plus,
-                                cx,
-                                move |view, _, cx| {
-                                    view.change_preference(
-                                        None,
-                                        None,
-                                        Some((width + 40.).min(1100.)),
-                                        cx,
-                                    )
-                                },
-                            )),
-                    ),
+                            .child(
+                                row().justify_between().child(preference.label()).child(
+                                    row()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_color(colors.fg_muted)
+                                                .child(hex(shown.to_rgb())),
+                                        )
+                                        .child(
+                                            div()
+                                                .debug_selector(move || {
+                                                    format!(
+                                                        "settings-swatch-{}",
+                                                        preference.label()
+                                                    )
+                                                })
+                                                .child(
+                                                    ColorSwatch::new(
+                                                        ("swatch", preference as usize),
+                                                        shown,
+                                                    )
+                                                    .selected(draft.is_some())
+                                                    .tooltip(format!(
+                                                        "Pick {}",
+                                                        preference.label().to_lowercase()
+                                                    ))
+                                                    .on_click(move |_, cx| {
+                                                        let _ = toggle.update(cx, |view, cx| {
+                                                            view.settings_color = if draft.is_some()
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some((preference, color))
+                                                            };
+                                                            view.form_error = None;
+                                                            cx.notify();
+                                                        });
+                                                    }),
+                                                ),
+                                        ),
+                                ),
+                            )
+                            .when_some(draft, |section, (_, color)| {
+                                section.child(
+                                    column()
+                                        .gap_2()
+                                        .p_3()
+                                        .rounded(px(5.))
+                                        .bg(colors.sunken)
+                                        .child(
+                                            ColorPicker::new(
+                                                ("picker", preference as usize),
+                                                color,
+                                            )
+                                            .opaque()
+                                            .on_change(move |color, _, cx| {
+                                                let _ = picker.update(cx, |view, cx| {
+                                                    if let Some((key, draft)) =
+                                                        &mut view.settings_color
+                                                        && *key == preference
+                                                    {
+                                                        *draft = color;
+                                                        cx.notify();
+                                                    }
+                                                });
+                                            }),
+                                        )
+                                        .child(
+                                            row()
+                                                .justify_end()
+                                                .gap_2()
+                                                .child(
+                                                    Button::new("cancel-color", "Cancel")
+                                                        .size(ControlSize::Sm)
+                                                        .on_click(cx.listener(|view, _, _, cx| {
+                                                            view.settings_color = None;
+                                                            view.form_error = None;
+                                                            cx.notify();
+                                                        })),
+                                                )
+                                                .child(
+                                                    Button::new("apply-color", "Apply")
+                                                        .primary()
+                                                        .size(ControlSize::Sm)
+                                                        .on_click(cx.listener(
+                                                            move |view, _, _, cx| {
+                                                                if let Some((preference, color)) =
+                                                                    view.settings_color
+                                                                    && view.save_preference(
+                                                                        preference,
+                                                                        &hex(color.to_rgb()),
+                                                                        cx,
+                                                                    )
+                                                                {
+                                                                    view.settings_color = None;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                            })
+                    })),
             )
             .child(
-                div()
-                    .text_color(colors.fg_muted)
-                    .child("Included theme files can override these preferences."),
+                row()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_color(colors.fg_muted)
+                            .child("Included theme files can override these preferences."),
+                    )
+                    .child(icon_button(
+                        "config-file",
+                        "Show config file",
+                        IconName::FolderOpen,
+                        cx,
+                        |view, _, cx| cx.reveal_path(&view.config_dir.join("config.toml")),
+                    )),
             )
-            .child(row().child(icon_button(
-                "config-file",
-                "Show config file",
-                IconName::FolderOpen,
-                cx,
-                |view, _, cx| cx.reveal_path(&view.config_dir.join("config.toml")),
-            )))
     }
-
-    fn change_preference(
+    fn save_preference(
         &mut self,
-        preset: Option<bool>,
-        size: Option<f32>,
-        width: Option<f32>,
+        preference: Preference,
+        value: &str,
         cx: &mut Context<Self>,
-    ) {
-        let result = crate::config::write_preference(&self.config_dir, preset, size, width)
-            .and_then(|()| crate::config::Appearance::load(&self.config_dir));
-        match result {
+    ) -> bool {
+        match config::write_preference(&self.config_dir, preference, value) {
             Ok(appearance) => {
                 self.form_error = None;
                 self.update_theme(Ok(appearance), cx);
                 cx.notify();
+                true
             }
-            Err(error) => self.set_status(error, cx),
+            Err(error) => {
+                self.set_status(error, cx);
+                false
+            }
         }
     }
 }
