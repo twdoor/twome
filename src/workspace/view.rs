@@ -1,21 +1,23 @@
-use std::path::Path;
+use std::{borrow::Cow, path::Path, rc::Rc};
 
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
-    forms::{ColorPicker, ColorSwatch, FontPicker, Input, NumberInput, hex},
+    forms::{ColorPicker, ColorSwatch, FontPicker, Input, Slider, hex},
     layout::ScrollArea,
+    overlays::Popover,
     primitives::{Icon, IconName},
-    theme::{ActiveTheme, ControlSize, IconSize},
+    theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
+use ely_documents::{MarkdownBlock, MarkdownReader, MarkdownRenderer, markdown_tree, mdast};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Render, SharedString, Styled, Window, div, prelude::*, px,
+    ParentElement, Render, SharedString, Styled, Window, anchored, div, point, prelude::*, px,
 };
 
-use super::{Form, Page, Workspace};
+use super::{Form, Page, Workspace, documents::body_without_title};
 use crate::{
     config::{self, Preference},
-    vault::{Kind, Vault},
+    vault::{Kind, Vault, file_title, wiki_body, wiki_title},
 };
 
 pub(super) fn kind_icon(kind: Kind) -> IconName {
@@ -61,12 +63,44 @@ pub(super) fn preview_card(cx: &App) -> Div {
         .text_color(theme.colors.fg)
 }
 
-pub(super) fn preview_excerpt(excerpt: impl Into<SharedString>) -> Div {
-    div()
-        .line_height(px(16.))
-        .line_clamp(3)
-        .text_ellipsis()
-        .child(excerpt.into())
+pub(super) fn preview_block(markdown: &str) -> Option<MarkdownBlock> {
+    let tree = markdown_tree(markdown);
+    let reader = MarkdownReader::joined(markdown, &tree);
+    let mut blocks = Vec::new();
+    for node in tree.children().into_iter().flatten() {
+        if matches!(
+            node,
+            mdast::Node::Yaml(_) | mdast::Node::Toml(_) | mdast::Node::ThematicBreak(_)
+        ) {
+            continue;
+        }
+        reader.block(node, &mut blocks);
+        if !blocks.is_empty() {
+            break;
+        }
+    }
+    blocks.into_iter().next()
+}
+
+pub(super) fn wiki_preview_paragraph(markdown: &str) -> Option<MarkdownBlock> {
+    let tree = markdown_tree(markdown);
+    let reader = MarkdownReader::joined(markdown, &tree);
+    tree.children()?.iter().find_map(|node| {
+        let mdast::Node::Paragraph(paragraph) = node else {
+            return None;
+        };
+        let inline = reader.inline(&paragraph.children);
+        (!inline.text.trim().is_empty()).then_some(MarkdownBlock::Paragraph(inline))
+    })
+}
+
+pub(super) fn preview_excerpt(
+    id: impl Into<gpui::ElementId>,
+    excerpt: MarkdownBlock,
+) -> MarkdownRenderer {
+    MarkdownRenderer::blocks(id, Rc::from([excerpt]))
+        .text_size(TextSize::Sm)
+        .on_link(|_, _, _| {})
 }
 
 pub(super) fn display_name(path: &Path) -> String {
@@ -234,18 +268,11 @@ impl Workspace {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         if key == "escape" && !modifiers.modified() && self.form.is_some() {
-            if self.settings_color.take().is_some() {
-                cx.notify();
-            } else if !matches!(self.form, Some((_, Form::CategoryDescription)))
-                || self.flush_inline(cx)
-            {
+            if !matches!(self.form, Some((_, Form::CategoryDescription))) || self.flush_inline(cx) {
                 self.close_form(window, cx);
             }
-        } else if key == "escape"
-            && !modifiers.modified()
-            && self.panes[self.active].wiki_block.take().is_some()
+        } else if key == "escape" && !modifiers.modified() && self.close_wiki_block(self.active, cx)
         {
-            self.clear_hover(self.active);
             self.focus_pane(self.active, window, cx);
         } else if !modifiers.secondary(cx) || modifiers.alt || modifiers.shift || event.is_held {
             return;
@@ -313,39 +340,45 @@ impl Workspace {
                             ButtonVariant::Ghost
                         }),
                     )
-                    .child(div().flex_1())
-                    .child(
-                        IconButton::new("find-documents", IconName::Search)
-                            .size(ControlSize::Sm)
-                            .tooltip("Find a document (Ctrl+Space)")
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.show_form(slot, Form::Find, window, cx)
-                            })),
-                    )
-                    .child(
-                        IconButton::new("refresh", IconName::RotateCw)
-                            .size(ControlSize::Sm)
-                            .tooltip("Refresh vault from disk")
-                            .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
-                    )
-                    .child(icon_button(
-                        "split",
-                        if self.split { "Single pane" } else { "Split" },
-                        IconName::Columns2,
-                        cx,
-                        |view, window, cx| view.toggle_split(window, cx),
-                    ))
-                    .when(self.split, |bar| {
-                        bar.child(icon_button(
-                            "swap-panes",
-                            "Swap panes",
-                            IconName::Repeat,
-                            cx,
-                            |view, window, cx| view.swap_panes(window, cx),
-                        ))
-                    })
             })
-            .when(self.vault.is_none(), |bar| bar.child(div().flex_1()))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .id("command-panel-toggle")
+                    .debug_selector(|| "command-panel-toggle".into())
+                    .child(
+                        IconButton::new("open-command-panel", IconName::Search)
+                            .size(ControlSize::Sm)
+                            .tooltip("Command panel (Ctrl+Space)")
+                            .on_click(cx.listener(|view, _, window, cx| {
+                                view.open_command_panel(window, cx);
+                            })),
+                    ),
+            )
+            .when(self.vault.is_some(), |bar| {
+                bar.child(
+                    IconButton::new("refresh", IconName::RotateCw)
+                        .size(ControlSize::Sm)
+                        .tooltip("Refresh vault from disk")
+                        .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
+                )
+                .child(icon_button(
+                    "split",
+                    if self.split { "Single pane" } else { "Split" },
+                    IconName::Columns2,
+                    cx,
+                    |view, window, cx| view.toggle_split(window, cx),
+                ))
+                .when(self.split, |bar| {
+                    bar.child(icon_button(
+                        "swap-panes",
+                        "Swap panes",
+                        IconName::Repeat,
+                        cx,
+                        |view, window, cx| view.swap_panes(window, cx),
+                    ))
+                })
+            })
             .child(
                 IconButton::new("settings", IconName::Settings)
                     .size(ControlSize::Sm)
@@ -388,9 +421,30 @@ impl Workspace {
                             .child(
                                 row()
                                     .gap_2()
+                                    .when(!self.session.vaults.is_empty(), |actions| {
+                                        actions.child(
+                                            div()
+                                                .id("continue-writing")
+                                                .debug_selector(|| "continue-writing".into())
+                                                .child(
+                                                    Button::new("continue", "Continue")
+                                                        .primary()
+                                                        .icon(IconName::BookOpen)
+                                                        .on_click(cx.listener(
+                                                            |view, _, window, cx| {
+                                                                view.continue_writing(window, cx);
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                    })
                                     .child(
                                         Button::new("browse-vault", "Open folder")
-                                            .primary()
+                                            .variant(if self.session.vaults.is_empty() {
+                                                ButtonVariant::Primary
+                                            } else {
+                                                ButtonVariant::Secondary
+                                            })
                                             .icon(IconName::FolderOpen)
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.browse(window, cx)
@@ -466,7 +520,7 @@ impl Workspace {
                             )
                             .child(icon(IconName::ArrowRight, colors.fg_muted))
                             .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_folder(&path, window, cx)
+                                view.open_folder(&path, window, cx);
                             }))
                     })),
             )
@@ -928,69 +982,72 @@ impl Workspace {
             .iter()
             .enumerate()
             .find_map(|(slot, pane)| pane.wiki_hover.as_ref().map(|hover| (slot, hover)))?;
-        let entry = self.vault.as_ref()?.entries.get(&hover.path)?;
+        let vault = self.vault.as_ref()?;
+        let entry = vault.entries.get(&hover.path)?;
         let path = hover.path.clone();
         let location = hover.location;
         let colors = &cx.theme().colors;
-        let excerpt = entry
-            .text
-            .lines()
-            .map(str::trim)
-            .find(|line| !line.is_empty() && !line.starts_with(['#', '<', '*', '-', '>']))
-            .unwrap_or_default();
-        let height = if excerpt.is_empty() { px(44.) } else { px(96.) };
-        let viewport = window.viewport_size();
-        let left = (location.x + px(4.)).min((viewport.width - px(262.)).max(px(3.)));
-        let top = if location.y + height + px(8.) < viewport.height {
-            location.y + px(5.)
+        let body = if entry.kind == Kind::Wiki {
+            Cow::Owned(wiki_body(&entry.text))
         } else {
-            location.y - height - px(5.)
+            Cow::Borrowed(entry.text.as_str())
         };
-        Some(
-            preview_card(cx)
-                .id(("wiki-preview", slot))
-                .absolute()
-                .left(left)
-                .top(top.max(px(3.)))
-                .h(height)
-                .overflow_hidden()
-                .cursor_pointer()
-                .occlude()
-                .hover(|style| style.bg(colors.surface))
-                .on_hover(cx.listener(move |view, inside: &bool, _, cx| {
-                    if let Some(hover) = &mut view.panes[slot].wiki_hover {
-                        hover.on_card = *inside;
-                    }
-                    if *inside {
-                        view.panes[slot].hover_close = None;
-                    } else {
-                        view.delay_hover_close(slot, cx);
-                    }
-                }))
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.clear_hover(slot);
-                    view.open_link(
-                        slot,
-                        path.clone(),
-                        window.modifiers().secondary(cx),
-                        window,
-                        cx,
-                    );
-                    cx.notify();
-                }))
-                .child(
-                    row()
-                        .justify_between()
-                        .child(
-                            small_label(entry.title.clone(), colors.accent)
-                                .min_w_0()
-                                .truncate(),
-                        )
-                        .child(icon(IconName::ArrowUpRight, colors.fg_muted)),
+        let title = wiki_title(&body).unwrap_or_else(|| file_title(&path));
+        let body = body_without_title(&body, &[&entry.title, &title]);
+        let excerpt = wiki_preview_paragraph(&vault.reading_markdown(&path, body));
+        let viewport = window.viewport_size();
+        let card = preview_card(cx)
+            .id(("wiki-preview", slot))
+            .debug_selector(|| "wiki-preview-card".into())
+            .max_w((viewport.width - px(12.)).max(px(1.)))
+            .cursor_pointer()
+            .occlude()
+            .hover(|style| style.bg(colors.surface))
+            .on_hover(cx.listener(move |view, inside: &bool, _, cx| {
+                if let Some(hover) = &mut view.panes[slot].wiki_hover {
+                    hover.on_card = *inside;
+                }
+                if *inside {
+                    view.panes[slot].hover_close = None;
+                } else {
+                    view.delay_hover_close(slot, cx);
+                }
+            }))
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.clear_hover(slot);
+                view.open_link(
+                    slot,
+                    path.clone(),
+                    window.modifiers().secondary(cx),
+                    window,
+                    cx,
+                );
+                cx.notify();
+            }))
+            .child(
+                row()
+                    .justify_between()
+                    .child(
+                        small_label(entry.title.clone(), colors.accent)
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(icon(IconName::ArrowUpRight, colors.fg_muted)),
+            )
+            .when_some(excerpt, |card, excerpt| {
+                card.child(
+                    div()
+                        .id("wiki-preview-body")
+                        .debug_selector(|| "wiki-preview-excerpt".into())
+                        .max_h((viewport.height - px(64.)).max(px(1.)))
+                        .overflow_y_scroll()
+                        .child(preview_excerpt(("wiki-preview-markdown", slot), excerpt)),
                 )
-                .when(!excerpt.is_empty(), |card| {
-                    card.child(preview_excerpt(excerpt.to_owned()))
-                })
+            });
+        Some(
+            anchored()
+                .position(location + point(px(4.), px(5.)))
+                .child(card)
                 .into_any_element(),
         )
     }
@@ -1002,11 +1059,13 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> AnyElement {
+        if form == Form::Commands {
+            return self.command_panel_view(slot, window, cx).into_any_element();
+        }
         let colors = &cx.theme().colors;
         let title = match form {
             Form::Folder => "Open a vault".to_owned(),
             Form::NewVault => "Create a vault".to_owned(),
-            Form::Find => "Find a document".to_owned(),
             Form::New(kind) => format!("Create {}", kind.label().to_lowercase()),
             Form::NewWiki => "Create wiki".to_owned(),
             Form::NewCategory => "Create category".to_owned(),
@@ -1022,10 +1081,7 @@ impl Workspace {
             Form::ConvertExport => "Convert exported manuscript".to_owned(),
             _ => unreachable!("outline fields render in their rows"),
         };
-        let picker = matches!(
-            form,
-            Form::Find | Form::Attach(_) | Form::InsertLink | Form::LinkOutline
-        );
+        let picker = matches!(form, Form::Attach(_) | Form::InsertLink | Form::LinkOutline);
         let settings = form == Form::Settings;
         let choice = matches!(form, Form::PlaceDocument | Form::ChapterBreak);
         let body = column().px_5().py_4().gap_3();
@@ -1111,12 +1167,27 @@ impl Workspace {
                                     .child(title),
                             )
                             .child(
-                                IconButton::new("close-popup", IconName::X)
-                                    .size(ControlSize::Sm)
-                                    .tooltip("Close")
-                                    .on_click(cx.listener(|view, _, window, cx| {
-                                        view.close_form(window, cx)
-                                    })),
+                                row()
+                                    .gap_2()
+                                    .when(settings, |actions| {
+                                        actions.child(button(
+                                            "config-file",
+                                            "Show config",
+                                            IconName::FolderOpen,
+                                            cx,
+                                            |view, _, cx| {
+                                                cx.reveal_path(&view.config_dir.join("config.toml"))
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        IconButton::new("close-popup", IconName::X)
+                                            .size(ControlSize::Sm)
+                                            .tooltip("Close")
+                                            .on_click(cx.listener(|view, _, window, cx| {
+                                                view.close_form(window, cx)
+                                            })),
+                                    ),
                             ),
                     )
                     .child(
@@ -1256,12 +1327,7 @@ impl Workspace {
                     move || format!("picker/{}", path.display())
                 })
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if form == Form::Find && window.modifiers().secondary(cx) {
-                        view.close_form(window, cx);
-                        view.open_link(slot, path.clone(), true, window, cx);
-                    } else {
-                        view.choose_link(slot, form, path.clone(), window, cx);
-                    }
+                    view.choose_link(slot, form, path.clone(), window, cx);
                 }))
             }))
     }
@@ -1361,24 +1427,32 @@ impl Workspace {
                                 .gap_2()
                                 .child(preference.label())
                                 .child(
-                                    div().w(px(130.)).child(
-                                        NumberInput::new(preference.label(), f64::from(value))
-                                            .label(preference.label())
-                                            .range(f64::from(min), f64::from(max))
-                                            .step(step)
-                                            .precision(1)
-                                            .size(ControlSize::Sm)
-                                            .suffix(div().child("px"))
-                                            .on_commit(move |value, _, cx| {
-                                                let _ = workspace.update(cx, |view, cx| {
-                                                    view.save_preference(
-                                                        preference,
-                                                        &value.to_string(),
-                                                        cx,
-                                                    );
-                                                });
-                                            }),
-                                    ),
+                                    row()
+                                        .gap_3()
+                                        .child(
+                                            div().w(px(122.)).child(
+                                                Slider::new(preference.label(), f64::from(value))
+                                                    .label(preference.label())
+                                                    .range(f64::from(min), f64::from(max))
+                                                    .step(step)
+                                                    .on_change(move |value, _, cx| {
+                                                        let _ = workspace.update(cx, |view, cx| {
+                                                            view.save_preference(
+                                                                preference,
+                                                                &value.to_string(),
+                                                                cx,
+                                                            );
+                                                        });
+                                                    }),
+                                            ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w(px(66.))
+                                                .text_right()
+                                                .text_color(colors.fg_muted)
+                                                .child(format!("{value} px")),
+                                        ),
                                 )
                         }),
                     ),
@@ -1387,138 +1461,73 @@ impl Workspace {
                 column()
                     .gap_1()
                     .child(small_label("Palette", colors.fg_muted))
-                    .children(Preference::PALETTE.map(|preference| {
-                        let color = self.appearance.palette_color(preference);
-                        let draft = self.settings_color.filter(|(key, _)| *key == preference);
-                        let shown = draft.map_or(color, |(_, color)| color);
-                        let toggle = cx.weak_entity();
-                        let picker = cx.weak_entity();
-                        column()
-                            .gap_2()
-                            .child(
-                                row().justify_between().child(preference.label()).child(
-                                    row()
-                                        .gap_2()
-                                        .child(
-                                            div()
-                                                .text_color(colors.fg_muted)
-                                                .child(hex(shown.to_rgb())),
-                                        )
-                                        .child(
-                                            div()
-                                                .debug_selector(move || {
-                                                    format!(
-                                                        "settings-swatch-{}",
-                                                        preference.label()
-                                                    )
-                                                })
-                                                .child(
-                                                    ColorSwatch::new(
-                                                        ("swatch", preference as usize),
-                                                        shown,
-                                                    )
-                                                    .selected(draft.is_some())
-                                                    .tooltip(format!(
-                                                        "Pick {}",
-                                                        preference.label().to_lowercase()
-                                                    ))
-                                                    .on_click(move |_, cx| {
-                                                        let _ = toggle.update(cx, |view, cx| {
-                                                            view.settings_color = if draft.is_some()
-                                                            {
-                                                                None
-                                                            } else {
-                                                                Some((preference, color))
-                                                            };
-                                                            view.form_error = None;
-                                                            cx.notify();
-                                                        });
-                                                    }),
-                                                ),
-                                        ),
-                                ),
-                            )
-                            .when_some(draft, |section, (_, color)| {
-                                section.child(
-                                    column()
-                                        .gap_2()
-                                        .p_3()
-                                        .rounded(px(5.))
-                                        .bg(colors.sunken)
-                                        .child(
-                                            ColorPicker::new(
-                                                ("picker", preference as usize),
-                                                color,
-                                            )
-                                            .opaque()
-                                            .on_change(move |color, _, cx| {
-                                                let _ = picker.update(cx, |view, cx| {
-                                                    if let Some((key, draft)) =
-                                                        &mut view.settings_color
-                                                        && *key == preference
-                                                    {
-                                                        *draft = color;
-                                                        cx.notify();
-                                                    }
-                                                });
-                                            }),
-                                        )
-                                        .child(
-                                            row()
-                                                .justify_end()
-                                                .gap_2()
-                                                .child(
-                                                    Button::new("cancel-color", "Cancel")
-                                                        .size(ControlSize::Sm)
-                                                        .on_click(cx.listener(|view, _, _, cx| {
-                                                            view.settings_color = None;
-                                                            view.form_error = None;
-                                                            cx.notify();
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("apply-color", "Apply")
-                                                        .primary()
-                                                        .size(ControlSize::Sm)
-                                                        .on_click(cx.listener(
-                                                            move |view, _, _, cx| {
-                                                                if let Some((preference, color)) =
-                                                                    view.settings_color
-                                                                    && view.save_preference(
-                                                                        preference,
-                                                                        &hex(color.to_rgb()),
-                                                                        cx,
-                                                                    )
-                                                                {
-                                                                    view.settings_color = None;
-                                                                    cx.notify();
-                                                                }
-                                                            },
-                                                        )),
-                                                ),
-                                        ),
-                                )
-                            })
-                    })),
+                    .children(
+                        Preference::PALETTE.map(|preference| self.palette_setting(preference, cx)),
+                    ),
             )
+            .child(
+                div()
+                    .text_color(colors.fg_muted)
+                    .child("Included theme files can override these preferences."),
+            )
+    }
+    fn palette_setting(&self, preference: Preference, cx: &Context<Self>) -> Div {
+        let color = self.appearance.palette_color(preference);
+        let workspace = cx.weak_entity();
+        row()
+            .justify_between()
+            .debug_selector(move || format!("settings-color-{}", preference.label()))
+            .child(preference.label())
             .child(
                 row()
                     .gap_2()
                     .child(
                         div()
-                            .flex_1()
-                            .text_color(colors.fg_muted)
-                            .child("Included theme files can override these preferences."),
+                            .text_color(cx.theme().colors.fg_muted)
+                            .child(hex(color.to_rgb())),
                     )
-                    .child(icon_button(
-                        "config-file",
-                        "Show config file",
-                        IconName::FolderOpen,
-                        cx,
-                        |view, _, cx| cx.reveal_path(&view.config_dir.join("config.toml")),
+                    .child(Popover::with_opener(
+                        ("palette-setting", preference as usize),
+                        move |toggle| {
+                            div()
+                                .debug_selector(move || {
+                                    format!("settings-swatch-{}", preference.label())
+                                })
+                                .child(
+                                    ColorSwatch::new("swatch", color)
+                                        .tooltip(format!(
+                                            "Pick {}",
+                                            preference.label().to_lowercase()
+                                        ))
+                                        .on_click(move |window, cx| toggle(window, cx)),
+                                )
+                        },
+                        move |_, _, cx| {
+                            column()
+                                .debug_selector(|| "settings-color-popover".into())
+                                .w(px(260.))
+                                .gap_3()
+                                .child(small_label(preference.label(), cx.theme().colors.fg))
+                                .child(ColorPicker::new("picker", color).opaque().on_change(
+                                    move |color, _, cx| {
+                                        let value = hex(color.to_rgb());
+                                        let _ = workspace.update(cx, |view, cx| {
+                                            if value
+                                                != hex(view
+                                                    .appearance
+                                                    .palette_color(preference)
+                                                    .to_rgb())
+                                            {
+                                                view.save_preference(preference, &value, cx);
+                                            }
+                                        });
+                                    },
+                                ))
+                        },
                     )),
             )
     }
+
     fn save_preference(
         &mut self,
         preference: Preference,

@@ -16,6 +16,7 @@ use gpui::{
 
 use super::{
     Form, Page, Workspace,
+    search::match_rank,
     view::{button, column, display_name, icon, icon_button, row, small_label},
 };
 use crate::vault::{Kind, Vault, wiki_fact_name, wiki_facts, wiki_root};
@@ -261,16 +262,18 @@ impl Workspace {
         {
             let children = self.wiki_tree(slot, path, depth + 1, query, vault, cx);
             let title = display_name(path);
-            if !query.is_empty() && children.is_empty() && !title.to_lowercase().contains(query) {
+            if children.is_empty() && match_rank(&title, query).is_none() {
                 continue;
             }
             let expanded = !pane.wiki_closed.contains(path) || !query.is_empty();
             let category = path.clone();
             let selected = pane.page == Page::Wiki(path.clone());
             let toggle = path.clone();
+            let id = format!("category/{}", path.display());
             rows.push(
                 row()
-                    .id(SharedString::from(format!("category/{}", path.display())))
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(move || id.clone())
                     .pl(inset)
                     .pr_1()
                     .gap_1()
@@ -329,22 +332,24 @@ impl Workspace {
             .filter(|(path, _)| path.parent() == Some(folder))
         {
             if !query.is_empty()
-                && !entry.title.to_lowercase().contains(query)
+                && match_rank(&entry.title, query).is_none()
                 && !vault
                     .aliases(path)
-                    .any(|alias| alias.to_lowercase().contains(query))
+                    .any(|alias| match_rank(&alias, query).is_some())
                 && !vault
                     .tags(path)
                     .iter()
-                    .any(|tag| tag.to_lowercase().contains(query.trim_start_matches('#')))
+                    .any(|tag| match_rank(tag, query.trim_start_matches('#')).is_some())
             {
                 continue;
             }
             let to_open = path.clone();
             let selected = pane.document() == Some(path);
+            let id = format!("entry/{}", path.display());
             rows.push(
                 row()
-                    .id(SharedString::from(format!("entry/{}", path.display())))
+                    .id(SharedString::from(id.clone()))
+                    .debug_selector(move || id.clone())
                     .pl(inset + px(9.))
                     .pr_2()
                     .min_h(px(28.))
@@ -997,6 +1002,11 @@ pub(super) struct WikiBlock {
 }
 
 impl WikiBlock {
+    pub(super) fn cursor(&self, cx: &gpui::App) -> usize {
+        let offset = self.input.read(cx).cursor();
+        self.document_selection(offset..offset).start
+    }
+
     pub(super) fn matches(&self, source: &str) -> bool {
         source.get(self.range.clone()) == Some(self.written.as_str())
     }
@@ -1033,6 +1043,54 @@ impl WikiBlock {
 }
 
 impl Workspace {
+    pub(super) fn close_wiki_block(&mut self, slot: usize, cx: &mut Context<Self>) -> bool {
+        let pane = &mut self.panes[slot];
+        if let Some(block) = pane.wiki_block.take() {
+            pane.wiki_caret = Some(block.cursor(cx));
+            self.clear_hover(slot);
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn resume_wiki_block(
+        &mut self,
+        slot: usize,
+        offset: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use super::documents::body_without_title;
+        use ely_documents::{markdown_tree, mdast::Node};
+
+        let Some(editor) = self.panes[slot].editor() else {
+            return;
+        };
+        let source = editor.input.read(cx).text();
+        let offset = source.floor_char_boundary(offset.min(source.len()));
+        let title = &self.vault.as_ref().unwrap().entries[&editor.path].title;
+        let heading = crate::vault::wiki_title(source).unwrap_or_else(|| title.clone());
+        let start = source.len() - body_without_title(source, &[title, &heading]).len();
+        let tree = markdown_tree(&source[start..]);
+        let mut blocks = tree
+            .children()
+            .into_iter()
+            .flatten()
+            .filter(|node| !matches!(node, Node::Definition(_)));
+        let range = blocks
+            .find(|node| start + node.position().end >= offset)
+            .map(|node| start + node.position().start..start + node.position().end);
+        if let Some(range) = range {
+            let caret = offset.saturating_sub(range.start);
+            self.edit_wiki_block(slot, range, false, Some(caret), window, cx);
+        } else {
+            let end = source.len();
+            self.edit_wiki_block(slot, end..end, true, None, window, cx);
+        }
+    }
+
     pub(super) fn wiki_body_editor(
         &self,
         slot: usize,
@@ -1040,7 +1098,9 @@ impl Workspace {
         source: &str,
         cx: &Context<Self>,
     ) -> AnyElement {
-        use super::documents::{READING_LINE_SPACING, body_without_title};
+        use super::documents::{
+            READING_LINE_SPACING, ReadingMode, body_without_title, reveal_caret,
+        };
         use ely_documents::{markdown_tree, mdast::Node};
 
         let entry = &self.vault.as_ref().unwrap().entries[path];
@@ -1080,9 +1140,9 @@ impl Workspace {
                 .map(|node| {
                     let span =
                         (range.start + node.position().start)..(range.start + node.position().end);
-                    let block_start = span.start;
                     let rendered = format!("{}{}", &source[span.clone()], definitions);
                     let page = path.to_owned();
+                    let mode = ReadingMode::WikiBlock(span.clone());
                     div()
                         .id(("wiki-body-block", span.start))
                         .debug_selector(|| "wiki-rendered-block".to_owned())
@@ -1092,15 +1152,41 @@ impl Workspace {
                                 if !event.modifiers().modified()
                                     && view.panes[slot].document() == Some(page.as_path())
                                 {
-                                    view.edit_wiki_block(slot, span.clone(), false, window, cx);
+                                    view.edit_wiki_block(
+                                        slot,
+                                        span.clone(),
+                                        false,
+                                        Some(0),
+                                        window,
+                                        cx,
+                                    );
+                                    if let Some(block) = &view.panes[slot].wiki_block {
+                                        let input = block.input.downgrade();
+                                        let position = event.position();
+                                        window.on_next_frame(move |window, cx| {
+                                            if let Some(input) = input.upgrade() {
+                                                input.update(cx, |input, cx| {
+                                                    if input.focus().is_focused(window) {
+                                                        let caret =
+                                                            input.offset_for_point(position);
+                                                        input.select(caret..caret, cx);
+                                                    }
+                                                });
+                                            }
+                                        });
+                                    }
                                 }
                             }),
                         )
-                        .child(self.reading_view(slot, path, &rendered, block_start, false, cx))
+                        .child(self.reading_view(slot, path, &rendered, mode, cx))
                 })
                 .collect::<Vec<_>>()
         };
         if let Some(block) = active {
+            let scroll = self.panes[slot].scroll.clone();
+            let padding = self.panes[slot].writing_padding.clone();
+            let input = block.input.clone();
+            let reveal = self.panes[slot].editor().unwrap().reveal.clone();
             layout = layout.children(render_range(
                 start.min(block.range.start)..block.range.start,
             ));
@@ -1116,7 +1202,22 @@ impl Workspace {
                             .line_height(gpui::relative(1.3))
                             .font_weight(gpui::FontWeight::BOLD)
                     })
-                    .child(self.reference_input(slot, path, &block.input, cx)),
+                    .relative()
+                    .child(self.reference_input(slot, path, &block.input, cx))
+                    .child(
+                        gpui::canvas(
+                            |_, _, _| (),
+                            move |_, _, window, cx| {
+                                if let Some(mode) = reveal.get()
+                                    && reveal_caret(input.read(cx), &scroll, &padding, mode, window)
+                                {
+                                    reveal.set(None);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    ),
             );
             layout = layout.children(render_range(block.range.end..source.len()));
         } else {
@@ -1137,7 +1238,7 @@ impl Workspace {
                     })
                     .text_color(cx.theme().colors.fg_muted)
                     .on_click(cx.listener(move |view, _, window, cx| {
-                        view.edit_wiki_block(slot, end..end, true, window, cx);
+                        view.edit_wiki_block(slot, end..end, true, None, window, cx);
                     })),
             );
         }
@@ -1149,6 +1250,7 @@ impl Workspace {
         slot: usize,
         range: Range<usize>,
         append: bool,
+        caret: Option<usize>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1179,6 +1281,10 @@ impl Workspace {
                 .multi_line(1, usize::MAX)
                 .highlighter(super::live::source_highlights);
             field.set_text(&written, cx);
+            if let Some(caret) = caret {
+                let caret = written.floor_char_boundary(caret.min(written.len()));
+                field.select(caret..caret, cx);
+            }
             field
         });
         let changes = cx.subscribe(&input, move |view, input, event, cx| {
@@ -1192,9 +1298,7 @@ impl Workspace {
             match event {
                 InputEvent::Changed => view.write_wiki_block(slot, cx),
                 InputEvent::Blur if view.form.is_none_or(|(owner, _)| owner != slot) => {
-                    view.panes[slot].wiki_block = None;
-                    view.clear_hover(slot);
-                    cx.notify();
+                    view.close_wiki_block(slot, cx);
                 }
                 InputEvent::Focus => view.active = slot,
                 _ => {}
@@ -1315,6 +1419,7 @@ impl Workspace {
             });
             pane.wiki_block = Some(block);
         }
+        pane.wiki_caret = Some(revision.selection.end);
         document.update(cx, |input, cx| {
             input.set_text(revision.source, cx);
             input.select(revision.selection, cx);

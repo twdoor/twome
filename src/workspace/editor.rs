@@ -8,6 +8,7 @@ use std::{
 use ely_core::forms::{InputEvent, TextInput, Undo};
 use gpui::{App, AppContext, Context, Entity, KeyDownEvent, Keystroke, Subscription, Window};
 
+use super::documents::CaretReveal;
 use super::{AUTOSAVE, Form, Page, Workspace, live, prose_start, wiki::WikiDraft};
 use crate::vault::{
     ChapterCreation, ChapterRemoval, Kind, NextChapter, OpenedChapter, Vault, text_title_end,
@@ -16,7 +17,7 @@ use crate::vault::{
 pub(super) struct Editor {
     pub(super) path: PathBuf,
     pub(super) input: Entity<TextInput>,
-    pub(super) reveal: Rc<Cell<bool>>,
+    pub(super) reveal: Rc<Cell<Option<CaretReveal>>>,
     pub(super) highlight_selection: Rc<Cell<Option<(usize, usize)>>>,
     baseline: String,
     pub(super) wiki: Option<WikiDraft>,
@@ -142,6 +143,46 @@ impl Editor {
 }
 
 impl Workspace {
+    pub(super) fn resume_document(
+        &mut self,
+        slot: usize,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let vault = self.vault.as_ref().unwrap();
+        let kind = vault.entries[path].kind;
+        let saved = self
+            .session
+            .vaults
+            .iter()
+            .find(|history| history.path == vault.root)
+            .and_then(|history| history.cursors.get(path))
+            .filter(|position| {
+                position.editor == path
+                    || (kind == Kind::Manuscript
+                        && vault
+                            .chapters(path)
+                            .iter()
+                            .any(|chapter| chapter.path.as_ref() == Some(&position.editor)))
+            })
+            .cloned();
+        if let Some(position) = saved {
+            if kind == Kind::Manuscript && position.editor != path {
+                self.sync_manuscript_editors(slot, window, cx);
+            }
+            self.start_editor(slot, position.editor, Some(position.offset), window, cx);
+            if kind == Kind::Wiki {
+                self.resume_wiki_block(slot, position.offset, window, cx);
+            }
+            if let Some(editor) = self.panes[slot].editor() {
+                editor.reveal.set(Some(CaretReveal::Center));
+            }
+        } else {
+            self.begin_writing(slot, window, cx);
+        }
+    }
+
     pub(super) fn begin_writing(
         &mut self,
         slot: usize,
@@ -296,7 +337,7 @@ impl Workspace {
                     input.select(caret..caret, cx);
                 });
             }
-            editor.reveal.set(true);
+            editor.reveal.set(Some(CaretReveal::KeepVisible));
         }
         self.focus_pane(slot, window, cx);
     }
@@ -313,7 +354,17 @@ impl Workspace {
         let text = vault.editor_text(&path, &entry.text);
         let wiki = (entry.kind == Kind::Wiki).then(|| WikiDraft::new(entry.text.clone()));
         let baseline = text.clone();
-        let caret = prose_start(&text);
+        let caret = self
+            .session
+            .vaults
+            .iter()
+            .find(|history| history.path == vault.root)
+            .and_then(|history| history.cursors.get(&path))
+            .filter(|position| position.editor == path)
+            .map_or_else(
+                || prose_start(&text),
+                |position| text.floor_char_boundary(position.offset.min(text.len())),
+            );
         let live = entry.kind == Kind::Text;
         let highlight_selection = Rc::new(Cell::new(Some((caret, caret))));
         let selected = highlight_selection.clone();
@@ -351,7 +402,7 @@ impl Workspace {
                         editor.edit_count = count;
                         pane.chapter_history.redo.clear();
                     }
-                    editor.reveal.set(true);
+                    editor.reveal.set(Some(CaretReveal::KeepVisible));
                     view.editor_changed(cx);
                 }
                 InputEvent::Focus => {
@@ -373,7 +424,7 @@ impl Workspace {
             Editor {
                 path,
                 input,
-                reveal: Rc::new(Cell::new(false)),
+                reveal: Rc::default(),
                 highlight_selection,
                 baseline,
                 wiki,
@@ -402,7 +453,7 @@ impl Workspace {
                 pane.selected_editor = Some(editor.path.clone());
                 pane.enter = None;
             }
-            editor.reveal.set(true);
+            editor.reveal.set(Some(CaretReveal::KeepVisible));
             if pane.wiki_hover.take().is_some() {
                 pane.hover_close = None;
                 cx.notify();
@@ -587,8 +638,11 @@ impl Workspace {
         self.autosave = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(AUTOSAVE).await;
             let _ = view.update(cx, |view, cx| {
-                view.save_pane(0, cx);
-                view.save_pane(1, cx);
+                let left = view.save_pane(0, cx);
+                let right = view.save_pane(1, cx);
+                if left && right {
+                    view.remember_active_position(cx);
+                }
             });
         }));
         cx.notify();

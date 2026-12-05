@@ -401,6 +401,14 @@ pub struct VaultHistory {
     pub path: PathBuf,
     #[serde(default)]
     pub recent: Vec<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cursors: std::collections::BTreeMap<PathBuf, CursorPosition>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+pub struct CursorPosition {
+    pub editor: PathBuf,
+    pub offset: usize,
 }
 
 impl Session {
@@ -426,6 +434,7 @@ impl Session {
                 || VaultHistory {
                     path: path.clone(),
                     recent: Vec::new(),
+                    cursors: Default::default(),
                 },
                 |index| self.vaults.remove(index),
             );

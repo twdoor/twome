@@ -39,11 +39,13 @@ pub(super) fn paint_reference(bounds: Bounds<Pixels>, color: Hsla, window: &mut 
 type FollowLink = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 type HoverReference =
     Rc<dyn Fn(ElementId, Option<(Range<usize>, &str, gpui::Point<Pixels>)>, &mut App)>;
+type PointSource = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 #[derive(Clone)]
 pub(super) struct ReferenceHandlers {
     pub(super) follow: FollowLink,
     pub(super) hover: HoverReference,
+    pub(super) point: Option<(Rc<str>, PointSource)>,
 }
 const REFERENCE_BLOCK: &str = "twome-reference-block";
 
@@ -60,7 +62,7 @@ pub(super) fn render_blocks(
     cx: &App,
 ) -> MarkdownRenderer {
     let mut replacements = Vec::new();
-    substitute(&mut blocks, &mut replacements);
+    substitute(&mut blocks, &mut replacements, handlers.point.is_some());
     let fallback = handlers.follow.clone();
     let renderer = MarkdownRenderer::blocks(id, Rc::from(blocks))
         .on_link(move |url, window, cx| fallback(url, window, cx));
@@ -112,11 +114,15 @@ fn native_block(id: ElementId, block: MarkdownBlock) -> AnyElement {
         .into_any_element()
 }
 
-fn substitute(blocks: &mut [MarkdownBlock], replacements: &mut Vec<MarkdownBlock>) {
+fn substitute(
+    blocks: &mut [MarkdownBlock],
+    replacements: &mut Vec<MarkdownBlock>,
+    pointable: bool,
+) {
     for block in blocks {
         match block {
             MarkdownBlock::Paragraph(inline) | MarkdownBlock::Heading(_, inline)
-                if inline.links.iter().any(|(_, url)| wiki_link(url)) =>
+                if pointable || inline.links.iter().any(|(_, url)| wiki_link(url)) =>
             {
                 if inline.styles.iter().any(|(_, style)| *style == Style::Math) {
                     // Keep Ely's formula layout for inline math.
@@ -138,18 +144,18 @@ fn substitute(blocks: &mut [MarkdownBlock], replacements: &mut Vec<MarkdownBlock
             MarkdownBlock::Quote(body)
             | MarkdownBlock::Footnote { body, .. }
             | MarkdownBlock::Alert { body, .. } => {
-                substitute(body, replacements);
+                substitute(body, replacements, pointable);
                 continue;
             }
             MarkdownBlock::List { items, .. } => {
                 for (_, body) in items {
-                    substitute(body, replacements);
+                    substitute(body, replacements, pointable);
                 }
                 continue;
             }
             MarkdownBlock::Table { head, rows, .. } => {
                 for cell in head.iter_mut().chain(rows.iter_mut().flatten()) {
-                    substitute(cell, replacements);
+                    substitute(cell, replacements, pointable);
                 }
                 continue;
             }
@@ -249,12 +255,37 @@ fn formatted_inline(
     let hover_id = id.clone();
     let leave_id = hover_id.clone();
     let color = colors.fg_muted;
+    let has_references = !references.is_empty();
     div()
         .id(ElementId::NamedChild(
             Arc::new(id.clone()),
             "references".into(),
         ))
-        .debug_selector(|| "formatted-reference-block".to_owned())
+        .when(has_references, |block| {
+            block.debug_selector(|| "formatted-reference-block".into())
+        })
+        .when(heading.is_some() && !has_references, |block| {
+            block.debug_selector(|| "markdown-heading-0".into())
+        })
+        .when_some(handlers.point.clone(), |block, (source, point)| {
+            let layout = layout.clone();
+            let inline = inline.clone();
+            block.on_click(move |event, window, cx| {
+                if event.modifiers().modified() {
+                    return;
+                }
+                let at = layout
+                    .index_for_position(event.position())
+                    .unwrap_or_else(|near| near);
+                if inline.links.iter().any(|(range, _)| range.contains(&at)) {
+                    return;
+                }
+                if let Some(offset) = source_offset(&inline, &source, at) {
+                    cx.stop_propagation();
+                    point(offset, window, cx);
+                }
+            })
+        })
         .on_mouse_move(move |event, _, cx| {
             let target = hover_layout
                 .index_for_position(event.position)
@@ -292,6 +323,40 @@ fn formatted_inline(
             .inset_0(),
         )
         .into_any_element()
+}
+
+fn source_offset(inline: &Inline, source: &str, at: usize) -> Option<usize> {
+    let next = inline.sources.partition_point(|(start, ..)| *start <= at);
+    let (start, span, _) = inline.sources.get(next.checked_sub(1)?)?;
+    let end = inline
+        .sources
+        .get(next)
+        .map_or(inline.text.len(), |(next, ..)| *next);
+    let drawn = inline.text.get(*start..end)?;
+    let mut written = source.get(span.clone())?;
+    let target = at - start;
+    if written == drawn {
+        return Some(span.start + target.min(written.len()));
+    }
+    for (index, ch) in drawn.char_indices() {
+        let lead = written.chars().next();
+        if lead == Some('\\') && written[1..].starts_with(ch) && ch.is_ascii_punctuation() {
+            written = &written[1..];
+        }
+        let at = span.end - written.len();
+        if index >= target {
+            return Some(at);
+        }
+        let count = match lead {
+            Some('&') if ch != '&' || written.starts_with("&amp;") => {
+                written.find(';').map_or(1, |end| end + 1)
+            }
+            Some('\r') if written.starts_with("\r\n") => 2,
+            _ => written.chars().next().map_or(0, char::len_utf8),
+        };
+        written = &written[count..];
+    }
+    Some(span.end - written.len())
 }
 
 pub(super) fn heading_scale(level: u8) -> f32 {

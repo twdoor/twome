@@ -1,8 +1,10 @@
+mod commands;
 mod documents;
 mod editor;
 mod live;
 mod outline_view;
 mod references;
+mod search;
 mod view;
 mod wiki;
 
@@ -10,10 +12,12 @@ mod wiki;
 mod tests;
 
 use std::{
+    cell::Cell,
     collections::{BTreeMap, HashSet},
     fs,
     ops::Range,
     path::{Path, PathBuf},
+    rc::Rc,
     time::Duration,
 };
 
@@ -25,10 +29,11 @@ use gpui::{
 };
 
 use crate::{
-    config::{self, Appearance, Preference, Session},
+    config::{self, Appearance, CursorPosition, Session},
     outline::Outline,
     vault::{Kind, Vault, internal_path, text_title_end},
 };
+use commands::CommandPanel;
 use editor::{ChapterHistory, Editor, EnterSequence};
 
 const AUTOSAVE: Duration = Duration::from_millis(550);
@@ -37,7 +42,7 @@ const AUTOSAVE: Duration = Duration::from_millis(550);
 enum Form {
     Folder,
     NewVault,
-    Find,
+    Commands,
     New(Kind),
     NewWiki,
     NewCategory,
@@ -118,11 +123,13 @@ struct Pane {
     chapter_history: ChapterHistory,
     chapter_marker_hover: Option<usize>,
     scroll: ScrollHandle,
+    writing_padding: Rc<Cell<(gpui::Pixels, gpui::Pixels)>>,
     outline_closed: HashSet<usize>,
     outline_hover: Option<usize>,
     wiki_closed: HashSet<PathBuf>,
     wiki_hidden: Option<bool>,
     wiki_block: Option<wiki::WikiBlock>,
+    wiki_caret: Option<usize>,
     wiki_width: Option<f32>,
     wiki_resize: Option<(gpui::Pixels, f32)>,
     links: bool,
@@ -155,6 +162,7 @@ impl Pane {
     fn close_editor(&mut self) {
         self.editors.clear();
         self.wiki_block = None;
+        self.wiki_caret = None;
         self.selected_editor = None;
         self.enter = None;
         self.chapter_history = ChapterHistory::default();
@@ -179,9 +187,9 @@ pub struct Workspace {
     focus: FocusHandle,
     form_input: Entity<TextInput>,
     form_subscription: Option<Subscription>,
+    command_panel: CommandPanel,
     wiki_search: [Entity<TextInput>; 2],
     form: Option<(usize, Form)>,
-    settings_color: Option<(Preference, gpui::Hsla)>,
     pending_document: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
@@ -225,6 +233,7 @@ impl Workspace {
         });
 
         let focus = cx.focus_handle();
+        let command_panel = CommandPanel::new(cx.focus_handle());
         let form_input = cx.new(|cx| TextInput::new(window, cx));
         let wiki_search = std::array::from_fn(|_| {
             cx.new(|cx| TextInput::new(window, cx).placeholder("Search wiki"))
@@ -291,9 +300,9 @@ impl Workspace {
             focus,
             form_input,
             form_subscription: None,
+            command_panel,
             wiki_search,
             form: None,
-            settings_color: None,
             pending_document: None,
             _subscriptions: subscriptions,
         }
@@ -324,9 +333,86 @@ impl Workspace {
     fn remember(&mut self, document: Option<PathBuf>) {
         if let Some(vault) = &self.vault {
             self.session.visit(vault.root.clone(), document);
-            if let Err(error) = self.session.save(&self.config_dir) {
-                self.status = Some(format!("Remember workspace: {error:#}"));
+            self.save_session();
+        }
+    }
+
+    fn save_session(&mut self) {
+        if let Err(error) = self.session.save(&self.config_dir) {
+            self.status = Some(format!("Remember workspace: {error:#}"));
+        }
+    }
+
+    fn remember_cursor(&mut self, slot: usize, cx: &Context<Self>) -> bool {
+        let pane = &self.panes[slot];
+        let (Some(vault), Some(document), Some(editor)) =
+            (&self.vault, pane.document(), pane.editor())
+        else {
+            return false;
+        };
+        let offset = if editor.wiki.is_some() {
+            if let Some(block) = &pane.wiki_block {
+                block.cursor(cx)
+            } else if let Some(caret) = pane.wiki_caret {
+                caret
+            } else {
+                return false;
             }
+        } else {
+            editor.input.read(cx).cursor()
+        };
+        let Some(history) = self
+            .session
+            .vaults
+            .iter_mut()
+            .find(|history| history.path == vault.root)
+        else {
+            return false;
+        };
+        let position = CursorPosition {
+            editor: editor.path.clone(),
+            offset,
+        };
+        let mut changed = false;
+        for path in [document, position.editor.as_path()] {
+            if history.cursors.get(path) != Some(&position) {
+                history.cursors.insert(path.to_owned(), position.clone());
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    fn remember_active_position(&mut self, cx: &Context<Self>) {
+        let changed =
+            self.remember_cursor(1 - self.active, cx) | self.remember_cursor(self.active, cx);
+        if let Some(document) = self.panes[self.active].document().map(Path::to_owned)
+            && self
+                .session
+                .vaults
+                .first()
+                .and_then(|history| history.recent.first())
+                != Some(&document)
+        {
+            self.remember(Some(document));
+        } else if changed {
+            self.save_session();
+        }
+    }
+
+    fn continue_writing(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(history) = self.session.vaults.first() else {
+            return;
+        };
+        let path = history.path.clone();
+        let recent = history.recent.clone();
+        if self.open_folder(&path, window, cx)
+            && let Some(vault) = &self.vault
+            && let Some(document) = recent
+                .into_iter()
+                .find(|document| vault.entries.contains_key(document))
+        {
+            self.open_document(0, document, window, cx);
         }
     }
 
@@ -364,9 +450,9 @@ impl Workspace {
         self.close_form(window, cx);
     }
 
-    fn open_folder(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_folder(&mut self, path: &Path, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if !self.flush(cx) {
-            return;
+            return false;
         }
         match Vault::open(path) {
             Ok(vault) => {
@@ -375,8 +461,12 @@ impl Workspace {
                 self.reset_vault_view(window, cx);
                 self.remember(None);
                 cx.notify();
+                true
             }
-            Err(error) => self.set_status(error, cx),
+            Err(error) => {
+                self.set_status(error, cx);
+                false
+            }
         }
     }
 
@@ -478,6 +568,9 @@ impl Workspace {
         if !self.save_pane(slot, cx) {
             return;
         }
+        if self.remember_cursor(slot, cx) {
+            self.save_session();
+        }
         self.clear_hover(0);
         self.clear_hover(1);
         if slot == 0 {
@@ -506,27 +599,6 @@ impl Workspace {
             .is_some_and(|vault| vault.entries.contains_key(&path))
         {
             self.navigate(slot, Page::Document(path), window, cx);
-        }
-    }
-
-    fn open_from_search(
-        &mut self,
-        slot: usize,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.split
-            && self
-                .panes
-                .iter()
-                .all(|pane| pane.document() != Some(path.as_path()))
-        {
-            self.show_form(slot, Form::PlaceDocument, window, cx);
-            self.pending_document = Some(path);
-        } else {
-            self.close_form(window, cx);
-            self.open_document(slot, path, window, cx);
         }
     }
 
@@ -642,6 +714,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let cursor_changed = self.remember_cursor(slot, cx);
         let Some(vault) = &self.vault else { return };
         let document = match &page {
             Page::Document(path) if vault.entries.contains_key(path) => Some(path.clone()),
@@ -666,6 +739,7 @@ impl Workspace {
         pane.outline_closed.clear();
         pane.outline_hover = None;
         pane.scroll = ScrollHandle::new();
+        pane.writing_padding = Rc::default();
         if let Some(path) = &document {
             for ancestor in path.ancestors() {
                 pane.wiki_closed.remove(ancestor);
@@ -674,8 +748,10 @@ impl Workspace {
         self.active = slot;
         self.close_form(window, cx);
         if let Some(path) = document {
-            self.remember(Some(path));
-            self.begin_writing(slot, window, cx);
+            self.remember(Some(path.clone()));
+            self.resume_document(slot, &path, window, cx);
+        } else if cursor_changed {
+            self.save_session();
         }
         cx.notify();
     }
@@ -709,6 +785,9 @@ impl Workspace {
         self.autosave = None;
         let left = self.save_pane(0, cx);
         let right = self.save_pane(1, cx);
+        if left && right {
+            self.remember_active_position(cx);
+        }
         left && right
     }
 
@@ -717,7 +796,6 @@ impl Workspace {
             return;
         }
         self.active = slot;
-        self.settings_color = None;
         self.form = Some((slot, form));
         self.form_error = None;
         self.panes[slot].enter = None;
@@ -729,9 +807,11 @@ impl Workspace {
             Form::NewCategory => "Category name",
             Form::NewChapter => "Chapter name",
             Form::RenameDocument => "Document title",
-            Form::Find | Form::Attach(_) | Form::LinkOutline | Form::InsertLink => {
-                "Filter by title or path"
+            Form::Commands => {
+                self.command_panel.reset();
+                "Search files and commands"
             }
+            Form::Attach(_) | Form::LinkOutline | Form::InsertLink => "Filter by title or path",
             Form::OutlineAdd(_) | Form::OutlineAfter(_) | Form::OutlineTitle(_) => "Section title",
             Form::Settings
             | Form::ConvertExport
@@ -825,6 +905,10 @@ impl Workspace {
                     if *event == InputEvent::Changed {
                         view.save_category_description(slot, cx);
                     }
+                } else if matches!(view.form, Some((_, Form::Commands)))
+                    && *event == InputEvent::Changed
+                {
+                    view.command_panel.reset();
                 } else if *event == InputEvent::Submit {
                     view.submit_form(window, cx);
                 }
@@ -850,7 +934,6 @@ impl Workspace {
     }
 
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings_color = None;
         self.pending_document = None;
         self.form = None;
         self.focus_pane(self.active, window, cx);
@@ -862,6 +945,7 @@ impl Workspace {
         };
         let input = self.form_input.read(cx).text().trim().to_owned();
         match form {
+            Form::Commands => self.run_selected_command(slot, false, window, cx),
             Form::Settings | Form::PlaceDocument | Form::ChapterBreak | Form::Contents => {}
             Form::OutlineDelete(index) => {
                 match self.update_outline(slot, |outline, source| outline.remove(source, index)) {
@@ -893,7 +977,9 @@ impl Workspace {
                 }
             }
             Form::Folder => match folder_path(&input) {
-                Ok(path) => self.open_folder(&path, window, cx),
+                Ok(path) => {
+                    self.open_folder(&path, window, cx);
+                }
                 Err(error) => self.set_status(error, cx),
             },
             Form::NewVault => self.create_folder(window, cx),
@@ -910,7 +996,7 @@ impl Workspace {
                     }
                 }
             }
-            Form::Find | Form::Attach(_) | Form::LinkOutline | Form::InsertLink => {
+            Form::Attach(_) | Form::LinkOutline | Form::InsertLink => {
                 let choices = self.link_options(slot, form, &input);
                 if choices.len() == 1 {
                     self.choose_link(slot, form, choices[0].clone(), window, cx);
@@ -1054,16 +1140,17 @@ impl Workspace {
             }
         }
         if matches!(key.key.as_str(), "space" | " ")
-            && modifiers.control
-            && !modifiers.platform
-            && !modifiers.alt
-            && !modifiers.shift
-            && self.vault.is_some()
+            && modifiers
+                == (gpui::Modifiers {
+                    control: true,
+                    ..Default::default()
+                })
         {
-            if !matches!(self.form, Some((_, Form::Find))) {
-                self.show_form(self.active, Form::Find, window, cx);
-            }
+            self.open_command_panel(window, cx);
             return true;
+        }
+        if let Some((slot, Form::Commands)) = self.form {
+            return self.command_panel_key(slot, key, window, cx);
         }
         if !modifiers.modified() && matches!(key.key.as_str(), "left" | "right") {
             let right = key.key == "right";
@@ -1175,7 +1262,9 @@ impl Workspace {
             Ok(path)
         });
         match result {
-            Ok(path) => self.open_folder(&path, window, cx),
+            Ok(path) => {
+                self.open_folder(&path, window, cx);
+            }
             Err(error) => self.set_status(error, cx),
         }
     }
@@ -1298,7 +1387,6 @@ impl Workspace {
             .iter()
             .filter(|(path, entry)| {
                 let allowed = match form {
-                    Form::Find => !vault.exported_copies.contains(*path),
                     Form::InsertLink => editor.is_some_and(|editor| editor.path != **path),
                     Form::Attach(_) => current.is_some_and(|parent| {
                         parent != *path
@@ -1332,10 +1420,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if form == Form::Find {
-            self.open_from_search(slot, path, window, cx);
-            return;
-        }
         let Some(current) = self.panes[slot].document().map(Path::to_owned) else {
             return;
         };

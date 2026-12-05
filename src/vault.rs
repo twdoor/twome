@@ -614,18 +614,25 @@ impl Vault {
 
     pub fn normalize_wiki_links(&self, from: &Path, text: &str) -> String {
         let mut normalized = text.to_owned();
-        for link in written_links(text)
+        for (span, replacement) in self.legacy_wiki_link_edits(from, text) {
+            normalized.replace_range(span, &replacement);
+        }
+        normalized
+    }
+
+    fn legacy_wiki_link_edits<'a>(
+        &'a self,
+        from: &'a Path,
+        text: &str,
+    ) -> impl Iterator<Item = (Range<usize>, String)> + 'a {
+        written_links(text)
             .into_iter()
             .rev()
             .filter(|link| link.target.starts_with("#wiki-"))
-        {
-            if let Some(path) = self.resolve_link(from, &link)
-                && let Ok(replacement) = self.wiki_link_between(from, &path)
-            {
-                normalized.replace_range(link.span, &replacement);
-            }
-        }
-        normalized
+            .filter_map(move |link| {
+                let path = self.resolve_link(from, &link)?;
+                Some((link.span, self.wiki_link_between(from, &path).ok()?))
+            })
     }
 
     pub fn relations(&self, path: &Path, relation: usize) -> Vec<PathBuf> {
@@ -751,9 +758,42 @@ impl Vault {
     }
 
     pub fn reading_markdown(&self, from: &Path, text: &str) -> String {
-        let mut rendered = self.normalize_wiki_links(from, text);
+        self.render_markdown(from, text, |_, _| {})
+    }
+
+    pub fn reading_markdown_with_offsets(
+        &self,
+        from: &Path,
+        text: &str,
+    ) -> (String, impl Fn(usize) -> usize + use<>) {
+        let mut edits = Vec::new();
+        let rendered = self.render_markdown(from, text, |span, length| edits.push((span, length)));
+        (rendered, move |mut offset| {
+            for (before, length) in edits.iter().rev() {
+                if offset >= before.start + length {
+                    offset = offset - length + before.len();
+                } else if offset > before.start {
+                    offset = before.start + (offset - before.start).min(before.len());
+                }
+            }
+            offset
+        })
+    }
+
+    fn render_markdown(
+        &self,
+        from: &Path,
+        text: &str,
+        mut record: impl FnMut(Range<usize>, usize),
+    ) -> String {
+        let mut rendered = text.to_owned();
+        for (span, replacement) in self.legacy_wiki_link_edits(from, text) {
+            record(span.clone(), replacement.len());
+            rendered.replace_range(span, &replacement);
+        }
         for mention in self.mentions(from, &rendered).into_iter().rev() {
             let link = markdown_link(&mention.label, &internal_url(&mention.target));
+            record(mention.span.clone(), link.len());
             rendered.replace_range(mention.span, &link);
         }
         rendered

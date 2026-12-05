@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, path::Path, rc::Rc, sync::Arc};
+use std::{cell::Cell, collections::BTreeSet, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 use ely_core::{
     buttons::IconButton,
@@ -13,14 +13,16 @@ use ely_documents::{
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels,
-    Render, SharedString, Styled, Window, canvas, div, point, prelude::*, px,
+    Render, ScrollHandle, SharedString, Styled, Window, canvas, div, point, prelude::*, px,
 };
 
 use super::{
     Form, WikiHover, Workspace,
     editor::Editor,
     live, references,
-    view::{button, column, icon_button, preview_card, preview_excerpt, row, small_label},
+    view::{
+        button, column, icon_button, preview_block, preview_card, preview_excerpt, row, small_label,
+    },
 };
 use crate::vault::{Chapter, Kind, Vault, file_title, text_title_end, wiki_title, word_count};
 
@@ -28,9 +30,79 @@ pub(super) const READING_TEXT_SIZE: TextSize = TextSize::Lg;
 // MarkdownRenderer uses this leading for its body.
 pub(super) const READING_LINE_SPACING: f32 = 1.6;
 
+pub(super) enum ReadingMode {
+    Plain,
+    Chapter,
+    WikiBlock(Range<usize>),
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum CaretReveal {
+    KeepVisible,
+    Center,
+}
+
+pub(super) fn reveal_caret(
+    input: &TextInput,
+    scroll: &ScrollHandle,
+    padding: &Rc<Cell<(Pixels, Pixels)>>,
+    mode: CaretReveal,
+    window: &mut Window,
+) -> bool {
+    if !input.focus().is_focused(window) {
+        return false;
+    }
+    let Some(caret) = input.caret_bounds() else {
+        return false;
+    };
+    let viewport = scroll.bounds();
+    let offset = scroll.offset();
+    let (mut top, mut bottom) = padding.get();
+    let target = match mode {
+        CaretReveal::Center => {
+            let target = offset.y + viewport.center().y - caret.center().y;
+            if target > px(0.) {
+                top += target;
+            } else if target < -scroll.max_offset().y {
+                // Add only the room needed to center the caret near the end of the document.
+                let content_height = scroll
+                    .bounds_for_item(0)
+                    .map_or(viewport.size.height, |content| content.size.height);
+                bottom += (viewport.size.height - content_height - target)
+                    .max(px(0.))
+                    .ceil();
+            }
+            target
+        }
+        CaretReveal::KeepVisible => {
+            let upper = viewport.top() + px(24.);
+            let lower = viewport.bottom() - px(28.);
+            offset.y
+                + if caret.top() < upper {
+                    upper - caret.top()
+                } else if caret.bottom() > lower {
+                    lower - caret.bottom()
+                } else {
+                    px(0.)
+                }
+        }
+    };
+    let target = target.min(px(0.));
+    if target != offset.y || (top, bottom) != padding.get() {
+        let scroll = scroll.clone();
+        let padding = padding.clone();
+        window.on_next_frame(move |window, _| {
+            padding.set((top, bottom));
+            scroll.set_offset(point(offset.x, target));
+            window.refresh();
+        });
+    }
+    true
+}
+
 struct ChapterPreview {
     title: SharedString,
-    excerpt: SharedString,
+    excerpt: Option<MarkdownBlock>,
 }
 
 impl Render for ChapterPreview {
@@ -42,10 +114,13 @@ impl Render for ChapterPreview {
                         .debug_selector(|| "chapter-preview-title".into())
                         .truncate(),
                 )
-                .when(!self.excerpt.is_empty(), |card| {
+                .when_some(self.excerpt.clone(), |card, excerpt| {
                     card.child(
-                        preview_excerpt(self.excerpt.clone())
-                            .debug_selector(|| "chapter-preview-excerpt".into()),
+                        div()
+                            .max_h(px(48.))
+                            .overflow_hidden()
+                            .debug_selector(|| "chapter-preview-excerpt".into())
+                            .child(preview_excerpt("chapter-preview-markdown", excerpt)),
                     )
                 }),
         )
@@ -184,6 +259,7 @@ impl Workspace {
     ) -> AnyElement {
         let entry = &vault.entries[path];
         let pane = &self.panes[slot];
+        let (top, bottom) = pane.writing_padding.get();
         let colors = &cx.theme().colors;
         let editor = pane.editor().or_else(|| self.other_editor(slot, path));
         let chapter = pane.editor().filter(|editor| editor.path != path);
@@ -191,7 +267,7 @@ impl Workspace {
         let chapters = (entry.kind == Kind::Manuscript && !raw).then(|| vault.chapters(path));
         let chapter_markers = chapters
             .as_ref()
-            .map(|chapters| self.chapter_markers(slot, chapters, vault, cx));
+            .map(|chapters| self.chapter_markers(slot, chapters, cx));
         let chapter_title = chapter.map(|editor| {
             chapters
                 .as_ref()
@@ -228,8 +304,7 @@ impl Workspace {
                     slot,
                     path,
                     body_without_title(text, &[&entry.title, &source_title]),
-                    0,
-                    false,
+                    ReadingMode::Plain,
                     cx,
                 );
                 self.click_to_edit(slot, path, body, cx)
@@ -258,8 +333,8 @@ impl Workspace {
                                     .w_full()
                                     .mx_auto()
                                     .px_6()
-                                    .pt(px(22.))
-                                    .pb(px(76.))
+                                    .pt(px(22.) + top)
+                                    .pb(px(76.) + bottom)
                                     .gap_5()
                                     .when(entry.kind == Kind::Wiki, |body| {
                                         body.child(self.wiki_metadata(slot, path, vault, cx))
@@ -290,13 +365,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn chapter_markers(
-        &self,
-        slot: usize,
-        chapters: &[Chapter],
-        vault: &Vault,
-        cx: &Context<Self>,
-    ) -> Div {
+    fn chapter_markers(&self, slot: usize, chapters: &[Chapter], cx: &Context<Self>) -> Div {
         let pane = &self.panes[slot];
         let colors = &cx.theme().colors;
         column()
@@ -317,19 +386,9 @@ impl Workspace {
                             .filter_map(|chapter| Some((chapter, chapter.path.clone()?)))
                             .enumerate()
                             .map(|(index, (chapter, path))| {
-                                let text = pane
-                                    .editors
-                                    .get(&path)
-                                    .or_else(|| self.other_editor(slot, &path))
-                                    .map_or(vault.entries[&path].text.as_str(), |editor| {
-                                        editor.input.read(cx).text()
-                                    });
-                                let body =
-                                    body_without_title(text, &[&chapter.title, &file_title(&path)]);
                                 let title = SharedString::from(chapter.title.clone());
-                                let excerpt = SharedString::from(
-                                    body.trim_start().chars().take(240).collect::<String>(),
-                                );
+                                let workspace = cx.weak_entity();
+                                let preview_path = path.clone();
                                 let selected = pane.selected_editor.as_ref() == Some(&path);
                                 let muted = colors.fg_muted;
                                 let accent = colors.accent;
@@ -378,9 +437,28 @@ impl Workspace {
                                         }
                                     }))
                                     .tooltip(move |_, cx| {
+                                        let excerpt = workspace.upgrade().and_then(|workspace| {
+                                            let view = workspace.read(cx);
+                                            let vault = view.vault.as_ref()?;
+                                            let saved = vault.entries.get(&preview_path)?;
+                                            let text = view.panes[slot]
+                                                .editors
+                                                .get(&preview_path)
+                                                .or_else(|| view.other_editor(slot, &preview_path))
+                                                .map_or(saved.text.as_str(), |editor| {
+                                                    editor.input.read(cx).text()
+                                                });
+                                            let body = body_without_title(
+                                                text,
+                                                &[&title, &file_title(&preview_path)],
+                                            );
+                                            preview_block(
+                                                &vault.reading_markdown(&preview_path, body),
+                                            )
+                                        });
                                         cx.new(|_| ChapterPreview {
                                             title: title.clone(),
-                                            excerpt: excerpt.clone(),
+                                            excerpt,
                                         })
                                         .into()
                                     })
@@ -527,8 +605,7 @@ impl Workspace {
                             slot,
                             &path,
                             body_without_title(text, &[&chapter.title, &file_title(&path)]),
-                            0,
-                            true,
+                            ReadingMode::Chapter,
                             cx,
                         );
                         self.click_to_edit(slot, &path, body, cx)
@@ -852,6 +929,7 @@ impl Workspace {
         let highlight_selection = editor.highlight_selection.clone();
         let entity = editor.input.clone();
         let scroll = self.panes[slot].scroll.clone();
+        let padding = self.panes[slot].writing_padding.clone();
         let reveal = editor.reveal.clone();
         let writing = &self.appearance.typography;
         let break_color = cx.theme().colors.fg_muted;
@@ -889,29 +967,10 @@ impl Workspace {
                         if highlight_selection.replace(focus_line) != focus_line {
                             window.on_next_frame(|window, _| window.refresh());
                         }
-                        if reveal.replace(false)
-                            && input.focus().is_focused(window)
-                            && let Some(caret) = input.caret_bounds()
+                        if let Some(mode) = reveal.get()
+                            && reveal_caret(input, &scroll, &padding, mode, window)
                         {
-                            let upper = viewport.top() + px(24.);
-                            let lower = viewport.bottom() - px(28.);
-                            let delta = if caret.top() < upper {
-                                upper - caret.top()
-                            } else if caret.bottom() > lower {
-                                lower - caret.bottom()
-                            } else {
-                                px(0.)
-                            };
-                            if delta != px(0.) {
-                                let offset = scroll.offset();
-                                window.on_next_frame(move |window, _| {
-                                    scroll.set_offset(point(
-                                        offset.x,
-                                        (offset.y + delta).min(px(0.)),
-                                    ));
-                                    window.refresh();
-                                });
-                            }
+                            reveal.set(None);
                         }
                         let break_rows = input.bounds().map(|field| {
                             let rows: Vec<_> = breaks
@@ -976,8 +1035,7 @@ impl Workspace {
         slot: usize,
         path: &Path,
         text: &str,
-        block_start: usize,
-        drop_cap: bool,
+        mode: ReadingMode,
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors.clone();
@@ -988,7 +1046,36 @@ impl Workspace {
                 .into_any_element();
         }
         let vault = self.vault.as_ref().unwrap();
-        let markdown = vault.reading_markdown(path, text);
+        let drop_cap = matches!(mode, ReadingMode::Chapter);
+        let block_start = match &mode {
+            ReadingMode::WikiBlock(range) => range.start,
+            _ => 0,
+        };
+        let (markdown, point) = if let ReadingMode::WikiBlock(range) = mode {
+            let (markdown, source_offset) = vault.reading_markdown_with_offsets(path, text);
+            let workspace = cx.weak_entity();
+            let page = path.to_owned();
+            let source = Rc::<str>::from(markdown.as_str());
+            let click: Rc<dyn Fn(usize, &mut Window, &mut App)> =
+                Rc::new(move |offset, window, cx| {
+                    let _ = workspace.update(cx, |view, cx| {
+                        if view.panes[slot].document() == Some(page.as_path()) {
+                            let caret = source_offset(offset).min(range.len());
+                            view.edit_wiki_block(
+                                slot,
+                                range.clone(),
+                                false,
+                                Some(caret),
+                                window,
+                                cx,
+                            );
+                        }
+                    });
+                });
+            (markdown, Some((source, click)))
+        } else {
+            (vault.reading_markdown(path, text), None)
+        };
         let base = vault.root.join(path.parent().unwrap_or(Path::new("")));
         let from = path.to_owned();
         let workspace = cx.weak_entity();
@@ -1001,6 +1088,7 @@ impl Workspace {
         let hover_workspace = cx.weak_entity();
         let handlers = references::ReferenceHandlers {
             follow: follow.clone(),
+            point,
             hover: Rc::new(move |source, target, cx| {
                 let _ = hover_workspace.update(cx, |view, cx| {
                     if let Some((range, url, location)) = target
@@ -1036,6 +1124,7 @@ impl Workspace {
             .text_size(px(writing.writing_size))
             .line_height(px(writing.writing_size * READING_LINE_SPACING));
         if !drop_cap
+            && handlers.point.is_none()
             && !markdown.contains("](twome:")
             && live::scene_breaks(&markdown).next().is_none()
         {

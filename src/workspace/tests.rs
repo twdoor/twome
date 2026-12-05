@@ -1,8 +1,9 @@
 use super::*;
+use crate::config::Preference;
 use gpui::{KeyDownEvent, Keystroke, TestAppContext, px, size};
 
 #[gpui::test]
-fn settings_color_picker_opens_inline(cx: &mut TestAppContext) {
+fn settings_color_picker_floats_over_palette(cx: &mut TestAppContext) {
     let config = tempfile::tempdir().unwrap();
     cx.update(ely_core::init_for_tests);
     let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
@@ -15,18 +16,35 @@ fn settings_color_picker_opens_inline(cx: &mut TestAppContext) {
         .unwrap();
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     let swatch = app.debug_bounds("settings-swatch-Background").unwrap();
+    let next_row = app.debug_bounds("settings-color-Pane background").unwrap();
     app.simulate_click(swatch.center(), gpui::Modifiers::default());
+    let picker = app.debug_bounds("settings-color-popover").unwrap();
+    assert_eq!(
+        app.debug_bounds("settings-color-Pane background").unwrap(),
+        next_row
+    );
+    let before = config::Appearance::load(config.path())
+        .unwrap()
+        .palette_color(Preference::Background);
+    app.simulate_click(
+        gpui::point(picker.center().x, picker.top() + px(60.)),
+        gpui::Modifiers::default(),
+    );
+    assert!(app.debug_bounds("settings-color-popover").is_some());
+    let saved = config::Appearance::load(config.path())
+        .unwrap()
+        .palette_color(Preference::Background);
+    assert_ne!(saved, before);
     handle
         .update(cx, |view, _, _| {
-            assert_eq!(view.form, Some((0, Form::Settings)));
-            assert_eq!(view.settings_color.unwrap().0, Preference::Background);
+            assert_eq!(view.appearance.palette_color(Preference::Background), saved);
         })
         .unwrap();
     cx.simulate_keystrokes(handle.into(), "escape");
+    assert!(app.debug_bounds("settings-color-popover").is_none());
     handle
         .update(cx, |view, _, _| {
-            assert_eq!(view.form, Some((0, Form::Settings)));
-            assert!(view.settings_color.is_none());
+            assert_eq!(view.form, Some((0, Form::Settings)))
         })
         .unwrap();
 }
@@ -1001,7 +1019,7 @@ fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn links_follow_pane_history_and_search_allows_a_side_choice(cx: &mut TestAppContext) {
+fn command_panel_opens_files_and_preserves_pane_history(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(directory.path()).unwrap();
@@ -1025,7 +1043,7 @@ fn links_follow_pane_history_and_search_allows_a_side_choice(cx: &mut TestAppCon
         .unwrap();
     cx.simulate_keystrokes(handle.into(), "ctrl-space");
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    let result = app.debug_bounds("picker/Wiki/A place.md").unwrap();
+    let result = app.debug_bounds("command-file/Wiki/A place.md").unwrap();
     app.simulate_click(
         result.center(),
         gpui::Modifiers {
@@ -1042,10 +1060,10 @@ fn links_follow_pane_history_and_search_allows_a_side_choice(cx: &mut TestAppCon
         })
         .unwrap();
     cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "a place");
+    cx.simulate_keystrokes(handle.into(), "enter");
     handle
         .update(cx, |view, window, cx| {
-            assert_eq!(view.form, Some((0, Form::Find)));
-            view.choose_link(0, Form::Find, wiki.clone(), window, cx);
             assert!(view.form.is_none() && !view.split);
             assert_eq!(view.panes[0].document(), Some(wiki.as_path()));
             view.travel(0, false, window, cx);
@@ -1058,8 +1076,14 @@ fn links_follow_pane_history_and_search_allows_a_side_choice(cx: &mut TestAppCon
             view.open_document(1, wiki.clone(), window, cx);
             assert_eq!(view.panes[0].document(), Some(draft.as_path()));
             assert_eq!(view.panes[1].document(), Some(wiki.as_path()));
-            view.choose_link(1, Form::Find, outline.clone(), window, cx);
-            assert_eq!(view.form, Some((1, Form::PlaceDocument)));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "otlns/pln");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.form, Some((1, Form::PlaceDocument)))
         })
         .unwrap();
     cx.simulate_keystrokes(handle.into(), "left");
@@ -1067,16 +1091,103 @@ fn links_follow_pane_history_and_search_allows_a_side_choice(cx: &mut TestAppCon
         .update(cx, |view, window, cx| {
             assert_eq!(view.panes[0].document(), Some(outline.as_path()));
             assert_eq!(view.panes[1].document(), Some(wiki.as_path()));
-            view.choose_link(0, Form::Find, draft.clone(), window, cx);
-            assert_eq!(view.form, Some((0, Form::PlaceDocument)));
+            view.close_pane(1, window, cx);
         })
         .unwrap();
-    cx.simulate_keystrokes(handle.into(), "right");
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "drft");
+    cx.simulate_keystrokes(handle.into(), "ctrl-enter");
     handle
         .update(cx, |view, _, _| {
+            assert!(view.split);
             assert_eq!(view.panes[0].document(), Some(outline.as_path()));
             assert_eq!(view.panes[1].document(), Some(draft.as_path()));
             assert!(view.form.is_none());
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "a place");
+    let beside = app
+        .debug_bounds("command-file/Wiki/A place.md/open-beside")
+        .unwrap();
+    app.simulate_click(beside.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.split && view.form.is_none());
+            assert_eq!(view.panes[0].document(), Some(wiki.as_path()));
+            assert_eq!(view.panes[1].document(), Some(draft.as_path()));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn command_panel_filters_and_runs_commands_with_mouse_and_keyboard(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    vault.create(Kind::Text, "New manuscript").unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "> new");
+    cx.simulate_keystrokes(handle.into(), "down down up enter");
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.form, Some((0, Form::New(Kind::Text))))
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(handle.into(), "escape");
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let search = app.debug_bounds("command-panel-toggle").unwrap();
+    app.simulate_click(search.center(), gpui::Modifiers::default());
+    cx.simulate_input(handle.into(), "new manuscript");
+    assert!(
+        app.debug_bounds("command-file/Texts/New manuscript.md")
+            .is_some()
+    );
+    let filter = app.debug_bounds("command-filter").unwrap();
+    app.simulate_click(filter.center(), gpui::Modifiers::default());
+    assert!(
+        app.debug_bounds("command-file/Texts/New manuscript.md")
+            .is_none()
+    );
+    let command = app.debug_bounds("command/New manuscript").unwrap();
+    app.simulate_click(command.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.form, Some((0, Form::New(Kind::Manuscript))))
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(handle.into(), "escape ctrl-space");
+    cx.simulate_input(handle.into(), "no such result");
+    cx.simulate_keystrokes(handle.into(), "down enter");
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.form, Some((0, Form::Commands)))
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "escape");
+    assert!(app.debug_bounds("command-panel").is_none());
+
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "> return to library");
+    cx.simulate_keystrokes(handle.into(), "enter ctrl-space");
+    cx.simulate_input(handle.into(), "sttngs");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.vault.is_none());
+            assert_eq!(view.form, Some((0, Form::Settings)));
         })
         .unwrap();
 }
@@ -1143,7 +1254,10 @@ fn wiki_hover_card_stays_open_under_the_pointer_and_follows_the_link(cx: &mut Te
     vault
         .save(
             &wiki,
-            format!("# Town\n\n{}\n", "A town on the river. ".repeat(28)),
+            format!(
+                "# Town\n\n## Overview\n\n> An old saying.\n\n**A town** on the river. {}\n\nThe second paragraph.\n",
+                "A town on the river. ".repeat(18)
+            ),
         )
         .unwrap();
     cx.update(ely_core::init_for_tests);
@@ -1166,7 +1280,7 @@ fn wiki_hover_card_stays_open_under_the_pointer_and_follows_the_link(cx: &mut Te
                 source: gpui::ElementId::View(view.panes[0].editor().unwrap().input.entity_id()),
                 path: wiki.clone(),
                 range: 0..4,
-                location: gpui::point(px(300.), px(280.)),
+                location: gpui::point(px(950.), px(620.)),
                 on_card: false,
             });
             view.delay_hover_close(0, cx);
@@ -1174,7 +1288,11 @@ fn wiki_hover_card_stays_open_under_the_pointer_and_follows_the_link(cx: &mut Te
         })
         .unwrap();
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    let position = gpui::point(px(340.), px(310.));
+    let excerpt = app.debug_bounds("wiki-preview-excerpt").unwrap();
+    let card = app.debug_bounds("wiki-preview-card").unwrap();
+    assert!(excerpt.size.height > px(96.));
+    assert!(card.right() <= px(1000.) && card.bottom() <= px(680.));
+    let position = excerpt.center();
     app.simulate_mouse_move(position, None, gpui::Modifiers::default());
     handle
         .update(cx, |view, _, _| {
@@ -1191,6 +1309,33 @@ fn wiki_hover_card_stays_open_under_the_pointer_and_follows_the_link(cx: &mut Te
             assert_eq!(view.panes[0].document(), Some(draft.as_path()));
         })
         .unwrap();
+}
+
+#[test]
+fn wiki_hover_excerpt_uses_only_the_first_prose_paragraph() {
+    use ely_documents::{MarkdownBlock, Style};
+
+    let bold = "é".repeat(240);
+    let source = format!(
+        "## Overview\n\n> An epigraph\n\n- A list\n\n**{bold}** and *emphasis* with `code`.\n\nA second paragraph."
+    );
+    let Some(MarkdownBlock::Paragraph(excerpt)) = super::view::wiki_preview_paragraph(&source)
+    else {
+        panic!("expected the formatted paragraph");
+    };
+    assert_eq!(excerpt.text, format!("{bold} and emphasis with code."));
+    for (text, style) in [
+        (&*bold, Style::Strong),
+        ("emphasis", Style::Emphasis),
+        ("code", Style::Code),
+    ] {
+        assert!(
+            excerpt
+                .styles
+                .iter()
+                .any(|(range, found)| { *found == style && &excerpt.text[range.clone()] == text })
+        );
+    }
 }
 
 #[gpui::test]
@@ -1314,6 +1459,56 @@ fn opening_an_outline_under_the_pointer_renders_the_hover_actions(cx: &mut TestA
             assert!(view.panes[0].outline_hover.is_none());
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn wiki_sidebar_fuzzy_matches_categories_titles_aliases_and_tags(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let root = vault.create_wiki("Sangea").unwrap();
+    let category = vault.create_wiki_category(&root, "Characters").unwrap();
+    let entry = vault
+        .create_in(Kind::Wiki, &category, "Captain Mira")
+        .unwrap();
+    vault.create_in(Kind::Wiki, &root, "Weather").unwrap();
+    vault.set_metadata(&entry, true, "Star Sailor").unwrap();
+    vault.set_metadata(&entry, false, "night-watch").unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.navigate(0, Page::Wiki(root), window, cx);
+            view.panes[0].wiki_closed.insert(category.clone());
+            cx.notify();
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let category_row = "category/Wikis/Sangea/Characters";
+    let entry_row = "entry/Wikis/Sangea/Characters/Captain Mira.md";
+    let unrelated_row = "entry/Wikis/Sangea/Weather.md";
+    for (query, show_entry) in [
+        ("chrctrs", false),
+        ("cpt mr", true),
+        ("str slr", true),
+        ("#nghtwtch", true),
+    ] {
+        handle
+            .update(cx, |view, _, cx| {
+                view.wiki_search[0].update(cx, |input, cx| input.set_text(query, cx));
+            })
+            .unwrap();
+        assert!(app.debug_bounds(category_row).is_some(), "{query}");
+        assert_eq!(app.debug_bounds(entry_row).is_some(), show_entry, "{query}");
+        assert!(app.debug_bounds(unrelated_row).is_none(), "{query}");
+    }
 }
 
 #[gpui::test]
@@ -1492,6 +1687,100 @@ fn wiki_category_defaults_and_infobox_stay_connected_to_markdown(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn history_and_continue_restore_a_manuscript_chapter_and_caret(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let book = vault.create(Kind::Manuscript, "Book").unwrap();
+    let first = vault.create(Kind::Text, "First").unwrap();
+    let second = vault.create(Kind::Text, "Second").unwrap();
+    let draft = vault.create(Kind::Text, "Draft").unwrap();
+    let text = format!(
+        "{}Landing.",
+        "Several lines above the caret.\n\n".repeat(45)
+    );
+    let caret = text.find("Landing").unwrap() + 4;
+    vault.save(&second, text).unwrap();
+    vault.attach(&book, &first).unwrap();
+    vault.attach(&book, &second).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let assert_position = |view: &Workspace, cx: &gpui::App| {
+        assert_eq!(view.panes[0].document(), Some(book.as_path()));
+        let editor = view.panes[0].editor().unwrap();
+        assert_eq!(editor.path, second);
+        assert_eq!(editor.input.read(cx).cursor(), caret);
+    };
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, book.clone(), window, cx);
+            view.start_editor(0, second.clone(), Some(caret), window, cx);
+            view.open_document(0, draft.clone(), window, cx);
+            view.travel(0, false, window, cx);
+            assert_position(view, cx);
+            view.travel(0, true, window, cx);
+            view.open_document(0, book.clone(), window, cx);
+            assert_position(view, cx);
+            view.open_document(0, second.clone(), window, cx);
+            assert_eq!(
+                view.panes[0].editor().unwrap().input.read(cx).cursor(),
+                caret
+            );
+            view.open_document(0, book.clone(), window, cx);
+            assert_position(view, cx);
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    assert!(app.simulate_close());
+
+    let resumed = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(None, config.path().to_owned(), window, cx)
+    });
+    let mut app = gpui::VisualTestContext::from_window(resumed.into(), cx);
+    let button = app.debug_bounds("continue-writing").unwrap();
+    app.simulate_click(button.center(), gpui::Modifiers::default());
+    let assert_centered = |cx: &mut TestAppContext| {
+        resumed
+            .update(cx, |_, window, cx| window.simulate_next_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+        resumed
+            .update(cx, |view, _, cx| {
+                let pane = &view.panes[0];
+                let caret = pane
+                    .editor()
+                    .unwrap()
+                    .input
+                    .read(cx)
+                    .caret_bounds()
+                    .unwrap();
+                let center = pane.scroll.bounds().center().y;
+                assert!(
+                    (caret.center().y - center).abs() <= px(2.),
+                    "caret at {:?}, viewport center at {center:?}",
+                    caret.center().y
+                );
+            })
+            .unwrap();
+    };
+    assert_centered(cx);
+    resumed
+        .update(cx, |view, window, cx| {
+            assert_position(view, cx);
+            view.open_document(0, draft.clone(), window, cx);
+        })
+        .unwrap();
+    assert_centered(cx);
+}
+
+#[gpui::test]
 fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
@@ -1571,6 +1860,22 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
             .windows(2)
             .any(|dots| dots[1].x - dots[0].x == px(3.))
     );
+    app.simulate_click(
+        gpui::point(
+            formatted_reference.left() + px(1.),
+            formatted_reference.center().y,
+        ),
+        gpui::Modifiers::default(),
+    );
+    handle
+        .update(cx, |view, window, cx| {
+            assert_eq!(view.panes[0].writing_input().unwrap().read(cx).cursor(), 2);
+            view.open_document(0, target.clone(), window, cx);
+            view.travel(0, false, window, cx);
+            assert_eq!(view.panes[0].writing_input().unwrap().read(cx).cursor(), 2);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "escape");
     let heading = app.debug_bounds("markdown-heading-0").unwrap();
     assert!(heading.size.height > original_heading.size.height);
     app.simulate_click(heading.center(), gpui::Modifiers::default());
@@ -1644,7 +1949,7 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
             let source = view.panes[0].editor().unwrap().input.read(cx).text();
             let line = "**Copper** is used in [[Currency|coins]].";
             let start = source.find(line).unwrap();
-            view.edit_wiki_block(0, start..start + line.len(), false, window, cx);
+            view.edit_wiki_block(0, start..start + line.len(), false, None, window, cx);
             let field = &view.panes[0].wiki_block.as_ref().unwrap().input;
             field.clone()
         })
