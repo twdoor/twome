@@ -54,6 +54,10 @@ pub(super) enum LibraryMenu {
 impl Workspace {
     pub(super) fn library(&self, cx: &Context<Self>) -> AnyElement {
         let colors = &cx.theme().colors;
+        #[cfg(target_os = "linux")]
+        let update_notice = self.update_notice(cx);
+        #[cfg(not(target_os = "linux"))]
+        let update_notice = None::<Div>;
         ScrollArea::new("library-scroll")
             .vertical()
             .flex_1()
@@ -87,6 +91,7 @@ impl Workspace {
                                 )
                             }),
                     )
+                    .children(update_notice)
                     .children(
                         self.session
                             .shelves

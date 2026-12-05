@@ -1,5 +1,9 @@
 mod config;
+#[cfg(target_os = "linux")]
+mod desktop;
 mod outline;
+#[cfg(target_os = "linux")]
+mod updates;
 mod vault;
 mod workspace;
 
@@ -10,14 +14,32 @@ use workspace::Workspace;
 
 fn main() {
     let mut arguments = std::env::args_os().skip(1);
-    let vault = arguments.next();
-    if vault
-        .as_deref()
-        .is_some_and(|arg| arg == "--help" || arg == "-h")
-    {
-        println!("Usage: twome [VAULT_FOLDER]");
-        return;
-    }
+    let first = arguments.next();
+    let vault = match first.as_deref().and_then(std::ffi::OsStr::to_str) {
+        Some("--help" | "-h") => {
+            println!("Usage: twome [--] [VAULT_FOLDER]\n       twome --version");
+            #[cfg(target_os = "linux")]
+            println!("       twome --install-desktop");
+            return;
+        }
+        Some("--") => arguments.next(),
+        Some("--version") if arguments.len() == 0 => {
+            println!("twome {}", env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        #[cfg(target_os = "linux")]
+        Some("--install-desktop") if arguments.len() == 0 => {
+            match desktop::install() {
+                Ok(entry) => println!("{}", entry.display()),
+                Err(error) => {
+                    eprintln!("Install Twome desktop entry: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
+        _ => first,
+    };
     if arguments.next().is_some() {
         eprintln!("Usage: twome [VAULT_FOLDER]");
         std::process::exit(2);
@@ -41,7 +63,7 @@ fn main() {
                     }),
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(570.), px(510.))),
-                    app_id: Some("org.twome.Twome".into()),
+                    app_id: Some(APP_ID.into()),
                     ..Default::default()
                 },
                 move |window, cx| cx.new(|cx| Workspace::new(vault, window, cx)),
@@ -60,3 +82,5 @@ fn main() {
             cx.activate(true);
         });
 }
+
+const APP_ID: &str = "org.twome.Twome";

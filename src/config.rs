@@ -628,6 +628,28 @@ fn write_toml(directory: &Path, path: &Path, content: &str, replace: bool) -> Re
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+pub fn include_prereleases(directory: &Path) -> bool {
+    read_toml(&directory.join("config.toml"), true)
+        .ok()
+        .flatten()
+        .and_then(|config| config.get("updates")?.get("include_prereleases")?.as_bool())
+        .unwrap_or(false)
+}
+
+#[cfg(target_os = "linux")]
+pub fn write_include_prereleases(directory: &Path, include: bool) -> Result<()> {
+    let path = directory.join("config.toml");
+    let mut document: toml_edit::DocumentMut = fs::read_to_string(&path)?.parse()?;
+    let updates = document
+        .entry("updates")
+        .or_insert(toml_edit::Item::Table(toml_edit::Table::new()))
+        .as_table_like_mut()
+        .context("Expected an [updates] table in config.toml")?;
+    updates.insert("include_prereleases", toml_edit::value(include));
+    write_toml(directory, &path, &document.to_string(), true)
+}
+
 pub fn write_preset(directory: &Path, dark: bool) -> Result<Appearance> {
     let scheme: toml_edit::DocumentMut = if dark { DEFAULT } else { LEGACY_DEFAULT }.parse()?;
     update_config(directory, |document| {
@@ -739,6 +761,21 @@ mod tests {
         assert!(write_preference(root.path(), Preference::Leading, "20").is_err());
         assert!(write_preference(root.path(), Preference::Accent, "invalid").is_err());
         assert_eq!(fs::read_to_string(file).unwrap(), saved);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn update_channel_preserves_existing_config() {
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("config.toml");
+        fs::write(&file, LEGACY_DEFAULT).unwrap();
+        assert!(!include_prereleases(directory.path()));
+
+        write_include_prereleases(directory.path(), true).unwrap();
+        assert!(include_prereleases(directory.path()));
+        assert!(fs::read_to_string(&file).unwrap().starts_with(LEGACY_DEFAULT));
+        write_include_prereleases(directory.path(), false).unwrap();
+        assert!(!include_prereleases(directory.path()));
     }
 
     #[test]

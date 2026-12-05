@@ -1430,7 +1430,7 @@ impl Workspace {
 
     fn settings_view(&self, max_height: f32, cx: &Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        column()
+        let settings = column()
             .id("appearance-settings")
             .max_h(px(max_height))
             .overflow_y_scroll()
@@ -1598,7 +1598,10 @@ impl Workspace {
                 div()
                     .text_color(colors.fg_muted)
                     .child("Included theme files can override these preferences."),
-            )
+            );
+        #[cfg(target_os = "linux")]
+        let settings = settings.child(self.update_settings(cx));
+        settings
     }
     fn palette_setting(&self, preference: Preference, cx: &Context<Self>) -> Div {
         let color = self.appearance.palette_color(preference);

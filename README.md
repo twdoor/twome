@@ -1,15 +1,45 @@
-# Twome
+# <img src="twome_colored.svg" alt="" width="48" height="48"> Twome
 
 Twome (pronounced *tome*) is a file-first writing app built with Rust, GPUI, and Ely. Open any folder of Markdown files as a vault. Twome saves edits to files in that folder.
 
-## Run
+## Install
 
-On Linux, the default build targets Wayland and uses a working graphics driver and the Wayland and xkbcommon development libraries. For X11, enable the `x11` Cargo feature and install the XCB and xkbcommon-x11 development libraries.
+Run this command on x86-64 Linux to install or update to the latest stable release.
+
+```sh
+curl -fsSLo install.sh https://github.com/twdoor/twome/releases/latest/download/install.sh && sh install.sh
+```
+
+The installer verifies the download, puts Twome in `~/.local/bin/twome`, and registers its icon and launcher in your application menu. It uses `curl`, `flock`, and `sha256sum`. Add `~/.local/bin` to your `PATH` to run `twome` from the terminal. Rerun the installer to update or pass a tag to `sh install.sh v0.1.0` to select a release.
+
+For portable use, download **Twome-x86_64.AppImage** from [GitHub Releases](https://github.com/twdoor/twome/releases), make it executable, and run it. The AppImage is built on Ubuntu 24.04 with Wayland and X11 support. It uses the host graphics stack, desktop portal, and FUSE. Where FUSE is unavailable, launch with `APPIMAGE_EXTRACT_AND_RUN=1`. To add a portable copy to your application menu, run it with `--install-desktop` from the location where you plan to keep it.
+
+Twome checks GitHub Releases when it opens. **Settings → Updates** shows the running version, lets you check again, and has an **Include prereleases** switch. In the AppImage, **Update** downloads and verifies the new release and replaces the AppImage in place. The directory containing the AppImage must be writable. Choose **Restart Twome** to save pending edits and reopen your current vault in the updated app. **View release** opens the release notes and manual downloads.
+
+### Build from source
+
+On Linux, build with Rust 1.95 or later, a C compiler, `pkg-config`, and the Fontconfig, FreeType, Wayland, and xkbcommon development libraries. For X11, enable the `x11` Cargo feature and install the XCB and xkbcommon-x11 development libraries. Running the app requires a working graphics driver.
 
 ```sh
 cargo run --locked
 cargo run --locked -- "/path/to/writing folder"
 ```
+
+Build a release binary and register it in your application menu with these commands.
+
+```sh
+cargo build --locked --release --features x11
+install -Dm755 target/release/twome "$HOME/.local/bin/twome"
+"$HOME/.local/bin/twome" --install-desktop
+```
+
+### Publish a release
+
+Set the version in [Cargo.toml](Cargo.toml), update `Cargo.lock`, and push a matching Git tag such as `v0.1.0`. The [release workflow](.github/workflows/release.yml) builds and tests Twome, then publishes the AppImage, checksum, and installer. Tags such as `v0.2.0-rc.1` publish prereleases.
+
+To package locally, run `scripts/build-appimage.sh target/release/twome APPIMAGETOOL RUNTIME dist` with the x86-64 appimagetool and runtime pinned in the workflow. Packaging uses `patchelf` and `desktop-file-validate`.
+
+## Use Twome
 
 The library displays opened vaults as books. Use **Add vault** to open a Markdown folder or create a vault. Click **New shelf** to add a shelf with its name selected for editing. Double-click an existing shelf title to rename it. Drag books between shelves, or right-click a book to move it or pick a cover color. Twome saves shelf assignments, book order, and cover colors. Removing a shelf returns its books to the first shelf. **Remove from library** removes the vault from this device’s shelves and keeps its files and vault session.
 

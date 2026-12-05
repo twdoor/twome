@@ -25,3 +25,6 @@ accent_primary = "#d7b885"
 accent_text = "#241c10"
 border = "#343641"
 error = "#f19898"
+
+[updates]
+include_prereleases = false

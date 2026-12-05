@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Twome
+Comment=Write and organize Markdown vaults
+Exec=twome
+Icon=org.twome.Twome
+StartupWMClass=org.twome.Twome
+Terminal=false
+Categories=Office;

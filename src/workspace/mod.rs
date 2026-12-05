@@ -13,6 +13,8 @@ mod outline_view;
 mod references;
 mod search;
 mod smooth_scroll;
+#[cfg(target_os = "linux")]
+mod update_settings;
 mod view;
 mod wiki;
 
@@ -265,12 +267,21 @@ pub struct Workspace {
     closing_form: Option<ClosingForm>,
     pending_document: Option<PathBuf>,
     context_menu: Option<context_menu::OpenMenu>,
+    #[cfg(target_os = "linux")]
+    updates: update_settings::Updates,
     _subscriptions: Vec<Subscription>,
 }
 
 impl Workspace {
     pub fn new(initial: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        Self::with_config_dir(initial, config::directory(), window, cx)
+        let workspace = Self::with_config_dir(initial, config::directory(), window, cx);
+        #[cfg(target_os = "linux")]
+        let workspace = {
+            let mut workspace = workspace;
+            workspace.check_for_update(cx);
+            workspace
+        };
+        workspace
     }
 
     fn with_config_dir(
@@ -371,15 +382,8 @@ impl Workspace {
 
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |view, cx| {
-                if !view.flush(cx) {
-                    return false;
-                }
-                if view.checkpoint_vault_time(false, cx) {
-                    view.save_vault_session();
-                }
-                true
-            }).unwrap_or(true)
+            weak.update(cx, |view, cx| view.prepare_to_close(cx))
+                .unwrap_or(true)
         });
         let text_system = cx.text_system().clone();
         let font_catalog = cx.spawn(async move |view, cx| {
@@ -423,6 +427,8 @@ impl Workspace {
             cx.new(|cx| documents::ManuscriptSurface::new(&workspace, slot, cx))
         });
         let panel_frames = std::array::from_fn(|_| cx.new(|_| manuscript_panel::PanelFrame));
+        #[cfg(target_os = "linux")]
+        let updates = update_settings::Updates::new(&config_dir);
         Self {
             config_dir,
             appearance,
@@ -457,6 +463,8 @@ impl Workspace {
             closing_form: None,
             pending_document: None,
             context_menu: None,
+            #[cfg(target_os = "linux")]
+            updates,
             _subscriptions: subscriptions,
         }
     }
@@ -974,6 +982,20 @@ impl Workspace {
             self.remember_active_position(cx);
         }
         left && right
+    }
+
+    fn prepare_to_close(&mut self, cx: &mut Context<Self>) -> bool {
+        #[cfg(target_os = "linux")]
+        if self.updates.is_installing() {
+            return false;
+        }
+        if !self.flush(cx) {
+            return false;
+        }
+        if self.checkpoint_vault_time(false, cx) {
+            self.save_vault_session();
+        }
+        true
     }
 
     fn show_form(&mut self, slot: usize, form: Form, window: &mut Window, cx: &mut Context<Self>) {
