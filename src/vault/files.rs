@@ -14,6 +14,63 @@ struct FileRemoval {
 }
 
 impl Vault {
+    pub fn trash_item(&mut self, path: &Path, folder: bool) -> Result<()> {
+        let source = if folder {
+            ensure!(
+                !path.as_os_str().is_empty() && self.folders.contains(path),
+                "Choose a folder inside the vault"
+            );
+            let source = self.safe_file(path, false)?;
+            ensure!(
+                fs::symlink_metadata(&source)?.is_dir(),
+                "The original is no longer a folder"
+            );
+            for (file, entry) in self
+                .entries
+                .iter()
+                .filter(|(file, _)| file.starts_with(path))
+            {
+                self.unchanged_file(file, &entry.text)?;
+            }
+            source
+        } else {
+            let entry = self
+                .entries
+                .get(path)
+                .context("The file is no longer indexed")?;
+            self.unchanged_file(path, &entry.text)?
+        };
+        let placeholder = self.safe_file(Path::new(".twome/trash/placeholder"), true)?;
+        let trash = tempfile::Builder::new()
+            .prefix("deleted-")
+            .tempdir_in(placeholder.parent().context("Missing trash directory")?)?;
+        let destination = trash.path().join(path);
+        fs::create_dir_all(destination.parent().context("Missing file folder")?)?;
+        fs::rename(&source, &destination)
+            .with_context(|| format!("Move {} to vault trash", path.display()))?;
+        let _ = trash.keep();
+
+        if folder {
+            self.entries.retain(|file, _| !file.starts_with(path));
+            self.folders.retain(|folder| !folder.starts_with(path));
+            self.wiki_folders.retain(|folder| !folder.starts_with(path));
+            self.wiki_categories
+                .retain(|folder, _| !folder.starts_with(path));
+        } else {
+            self.entries.remove(path);
+        }
+        for path in self.exports.keys() {
+            if let Some(entry) = self.entries.get_mut(path) {
+                entry.kind = Kind::detect(path, &entry.text);
+            }
+        }
+        self.exports.clear();
+        self.exported_copies.clear();
+        self.index_exports();
+        self.index_wiki();
+        Ok(())
+    }
+
     pub fn create_folder(&mut self, name: &str) -> Result<PathBuf> {
         let path = visible_path(name)?.to_owned();
         let absolute = self.safe_file(&path, true)?;
@@ -30,14 +87,9 @@ impl Vault {
     pub fn move_files(
         &mut self,
         paths: &BTreeSet<PathBuf>,
-        folder: &str,
+        folder: &Path,
     ) -> Result<BTreeMap<PathBuf, PathBuf>> {
         ensure!(!paths.is_empty(), "Select at least one file");
-        let folder = if matches!(folder.trim(), "" | ".") {
-            Path::new("")
-        } else {
-            visible_path(folder)?
-        };
         ensure!(
             self.folders.contains(folder),
             "Choose an existing vault folder"
@@ -505,7 +557,7 @@ mod tests {
             .save(&note, "[[./Crossing.md#arrival|Arrival]]\n".into())
             .unwrap();
         let paths = BTreeSet::from([book.clone(), outline.clone(), first.clone(), second.clone()]);
-        let moves = vault.move_files(&paths, "Books/Sangu").unwrap();
+        let moves = vault.move_files(&paths, Path::new("Books/Sangu")).unwrap();
         let new_book = &moves[&book];
         let new_outline = &moves[&outline];
         let new_first = &moves[&first];
@@ -564,7 +616,7 @@ mod tests {
         let folder = vault.create_folder("Book").unwrap();
         let existing = vault.create_in(Kind::Text, &folder, "Two").unwrap();
         let paths = BTreeSet::from([a.clone(), b.clone()]);
-        assert!(vault.move_files(&paths, "Book").is_err());
+        assert!(vault.move_files(&paths, Path::new("Book")).is_err());
         assert!(!directory.path().join("Book/One.md").exists());
         assert!(vault.entries.contains_key(&a) && vault.entries.contains_key(&b));
         fs::remove_file(directory.path().join(existing)).unwrap();
@@ -573,7 +625,7 @@ mod tests {
         let note = vault.create(Kind::Text, "Notes").unwrap();
         vault.save(&note, "[[./One.md]]".into()).unwrap();
         fs::write(directory.path().join(&note), "External edit").unwrap();
-        assert!(vault.move_files(&paths, "Book").is_err());
+        assert!(vault.move_files(&paths, Path::new("Book")).is_err());
         assert!(directory.path().join(&a).exists() && directory.path().join(&b).exists());
         assert!(!directory.path().join("Book/One.md").exists());
         assert_eq!(

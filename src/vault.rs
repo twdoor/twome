@@ -135,6 +135,7 @@ pub struct Entry {
     pub title: String,
     pub kind: Kind,
     pub text: String,
+    pub draft_words: usize,
     links: Vec<Link>,
 }
 
@@ -514,6 +515,11 @@ impl Vault {
             Entry {
                 title,
                 kind,
+                draft_words: if kind == Kind::Text {
+                    word_count(&text)
+                } else {
+                    0
+                },
                 text,
                 links,
             },
@@ -2666,7 +2672,7 @@ mod tests {
 
         vault.create_folder("Drafts").unwrap();
         let moved = vault
-            .move_files(&BTreeSet::from([book.to_owned()]), "Drafts")
+            .move_files(&BTreeSet::from([book.to_owned()]), Path::new("Drafts"))
             .unwrap();
         let reopened = Vault::open(root).unwrap();
         assert_eq!(reopened.entries[&moved[book]].title, "Collected Drafts");

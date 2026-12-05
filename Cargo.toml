@@ -9,6 +9,7 @@ x11 = ["gpui_platform/x11"]
 
 [dependencies]
 anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 dirs = "6"
 ely-core = "=0.2.0"
 ely-documents = "=0.1.1"

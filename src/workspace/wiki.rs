@@ -174,7 +174,15 @@ impl Workspace {
                                         .px_3()
                                         .pb_3()
                                         .gap_1()
-                                        .child(button(
+                                        .child(div().id(("wiki-overview-context", slot))
+                                            .on_mouse_down(MouseButton::Right, cx.listener({
+                                                let root = root.clone();
+                                                move |view, event, window, cx| {
+                                                    let actions = Self::wiki_context_actions(slot, &root);
+                                                    view.show_context_actions(event, window, actions, cx);
+                                                }
+                                            }))
+                                            .child(button(
                                             ("wiki-overview", slot),
                                             "Overview",
                                             IconName::Globe,
@@ -190,7 +198,7 @@ impl Workspace {
                                                     )
                                                 }
                                             },
-                                        ))
+                                        )))
                                         .children(
                                             self.wiki_tree(slot, &root, 0, &query, vault, cx),
                                         ),
@@ -295,6 +303,7 @@ impl Workspace {
             }
             let expanded = !pane.wiki_closed.contains(path) || !query.is_empty();
             let category = path.clone();
+            let context_path = path.clone();
             let selected = pane.page == Page::Wiki(path.clone());
             let toggle = path.clone();
             let id = format!("category/{}", path.display());
@@ -313,6 +322,10 @@ impl Workspace {
                         gpui::transparent_black()
                     })
                     .hover(|style| style.bg(colors.hover))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |view, event, window, cx| {
+                        let actions = Self::wiki_context_actions(slot, &context_path);
+                        view.show_context_actions(event, window, actions, cx);
+                    }))
                     .child(
                         IconButton::new(
                             "toggle-category",
@@ -372,6 +385,7 @@ impl Workspace {
                 continue;
             }
             let to_open = path.clone();
+            let context_path = path.clone();
             let selected = pane.document() == Some(path);
             let id = format!("entry/{}", path.display());
             rows.push(
@@ -390,6 +404,10 @@ impl Workspace {
                         gpui::transparent_black()
                     })
                     .hover(|style| style.bg(colors.hover))
+                    .on_mouse_down(MouseButton::Right, cx.listener(move |view, event, window, cx| {
+                        let actions = view.document_context_actions(slot, &context_path);
+                        view.show_context_actions(event, window, actions, cx);
+                    }))
                     .child(icon(
                         IconName::FileText,
                         if selected {
@@ -518,6 +536,7 @@ impl Workspace {
                                             .filter(|entry| entry.starts_with(path))
                                             .count();
                                         let category = (*path).clone();
+                                        let context_path = category.clone();
                                         let description = vault
                                             .wiki_category(path)
                                             .map(|metadata| metadata.description.trim())
@@ -532,6 +551,10 @@ impl Workspace {
                                             .py_3()
                                             .cursor_pointer()
                                             .hover(|style| style.bg(colors.hover))
+                                            .on_mouse_down(MouseButton::Right, cx.listener(move |view, event, window, cx| {
+                                                let actions = Self::wiki_context_actions(slot, &context_path);
+                                                view.show_context_actions(event, window, actions, cx);
+                                            }))
                                             .child(icon(IconName::Folder, colors.accent))
                                             .child(
                                                 column()
@@ -660,10 +683,13 @@ impl Workspace {
                 .to_owned();
             let vault = self.vault.as_mut().unwrap();
             let mut category = vault.wiki_category(&folder).cloned().unwrap_or_default();
+            let mut word_delta = 0;
             if form == Form::CategoryDescription {
                 if category.description == input {
                     return Ok(());
                 }
+                word_delta = super::activity::writing_words(input)
+                    - super::activity::writing_words(&category.description);
                 category.description = input.to_owned();
             } else {
                 let name = wiki_fact_name(input)?;
@@ -676,7 +702,9 @@ impl Workspace {
                 );
                 category.facts.push(name.to_owned());
             }
-            return vault.save_wiki_category(&folder, category);
+            vault.save_wiki_category(&folder, category)?;
+            self.record_vault_work(word_delta, cx);
+            return Ok(());
         }
         let path = self.panes[slot]
             .document()

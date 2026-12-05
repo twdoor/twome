@@ -3,7 +3,6 @@ use std::{borrow::Cow, path::Path, rc::Rc};
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
     forms::{ColorPicker, ColorSwatch, Combobox, Input, Slider, hex},
-    layout::ScrollArea,
     overlays::Popover,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
@@ -340,7 +339,8 @@ impl Render for Workspace {
                 self.form
                     .or_else(|| self.closing_form.map(|exit| (exit.slot, exit.form)))
                     .filter(|(_, form)| {
-                        !form.inline() && !form.wiki_inline() && *form != Form::RenameDocument
+                        !form.inline() && !form.wiki_inline() && !form.shelf_inline()
+                            && *form != Form::RenameDocument
                     })
                     .map(|(slot, form)| {
                         if form == Form::PlaceDocument {
@@ -350,6 +350,7 @@ impl Render for Workspace {
                         }
                     }),
             )
+            .children(self.context_menu_view(cx))
     }
 }
 
@@ -383,7 +384,9 @@ impl Workspace {
     fn workspace_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if key == "escape" && !modifiers.modified() && self.form.is_some() {
+        if key == "escape" && !modifiers.modified() && self.context_menu.take().is_some() {
+            cx.notify();
+        } else if key == "escape" && !modifiers.modified() && self.form.is_some() {
             self.dismiss_popup(window, cx);
         } else if key == "escape" && !modifiers.modified() && self.close_wiki_block(self.active, cx)
         {
@@ -501,144 +504,6 @@ impl Workspace {
                         view.show_form(slot, Form::Settings, window, cx)
                     })),
             )
-    }
-
-    fn library(&self, cx: &Context<Self>) -> AnyElement {
-        let colors = cx.theme().colors.clone();
-        ScrollArea::new("library-scroll")
-            .vertical()
-            .flex_1()
-            .min_h_0()
-            .child(
-                column()
-                    .max_w(px(890.))
-                    .w_full()
-                    .mx_auto()
-                    .px_6()
-                    .py(px(64.))
-                    .gap_7()
-                    .child(
-                        row()
-                            .gap_4()
-                            .justify_between()
-                            .flex_wrap()
-                            .child(
-                                column()
-                                    .gap_2()
-                                    .child(self.page_title("Your library"))
-                                    .child(
-                                        div()
-                                            .text_color(colors.fg_muted)
-                                            .child("Open a vault to get back to writing."),
-                                    ),
-                            )
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .when(!self.session.vaults.is_empty(), |actions| {
-                                        actions.child(
-                                            div()
-                                                .id("continue-writing")
-                                                .debug_selector(|| "continue-writing".into())
-                                                .child(
-                                                    Button::new("continue", "Continue")
-                                                        .primary()
-                                                        .icon(IconName::BookOpen)
-                                                        .on_click(cx.listener(
-                                                            |view, _, window, cx| {
-                                                                view.continue_writing(window, cx);
-                                                            },
-                                                        )),
-                                                ),
-                                        )
-                                    })
-                                    .child(
-                                        Button::new("browse-vault", "Open folder")
-                                            .variant(if self.session.vaults.is_empty() {
-                                                ButtonVariant::Primary
-                                            } else {
-                                                ButtonVariant::Secondary
-                                            })
-                                            .icon(IconName::FolderOpen)
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.browse(window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("create-vault-path", "New vault")
-                                            .icon(IconName::FolderPlus)
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.show_form(0, Form::NewVault, window, cx)
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .when(self.session.vaults.is_empty(), |body| {
-                        body.child(
-                            div()
-                                .p_5()
-                                .rounded(px(5.))
-                                .bg(colors.sunken)
-                                .text_color(colors.fg_muted)
-                                .child("Your opened vaults will appear here."),
-                        )
-                    })
-                    .children(self.session.vaults.iter().map(|history| {
-                        let path = history.path.clone();
-                        let forget = path.clone();
-                        row()
-                            .id(SharedString::from(format!("vault/{}", path.display())))
-                            .gap_4()
-                            .px_4()
-                            .py_3()
-                            .cursor_pointer()
-                            .rounded(px(5.))
-                            .bg(colors.surface)
-                            .hover(|style| style.bg(colors.hover))
-                            .child(
-                                row()
-                                    .justify_center()
-                                    .size(px(42.))
-                                    .rounded(px(5.))
-                                    .bg(colors.accent.opacity(0.12))
-                                    .child(icon(IconName::BookOpen, colors.accent)),
-                            )
-                            .child(
-                                column()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .text_size(px(16.))
-                                            .child(display_name(&path)),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .text_color(colors.fg_muted)
-                                            .child(path.to_string_lossy().into_owned()),
-                                    ),
-                            )
-                            .child(
-                                IconButton::new("remove-vault", IconName::Trash2)
-                                    .size(ControlSize::Sm)
-                                    .tooltip("Remove from library")
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        cx.stop_propagation();
-                                        view.forget_vault(&forget, cx);
-                                    })),
-                            )
-                            .child(icon(IconName::ArrowRight, colors.fg_muted))
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.open_folder(&path, window, cx);
-                            }))
-                    })),
-            )
-            .into_any_element()
     }
 
     fn pane(&self, slot: usize, vault: &Vault, pane_width: f32, cx: &Context<Self>) -> AnyElement {
@@ -781,292 +646,6 @@ impl Workspace {
             .child(label)
     }
 
-    fn page_title(&self, title: impl Into<SharedString>) -> Div {
-        div()
-            .text_size(px(34.))
-            .line_height(px(43.))
-            .child(title.into())
-    }
-
-    fn vault_home(
-        &self,
-        slot: usize,
-        vault: &Vault,
-        pane_width: f32,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let colors = &cx.theme().colors;
-        let columns = if pane_width >= 820. {
-            3
-        } else if pane_width >= 480. {
-            2
-        } else {
-            1
-        };
-        let recent: Vec<_> = self
-            .session
-            .vaults
-            .iter()
-            .find(|history| history.path == vault.root)
-            .into_iter()
-            .flat_map(|history| history.recent.iter())
-            .filter(|path| {
-                vault.entries.contains_key(*path) && !vault.exported_copies.contains(*path)
-            })
-            .take(3)
-            .collect();
-        let categories = [
-            (
-                Kind::Manuscript,
-                "Manuscripts",
-                "New manuscript",
-                Form::New(Kind::Manuscript),
-            ),
-            (
-                Kind::Outline,
-                "Outlines",
-                "New outline",
-                Form::New(Kind::Outline),
-            ),
-            (Kind::Wiki, "Wikis", "New wiki", Form::NewWiki),
-            (Kind::Text, "Texts", "New text", Form::New(Kind::Text)),
-        ];
-        let groups = categories.map(|(kind, _, _, _)| {
-            if kind == Kind::Wiki {
-                vault.wikis().cloned().map(Page::Wiki).collect::<Vec<_>>()
-            } else {
-                vault
-                    .entries
-                    .iter()
-                    .filter_map(|(path, entry)| {
-                        (entry.kind == kind && !vault.exported_copies.contains(path))
-                            .then(|| Page::Document(path.clone()))
-                    })
-                    .collect()
-            }
-        });
-        let first = groups.iter().position(|pages| !pages.is_empty());
-        let category = self.panes[slot]
-            .home_category
-            .and_then(|kind| {
-                categories
-                    .iter()
-                    .position(|(candidate, _, _, _)| *candidate == kind)
-            })
-            .or(first);
-        ScrollArea::new(("vault-home", slot))
-            .vertical()
-            .track_scroll(&self.panes[slot].scroll)
-            .flex_1()
-            .min_h_0()
-            .child(
-                column()
-                    .w_full()
-                    .max_w(px(1120.))
-                    .mx_auto()
-                    .px_6()
-                    .pt(px(28.))
-                    .pb_8()
-                    .gap_6()
-                    .child(
-                        row()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(
-                                self.page_title(display_name(&vault.root))
-                                    .min_w_0()
-                                    .truncate(),
-                            )
-                            .child(
-                                row()
-                                    .flex_wrap()
-                                    .gap_1()
-                                    .child(button(
-                                        "browse-vault-files",
-                                        "Files",
-                                        IconName::FolderOpen,
-                                        cx,
-                                        move |view, window, cx| {
-                                            view.show_form(slot, Form::Files, window, cx)
-                                        },
-                                    ))
-                                    .children(categories.map(|(kind, _, label, form)| {
-                                        button(
-                                            label,
-                                            label,
-                                            kind_icon(kind),
-                                            cx,
-                                            move |view, window, cx| {
-                                                view.show_form(slot, form, window, cx)
-                                            },
-                                        )
-                                    })),
-                            ),
-                    )
-                    .when(!recent.is_empty(), |home| {
-                        home.child(
-                            column()
-                                .gap_2()
-                                .child(small_label("Recent", colors.fg_muted))
-                                .child(
-                                    div()
-                                        .id("recent-documents")
-                                        .grid()
-                                        .grid_cols(columns)
-                                        .gap_3()
-                                        .children(recent.into_iter().enumerate().map(
-                                            |(index, path)| {
-                                                self.home_card(
-                                                    slot,
-                                                    Page::Document(path.clone()),
-                                                    index == 0,
-                                                    cx,
-                                                )
-                                            },
-                                        )),
-                                ),
-                        )
-                    })
-                    .when_some(category, |home, category| {
-                        home.child(
-                            column()
-                                .gap_3()
-                                .child(
-                                    row().flex_wrap().gap_2().children(
-                                        categories
-                                            .iter()
-                                            .zip(&groups)
-                                            .enumerate()
-                                            .filter(|(index, (_, pages))| {
-                                                *index == category || !pages.is_empty()
-                                            })
-                                            .map(|(index, (&(kind, label, _, _), _))| {
-                                                let tab = Button::new(label, label)
-                                                    .size(ControlSize::Sm)
-                                                    .variant(if index == category {
-                                                        ButtonVariant::Subtle
-                                                    } else {
-                                                        ButtonVariant::Ghost
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        move |view, _, _, cx| {
-                                                            view.panes[slot].home_category =
-                                                                Some(kind);
-                                                            cx.notify();
-                                                        },
-                                                    ));
-                                                div()
-                                                    .debug_selector(move || {
-                                                        format!("home-category-{label}")
-                                                    })
-                                                    .child(tab)
-                                            }),
-                                    ),
-                                )
-                                .child(
-                                    div()
-                                        .id("browse-documents")
-                                        .grid()
-                                        .grid_cols(columns)
-                                        .gap_3()
-                                        .children(
-                                            groups[category]
-                                                .iter()
-                                                .cloned()
-                                                .map(|page| self.home_card(slot, page, false, cx)),
-                                        ),
-                                )
-                                .when(groups[category].is_empty(), |section| {
-                                    section.child(div().text_color(colors.fg_muted).child(format!(
-                                        "No {} in this vault.",
-                                        categories[category].1.to_lowercase()
-                                    )))
-                                }),
-                        )
-                    })
-                    .when(first.is_none() && category.is_none(), |home| {
-                        home.child(
-                            div()
-                                .text_color(colors.fg_muted)
-                                .child("Create a document or add a Markdown file to this folder."),
-                        )
-                    }),
-            )
-            .into_any_element()
-    }
-
-    fn home_card(
-        &self,
-        slot: usize,
-        page: Page,
-        recent: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let colors = &cx.theme().colors;
-        let (path, title, kind) = match &page {
-            Page::Document(path) => {
-                let entry = &self.vault.as_ref().unwrap().entries[path];
-                (path, entry.title.clone(), entry.kind)
-            }
-            Page::Wiki(path) => (path, display_name(path), Kind::Wiki),
-            Page::Home => unreachable!(),
-        };
-        let default_folder = match &page {
-            Page::Wiki(_) => "Wikis",
-            _ => kind.folder(),
-        };
-        let folder = path
-            .parent()
-            .filter(|folder| !folder.as_os_str().is_empty() && *folder != Path::new(default_folder))
-            .map(|folder| folder.to_string_lossy().into_owned());
-        let id = format!("home-card/{}", path.display());
-        row()
-            .id(SharedString::from(id.clone()))
-            .debug_selector(move || id.clone())
-            .tab_index(0)
-            .min_w_0()
-            .min_h(px(68.))
-            .px_3()
-            .py_2()
-            .gap_3()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(if recent {
-                colors.accent.opacity(0.35)
-            } else {
-                colors.border
-            })
-            .bg(if recent { colors.hover } else { colors.surface })
-            .hover(|style| style.bg(colors.active))
-            .focus_visible(|style| style.border_color(colors.focus))
-            .cursor_pointer()
-            .child(icon(kind_icon(kind), colors.accent))
-            .child(
-                column()
-                    .min_w_0()
-                    .flex_1()
-                    .child(
-                        div()
-                            .truncate()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child(title),
-                    )
-                    .children(folder.map(|folder| {
-                        div()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(colors.fg_muted)
-                            .child(folder)
-                    })),
-            )
-            .on_click(
-                cx.listener(move |view, _, window, cx| {
-                    view.navigate(slot, page.clone(), window, cx)
-                }),
-            )
-    }
-
     pub(super) fn document_row(
         &self,
         slot: usize,
@@ -1076,6 +655,7 @@ impl Workspace {
     ) -> gpui::Stateful<Div> {
         let entry = &self.vault.as_ref().unwrap().entries[path];
         let path = path.to_owned();
+        let context_path = path.clone();
         let parent = path
             .parent()
             .filter(|folder| !folder.as_os_str().is_empty())
@@ -1087,6 +667,10 @@ impl Workspace {
             parent,
             cx,
         )
+        .on_mouse_down(MouseButton::Right, cx.listener(move |view, event, window, cx| {
+            let actions = view.document_context_actions(slot, &context_path);
+            view.show_context_actions(event, window, actions, cx);
+        }))
         .on_click(cx.listener(move |view, _, window, cx| {
             view.open_link(
                 slot,
@@ -1219,6 +803,9 @@ impl Workspace {
             Some((slot, Form::NewFolder | Form::MoveFiles)) => {
                 self.cancel_file_form(slot, window, cx)
             }
+            Some((slot, Form::DeleteVaultItem { from_files: true, .. })) => {
+                self.show_form(slot, Form::Files, window, cx)
+            }
             Some((slot, Form::RelinkChapter(_) | Form::AssignOutlineRow(_))) => {
                 self.show_form(slot, Form::Contents, window, cx)
             }
@@ -1289,10 +876,11 @@ impl Workspace {
         }
         let colors = &cx.theme().colors;
         let creation = form.creation();
-        let docked = form == Form::Settings || creation;
+        let docked = form.toolbar_docked();
         let title = match form {
             Form::Folder => "Open a vault".to_owned(),
             Form::NewVault => "Create a vault".to_owned(),
+            Form::DailyGoal => "Daily word goal".to_owned(),
             Form::Files => "Files".to_owned(),
             Form::NewFolder => "New folder".to_owned(),
             Form::MoveFiles => "Move to folder".to_owned(),
@@ -1310,6 +898,8 @@ impl Workspace {
             Form::Settings => "Settings".to_owned(),
             Form::ChapterBreak => "Chapter break".to_owned(),
             Form::OutlineDelete(_) => "Remove outline section?".to_owned(),
+            Form::DeleteVaultItem { folder: true, .. } => "Delete folder?".to_owned(),
+            Form::DeleteVaultItem { .. } => "Delete file?".to_owned(),
             Form::ConvertExport => "Convert exported manuscript".to_owned(),
             _ => unreachable!("outline fields render in their rows"),
         };
@@ -1329,15 +919,33 @@ impl Workspace {
                 cx,
             )),
             Form::Contents => body.child(self.chapter_contents(slot, cx)),
-            Form::Files => body.child(self.file_browser(slot, cx)),
+            Form::Files => body.child(self.file_browser(
+                slot,
+                (f32::from(window.viewport_size().height) - 245.).clamp(100., 360.),
+                cx,
+            )),
             Form::AssignOutlineRow(chapter) => body.child(self.outline_row_choices(slot, chapter, cx)),
             Form::MoveFiles => body.child(Input::new(&self.form_input)).child(self.folder_choices(cx)),
+            Form::DailyGoal => body.child(Input::new(&self.form_input)).child(
+                div().text_color(colors.fg_muted).child(
+                    "Enter a daily word target. Leave it blank to clear the goal.",
+                ),
+            ),
             Form::ConvertExport => body.child(div().text_color(colors.fg_muted).child(
                 "Replace the compiled export with links to the original chapters. The numbered export files stay on disk.",
             )),
             Form::OutlineDelete(_) => body.child(div().text_color(colors.fg_muted).child(
                 "This removes the section, its notes, and its subsections from the outline. Linked document files stay in the vault.",
             )),
+            Form::DeleteVaultItem { folder, .. } => body
+                .child(self.pending_document.as_ref().map_or_else(String::new, |path| path.display().to_string()))
+                .child(div().text_color(colors.fg_muted).child(
+                    if folder {
+                        "This folder and everything in it will move to .twome/trash. Links to its files may stop working."
+                    } else {
+                        "The file will move to .twome/trash in this vault. Links to the file may stop working."
+                    },
+                )),
             Form::ChapterBreak => {
                 let next = self.next_manuscript_chapter(slot);
                 body.children(next.as_ref().map(|chapter| {
@@ -1414,6 +1022,9 @@ impl Workspace {
                     column().bg(colors.overlay).rounded(px(5.)).shadow_lg()
                 }
                 .w_full()
+                .when(form == Form::Files, |panel| {
+                    panel.debug_selector(|| "vault-files-panel".into())
+                })
                 .max_w(px(match form {
                     Form::Settings => 530.,
                     Form::ChapterBreak => 310.,
@@ -1504,11 +1115,18 @@ impl Workspace {
                                             Form::ConvertExport => "Convert",
                                             Form::MoveFiles => "Move",
                                             Form::DuplicateManuscript => "Duplicate",
+                                            Form::DailyGoal => "Save",
                                             Form::OutlineDelete(_) => "Remove",
+                                            Form::DeleteVaultItem { folder: true, .. } => "Delete folder",
+                                            Form::DeleteVaultItem { .. } => "Delete file",
                                             _ => "Create",
                                         },
                                     )
-                                    .primary()
+                                    .variant(if matches!(form, Form::DeleteVaultItem { .. }) {
+                                        ButtonVariant::Danger
+                                    } else {
+                                        ButtonVariant::Primary
+                                    })
                                     .size(ControlSize::Sm)
                                     .on_click(cx.listener(
                                         |view, _, window, cx| view.submit_form(window, cx),

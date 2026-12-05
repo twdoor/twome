@@ -1,10 +1,12 @@
 use std::{
+    collections::BTreeMap,
     fs,
     io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
+use chrono::{Days, NaiveDate};
 use ely_core::theme::{Mode, Palette, Theme};
 use gpui::{App, Hsla, rgb};
 use serde::{Deserialize, Serialize};
@@ -386,29 +388,114 @@ pub fn initialize(directory: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(default)]
 pub struct Session {
     pub vaults: Vec<VaultHistory>,
+    pub shelves: Vec<Shelf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     vault: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
     document: Option<PathBuf>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
+pub struct Shelf {
+    pub name: String,
+    #[serde(default)]
+    pub vaults: Vec<PathBuf>,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Self {
+            vaults: Vec::new(),
+            shelves: vec![Shelf {
+                name: "Vaults".into(),
+                vaults: Vec::new(),
+            }],
+            vault: None,
+            document: None,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct VaultHistory {
     pub path: PathBuf,
-    #[serde(default)]
+    #[serde(flatten)]
+    pub local: DeviceSession,
+    #[serde(skip)]
+    portable: Option<vault_session::PortableSession>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct DeviceSession {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent: Vec<PathBuf>,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub cursors: std::collections::BTreeMap<PathBuf, CursorPosition>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub cursors: BTreeMap<PathBuf, CursorPosition>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cover_color: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub activity: Option<VaultActivity>,
+    #[serde(skip_serializing_if = "is_zero")]
+    navigation_at: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    cover_at: i64,
+    #[serde(skip_serializing_if = "is_zero")]
+    goal_at: i64,
+}
+
+fn is_zero(number: &i64) -> bool {
+    *number == 0
+}
+
+mod vault_session;
+pub use vault_session::device_id;
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct VaultActivity {
+    pub focused_millis: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub daily_goal: Option<u32>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub days: BTreeMap<NaiveDate, i64>,
+}
+
+impl VaultActivity {
+    pub fn record(&mut self, date: NaiveDate, word_delta: i64) {
+        let total = self.days.entry(date).or_default();
+        *total = total.saturating_add(word_delta);
+    }
+
+    pub fn words_on(&self, date: NaiveDate) -> u64 {
+        self.days.get(&date).copied().unwrap_or_default().max(0) as u64
+    }
+
+    pub fn streak(&self, today: NaiveDate) -> usize {
+        let mut day = if self.days.contains_key(&today) {
+            Some(today)
+        } else {
+            today.checked_sub_days(Days::new(1))
+        };
+        let mut consecutive = 0;
+        while let Some(date) = day.filter(|date| self.days.contains_key(date)) {
+            consecutive += 1;
+            day = date.checked_sub_days(Days::new(1));
+        }
+        consecutive
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct CursorPosition {
     pub editor: PathBuf,
     pub offset: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    updated_at: i64,
 }
 
 impl Session {
@@ -418,6 +505,24 @@ impl Session {
             .map(Table::try_into::<Self>)
             .transpose()?
             .unwrap_or_default();
+        if session.shelves.is_empty() {
+            session.shelves = Self::default().shelves;
+        }
+        let known: std::collections::HashSet<_> =
+            session.vaults.iter().map(|history| &history.path).collect();
+        let mut placed = std::collections::HashSet::new();
+        for shelf in &mut session.shelves {
+            shelf
+                .vaults
+                .retain(|path| known.contains(path) && placed.insert(path.clone()));
+        }
+        session.shelves[0].vaults.extend(
+            session
+                .vaults
+                .iter()
+                .filter(|history| !placed.contains(&history.path))
+                .map(|history| history.path.clone()),
+        );
         if let Some(path) = session.vault.take() {
             let document = session.document.take();
             session.visit(path, document);
@@ -426,31 +531,68 @@ impl Session {
     }
 
     pub fn visit(&mut self, path: PathBuf, document: Option<PathBuf>) {
-        let mut history = self
-            .vaults
-            .iter()
-            .position(|vault| vault.path == path)
-            .map_or_else(
-                || VaultHistory {
-                    path: path.clone(),
-                    recent: Vec::new(),
-                    cursors: Default::default(),
-                },
-                |index| self.vaults.remove(index),
-            );
+        let existing = self.vaults.iter().position(|vault| vault.path == path);
+        let mut history = if let Some(index) = existing {
+            self.vaults.remove(index)
+        } else {
+            self.shelves[0].vaults.push(path.clone());
+            VaultHistory {
+                path,
+                local: DeviceSession::default(),
+                portable: None,
+            }
+        };
         if let Some(document) = document {
-            history.recent.retain(|entry| entry != &document);
-            history.recent.insert(0, document);
-            history.recent.truncate(20);
+            history.local.recent.retain(|entry| entry != &document);
+            history.local.recent.insert(0, document);
+            history.local.recent.truncate(20);
+            history.touch_navigation();
         }
         self.vaults.insert(0, history);
     }
 
+    pub fn place_vault(&mut self, path: &Path, shelf: usize, before: Option<&Path>) -> bool {
+        if before == Some(path) || shelf >= self.shelves.len() {
+            return false;
+        }
+        let Some(source) = self
+            .shelves
+            .iter_mut()
+            .find(|shelf| shelf.vaults.iter().any(|vault| vault == path))
+        else {
+            return false;
+        };
+        source.vaults.retain(|vault| vault != path);
+        let target = &mut self.shelves[shelf].vaults;
+        let index = before
+            .and_then(|path| target.iter().position(|vault| vault == path))
+            .unwrap_or(target.len());
+        target.insert(index, path.to_owned());
+        true
+    }
+
     pub fn save(&self, directory: &Path) -> Result<()> {
+        #[derive(Serialize)]
+        struct Library<'a> {
+            vaults: Vec<VaultHistory>,
+            shelves: &'a [Shelf],
+        }
+        let library = Library {
+            vaults: self.vaults.iter().map(|history| VaultHistory {
+                path: history.path.clone(),
+                local: if history.portable.is_some() {
+                    DeviceSession::default()
+                } else {
+                    history.local.clone()
+                },
+                portable: None,
+            }).collect(),
+            shelves: &self.shelves,
+        };
         write_toml(
             directory,
             &directory.join("session.toml"),
-            &toml::to_string(self)?,
+            &toml::to_string(&library)?,
             true,
         )
     }
@@ -529,6 +671,21 @@ fn update_config(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streak_survives_until_the_next_local_day_without_work() {
+        let date = |day| NaiveDate::from_ymd_opt(2026, 12, day).unwrap();
+        let mut activity = VaultActivity::default();
+        activity.record(date(3), 10);
+        activity.record(date(4), 20);
+        activity.record(date(4), -2);
+        assert_eq!(activity.streak(date(5)), 2);
+        assert_eq!(activity.words_on(date(4)), 18);
+        assert_eq!(activity.words_on(date(5)), 0);
+        assert_eq!(activity.streak(date(6)), 0);
+        activity.record(date(6), 0);
+        assert_eq!(activity.streak(date(6)), 1);
+    }
 
     #[test]
     fn settings_preserve_comments_and_included_palette() {

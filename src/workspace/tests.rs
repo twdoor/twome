@@ -2,6 +2,33 @@ use super::*;
 use crate::config::Preference;
 use gpui::{KeyDownEvent, Keystroke, TestAppContext, px, size};
 
+fn right_click(app: &mut gpui::VisualTestContext, position: gpui::Point<gpui::Pixels>) {
+    let modifiers = gpui::Modifiers::default();
+    app.simulate_mouse_move(position, None, modifiers);
+    app.simulate_event(gpui::MouseDownEvent {
+        position,
+        modifiers,
+        button: gpui::MouseButton::Right,
+        click_count: 1,
+        first_mouse: false,
+    });
+    app.simulate_event(gpui::MouseUpEvent {
+        position,
+        modifiers,
+        button: gpui::MouseButton::Right,
+        click_count: 1,
+    });
+}
+
+fn read_test_session(directory: &Path) -> Session {
+    let mut session = Session::load(directory).unwrap();
+    let device = config::device_id(directory).unwrap();
+    for history in &mut session.vaults {
+        history.load_portable(&device).unwrap();
+    }
+    session
+}
+
 #[gpui::test]
 fn settings_color_picker_floats_over_palette(cx: &mut TestAppContext) {
     let config = tempfile::tempdir().unwrap();
@@ -52,6 +79,217 @@ fn settings_color_picker_floats_over_palette(cx: &mut TestAppContext) {
     app.simulate_click(gpui::point(px(30.), px(400.)), gpui::Modifiers::default());
     handle
         .update(cx, |view, _, _| assert!(view.form.is_none()))
+        .unwrap();
+}
+
+#[gpui::test]
+fn bookshelf_drag_persists_without_changing_vault_recency(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let first = directory.path().join("First draft");
+    let second = directory.path().join("Research");
+    fs::create_dir(&first).unwrap();
+    fs::create_dir(&second).unwrap();
+    // Load the format used before shelves existed.
+    fs::write(
+        config.path().join("session.toml"),
+        format!("[[vaults]]\npath = {:?}\n[[vaults]]\npath = {:?}\n", first, second),
+    )
+    .unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(None, config.path().to_owned(), window, cx)
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let modifiers = gpui::Modifiers::default();
+    let add_vault = app.debug_bounds("add-vault-tile").unwrap().center();
+    app.simulate_click(add_vault, modifiers);
+    let menu = app.debug_bounds("context-menu-panel").unwrap();
+    assert!(menu.contains(&app.debug_bounds("context-menu/open-folder/Open folder").unwrap().center()));
+    assert!(menu.contains(&app.debug_bounds("context-menu/create-vault/New vault").unwrap().center()));
+    cx.simulate_keystrokes(handle.into(), "escape");
+    assert!(app.debug_bounds("context-menu-panel").is_none());
+
+    let new_shelf = app.debug_bounds("new-shelf").unwrap().center();
+    app.simulate_click(new_shelf, modifiers);
+    let input = app.debug_bounds("shelf-name-input").unwrap();
+    let shelf = app.debug_bounds("bookshelf-1").unwrap();
+    assert_eq!(input.top(), shelf.top());
+    assert_eq!(read_test_session(config.path()).shelves[1].name, "New shelf");
+    handle
+        .update(cx, |view, _, cx| {
+            let input = view.form_input.read(cx);
+            assert_eq!(input.text(), "New shelf");
+            assert_eq!(input.selection(), 0.."New shelf".len());
+        })
+        .unwrap();
+    cx.simulate_input(handle.into(), "In progress");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    let drag = |app: &mut gpui::VisualTestContext, from, to| {
+        app.simulate_mouse_move(from, None, modifiers);
+        app.simulate_event(gpui::MouseDownEvent {
+            position: from,
+            modifiers,
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+            first_mouse: false,
+        });
+        app.simulate_mouse_move(to, gpui::MouseButton::Left, modifiers);
+        app.simulate_event(gpui::MouseUpEvent {
+            position: to,
+            modifiers,
+            button: gpui::MouseButton::Left,
+            click_count: 1,
+        });
+    };
+    let first_book = format!("vault/{}", first.display()).leak();
+    let second_book = format!("vault/{}", second.display()).leak();
+    let from = app.debug_bounds(first_book).unwrap().center();
+    let to = app.debug_bounds("bookshelf-1").unwrap().center();
+    drag(&mut app, from, to);
+    let from = app.debug_bounds(second_book).unwrap().center();
+    let to = app.debug_bounds(first_book).unwrap().center();
+    drag(&mut app, from, to);
+
+    let session = read_test_session(config.path());
+    assert_eq!(session.vaults[0].path, first);
+    assert_eq!(session.shelves[1].name, "In progress");
+    assert_eq!(session.shelves[1].vaults, [second.clone(), first.clone()]);
+    assert!(session.shelves[0].vaults.is_empty());
+
+    let position = app.debug_bounds("shelf-title-1").unwrap().center();
+    app.simulate_click(position, modifiers);
+    handle
+        .update(cx, |view, _, _| assert!(view.form.is_none()))
+        .unwrap();
+    app.simulate_event(gpui::MouseDownEvent {
+        position,
+        modifiers,
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+        first_mouse: false,
+    });
+    app.simulate_event(gpui::MouseUpEvent {
+        position,
+        modifiers,
+        button: gpui::MouseButton::Left,
+        click_count: 2,
+    });
+    let input = app.debug_bounds("shelf-name-input").unwrap();
+    assert!((input.center().y - position.y).abs() < px(16.));
+    handle
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.form, Some((0, Form::RenameShelf(1))));
+            assert_eq!(view.form_input.read(cx).text(), "In progress");
+        })
+        .unwrap();
+    cx.simulate_input(handle.into(), "Writing");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    assert_eq!(read_test_session(config.path()).shelves[1].name, "Writing");
+
+    let shelf_options = app.debug_bounds("shelf-options-1").unwrap().center();
+    app.simulate_click(shelf_options, modifiers);
+    assert!(app.debug_bounds("context-menu-panel").is_some());
+    let rename = app.debug_bounds("context-menu/rename-shelf/Rename shelf").unwrap().center();
+    app.simulate_click(rename, modifiers);
+    assert!(app.debug_bounds("context-menu-panel").is_none());
+    assert!(app.debug_bounds("shelf-name-input").is_some());
+    cx.simulate_keystrokes(handle.into(), "escape");
+
+    let options_position = app.debug_bounds(second_book).unwrap().center();
+    app.simulate_mouse_move(options_position, None, modifiers);
+    app.simulate_event(gpui::MouseDownEvent {
+        position: options_position,
+        modifiers,
+        button: gpui::MouseButton::Right,
+        click_count: 1,
+        first_mouse: false,
+    });
+    app.simulate_event(gpui::MouseUpEvent {
+        position: options_position,
+        modifiers,
+        button: gpui::MouseButton::Right,
+        click_count: 1,
+    });
+    let menu = app.debug_bounds("context-menu-panel").unwrap();
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.vault.is_none());
+            assert!(view.form.is_none());
+        })
+        .unwrap();
+    let blue = app.debug_bounds("cover-color-Blue").unwrap().center();
+    assert!(menu.contains(&blue));
+    app.simulate_click(blue, modifiers);
+    assert!(app.debug_bounds("context-menu-panel").is_none());
+
+    let second_position = app.debug_bounds(second_book).unwrap().center();
+    app.simulate_click(second_position, modifiers);
+    handle
+        .update(cx, |view, _, _| assert_eq!(view.vault.as_ref().unwrap().root, second))
+        .unwrap();
+    let session = read_test_session(config.path());
+    assert_eq!(session.vaults[0].path, second);
+    assert_eq!(session.vaults[0].cover_color(), Some(0x668ac3));
+    assert_eq!(session.shelves[1].vaults, [second, first]);
+}
+
+#[gpui::test]
+fn dashboard_tracks_saved_words_goal_and_focused_time(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let draft = vault.create(Kind::Text, "Draft").unwrap();
+    vault.save(&draft, "Imported words.".into()).unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(Some(directory.path().to_owned()), config.path().to_owned(), window, cx)
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    handle.update(cx, |_, window, _| window.activate_window()).unwrap();
+    let goal = app.debug_bounds("daily-word-goal").unwrap().center();
+    app.simulate_click(goal, gpui::Modifiers::default());
+    cx.simulate_input(handle.into(), "50");
+    cx.simulate_keystrokes(handle.into(), "enter");
+
+    handle.update(cx, |view, window, cx| {
+        view.open_document(0, draft, window, cx);
+        let editor = view.panes[0].writing_input().unwrap().clone();
+        editor.update(cx, |input, cx| {
+            let end = input.text().len();
+            input.select(end..end, cx);
+        });
+    }).unwrap();
+    cx.simulate_input(handle.into(), "\n\nThree **new** words.");
+    cx.dispatcher.advance_clock(Duration::from_secs(3));
+    cx.run_until_parked();
+    app.deactivate_window();
+    cx.dispatcher.advance_clock(Duration::from_secs(20));
+    cx.run_until_parked();
+
+    let session = read_test_session(config.path());
+    let activity = session.vaults[0].activity_summary();
+    let today = chrono::Local::now().date_naive();
+    assert_eq!(activity.daily_goal, Some(50));
+    assert_eq!(activity.words_on(today), 3);
+    assert_eq!(activity.streak(today), 1);
+    assert_eq!(activity.focused_millis, 3_000);
+
+    handle
+        .update(cx, |view, window, cx| {
+            window.activate_window();
+            view.vault_home_only(window, cx);
+        })
+        .unwrap();
+    let words_left = app.debug_bounds("daily-word-goal").unwrap().center();
+    app.simulate_click(words_left, gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.form, Some((0, Form::DailyGoal)));
+            assert_eq!(view.form_input.read(cx).text(), "50");
+        })
         .unwrap();
 }
 
@@ -773,9 +1011,9 @@ fn panes_open_in_edit_mode_and_keep_their_own_changes(cx: &mut TestAppContext) {
             .unwrap()
             .ends_with("Research notes")
     );
-    let session = Session::load(config_dir.path()).unwrap();
+    let session = read_test_session(config_dir.path());
     assert_eq!(session.vaults.len(), 2);
-    assert_eq!(session.vaults[1].recent.len(), 2);
+    assert_eq!(session.vaults[1].recent_documents().len(), 2);
 }
 
 #[test]
@@ -1566,6 +1804,20 @@ fn wiki_sidebar_fuzzy_matches_categories_titles_aliases_and_tags(cx: &mut TestAp
         assert_eq!(app.debug_bounds(entry_row).is_some(), show_entry, "{query}");
         assert!(app.debug_bounds(unrelated_row).is_none(), "{query}");
     }
+    let category_location = app.debug_bounds(category_row).unwrap().center();
+    right_click(&mut app, category_location);
+    let new_entry = app.debug_bounds("context-menu/action/New entry here").unwrap().center();
+    app.simulate_click(new_entry, gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, cx| {
+            assert!(view.panes[0].page == Page::Wiki(category.clone()));
+            assert_eq!(view.form, Some((0, Form::New(Kind::Wiki))));
+            assert_eq!(
+                view.creation_fields.destination.as_ref().unwrap().read(cx).text(),
+                category.to_string_lossy(),
+            );
+        })
+        .unwrap();
 }
 
 #[gpui::test]
@@ -2109,17 +2361,21 @@ fn files_browser_moves_a_selection_and_preserves_the_open_editor(cx: &mut TestAp
     cx.simulate_keystrokes(handle.into(), "enter");
 
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    for selector in [
-        "folder/Texts",
-        "select/Texts/Crossing.md",
-        "select/Texts/Harbour.md",
-        "move-selected-files",
-    ] {
-        let bounds = app
-            .debug_bounds(selector)
-            .unwrap_or_else(|| panic!("Missing {selector}"));
-        app.simulate_click(bounds.center(), gpui::Modifiers::default());
-    }
+    cx.dispatcher.advance_clock(Duration::from_millis(180));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let panel = app.debug_bounds("vault-files-panel").unwrap();
+    assert_eq!(panel.top(), px(view::TOOLBAR_HEIGHT));
+    let texts = app.debug_bounds("folder/Texts").unwrap().center();
+    right_click(&mut app, texts);
+    let open = app.debug_bounds("context-menu/action/Open folder").unwrap().center();
+    app.simulate_click(open, gpui::Modifiers::default());
+    let crossing = app.debug_bounds("browse/Texts/Crossing.md").unwrap().center();
+    let harbour = app.debug_bounds("browse/Texts/Harbour.md").unwrap().center();
+    app.simulate_click(crossing, gpui::Modifiers::default());
+    app.simulate_click(harbour, gpui::Modifiers { shift: true, ..Default::default() });
+    right_click(&mut app, crossing);
+    let move_files = app.debug_bounds("context-menu/action/Move to folder").unwrap().center();
+    app.simulate_click(move_files, gpui::Modifiers::default());
     drop(app);
     cx.simulate_keystrokes(handle.into(), "ctrl-a");
     cx.simulate_input(handle.into(), "Sangu");
@@ -2143,9 +2399,150 @@ fn files_browser_moves_a_selection_and_preserves_the_open_editor(cx: &mut TestAp
         vault.resolve(Path::new("Sangu/Harbour.md"), "./Crossing.md", true),
         Some(new.clone())
     );
-    let session = Session::load(config.path()).unwrap();
-    assert!(session.vaults[0].recent.contains(&new));
-    assert!(!session.vaults[0].recent.contains(&first));
+    let session = read_test_session(config.path());
+    assert!(session.vaults[0].recent_documents().contains(&new));
+    assert!(!session.vaults[0].recent_documents().contains(&first));
+}
+
+#[gpui::test]
+fn deleting_an_open_file_requires_confirmation_and_keeps_a_recoverable_copy(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let path = vault.create(Kind::Text, "Crossing").unwrap();
+    vault.save(&path, "My draft.".into()).unwrap();
+    let art = vault.create_folder("Texts/Art").unwrap();
+    fs::write(directory.path().join(&art).join("map.png"), b"image bytes").unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()), config.path().to_owned(), window, cx,
+        )
+    });
+    handle.update(cx, |view, window, cx| {
+        view.open_document(0, path.clone(), window, cx);
+        view.show_form(0, Form::Files, window, cx);
+    }).unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let modifiers = gpui::Modifiers::default();
+    cx.dispatcher.advance_clock(Duration::from_millis(180));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let folder = app.debug_bounds("folder/Texts").unwrap().center();
+    app.simulate_click(folder, modifiers);
+    for cancel in [true, false] {
+        let file = app.debug_bounds("browse/Texts/Crossing.md").unwrap().center();
+        right_click(&mut app, file);
+        let delete = app.debug_bounds("context-menu/action/Delete file").unwrap().center();
+        app.simulate_click(delete, modifiers);
+        assert!(directory.path().join(&path).exists());
+        handle.update(cx, |view, window, cx| {
+            assert_eq!(view.form, Some((0, Form::DeleteVaultItem { from_files: true, folder: false })));
+            if !cancel {
+                view.submit_form(window, cx);
+            }
+        }).unwrap();
+        if cancel {
+            cx.simulate_keystrokes(handle.into(), "escape");
+            cx.dispatcher.advance_clock(Duration::from_millis(180));
+            app.update(|window, cx| window.simulate_next_frame(cx));
+        }
+    }
+    assert!(!directory.path().join(&path).exists());
+    let trash = fs::read_dir(directory.path().join(".twome/trash")).unwrap()
+        .next().unwrap().unwrap().path();
+    assert_eq!(fs::read_to_string(trash.join(&path)).unwrap(), "My draft.");
+    handle.update(cx, |view, _, _| {
+        assert_eq!(view.form, Some((0, Form::Files)));
+        assert!(view.panes[0].page == Page::Home);
+        assert!(!view.vault.as_ref().unwrap().entries.contains_key(&path));
+    }).unwrap();
+
+    cx.dispatcher.advance_clock(Duration::from_millis(180));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let location = app.debug_bounds("folder/Texts/Art").unwrap().center();
+    right_click(&mut app, location);
+    let delete = app.debug_bounds("context-menu/action/Delete folder").unwrap().center();
+    app.simulate_click(delete, modifiers);
+    let asset = art.join("map.png");
+    assert!(directory.path().join(&asset).exists());
+    handle.update(cx, |view, window, cx| {
+        assert_eq!(view.form, Some((0, Form::DeleteVaultItem { from_files: true, folder: true })));
+        view.submit_form(window, cx);
+        assert!(!view.vault.as_ref().unwrap().folders.contains(&art));
+    }).unwrap();
+    assert!(!directory.path().join(&art).exists());
+    let recovered = fs::read_dir(directory.path().join(".twome/trash")).unwrap()
+        .flatten().find_map(|entry| fs::read(entry.path().join(&asset)).ok())
+        .unwrap();
+    assert_eq!(recovered, b"image bytes");
+}
+
+#[gpui::test]
+fn dragging_files_opens_folders_and_moves_the_selection(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let first = vault.create(Kind::Text, "Crossing").unwrap();
+    let second = vault.create(Kind::Text, "Harbour").unwrap();
+    vault.create_folder("Drafts/Book").unwrap();
+    vault.save(&second, "[[./Crossing.md]]".into()).unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()), config.path().to_owned(), window, cx,
+        )
+    });
+    handle.update(cx, |view, window, cx| view.show_form(0, Form::Files, window, cx)).unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    cx.dispatcher.advance_clock(Duration::from_millis(180));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let modifiers = gpui::Modifiers::default();
+    let folder = app.debug_bounds("folder/Texts").unwrap().center();
+    app.simulate_click(folder, modifiers);
+    let crossing = app.debug_bounds("browse/Texts/Crossing.md").unwrap().center();
+    let harbour = app.debug_bounds("browse/Texts/Harbour.md").unwrap().center();
+    let ctrl = gpui::Modifiers { control: true, ..Default::default() };
+    app.simulate_click(crossing, ctrl);
+    app.simulate_click(harbour, ctrl);
+
+    let parent = app.debug_bounds("files-parent").unwrap();
+    let list = app.debug_bounds("vault-files-list").unwrap();
+    assert_eq!(parent.size.width, list.size.width);
+    assert!(parent.bottom() <= list.top());
+
+    let source = app.debug_bounds("browse/Texts/Crossing.md").unwrap().center();
+    let left = gpui::MouseButton::Left;
+    app.simulate_mouse_move(source, None, modifiers);
+    app.simulate_event(gpui::MouseDownEvent {
+        position: source, modifiers, button: left, click_count: 1, first_mouse: false,
+    });
+    app.simulate_mouse_move(gpui::point(source.x + px(16.), source.y), left, modifiers);
+
+    for (target, folder) in [("files-parent", ""), ("folder/Drafts", "Drafts"), ("folder/Drafts/Book", "Drafts/Book")] {
+        let location = app.debug_bounds(target).unwrap().center();
+        app.simulate_mouse_move(location, left, modifiers);
+        cx.dispatcher.advance_clock(Duration::from_millis(700));
+        app.update(|window, cx| window.simulate_next_frame(cx));
+        handle.update(cx, |view, _, _| {
+            assert_eq!(view.file_browser.folder, Path::new(folder));
+            assert_eq!(view.form, Some((0, Form::Files)));
+        }).unwrap();
+    }
+    assert!(directory.path().join(&first).exists());
+    let destination = app.debug_bounds("vault-files-list").unwrap().center();
+    app.simulate_mouse_move(destination, left, modifiers);
+    app.simulate_event(gpui::MouseUpEvent {
+        position: destination, modifiers, button: left, click_count: 1,
+    });
+    assert!(!directory.path().join(first).exists());
+    assert!(!directory.path().join(second).exists());
+    let vault = Vault::open(directory.path()).unwrap();
+    assert_eq!(
+        vault.resolve(Path::new("Drafts/Book/Harbour.md"), "./Crossing.md", true),
+        Some(PathBuf::from("Drafts/Book/Crossing.md")),
+    );
+    handle.update(cx, |view, _, _| assert_eq!(view.form, Some((0, Form::Files)))).unwrap();
 }
 
 #[gpui::test]

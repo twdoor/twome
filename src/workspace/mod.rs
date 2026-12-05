@@ -1,8 +1,12 @@
+mod activity;
 mod commands;
+mod context_menu;
 mod documents;
 mod edge_surface;
 mod editor;
 mod files;
+mod home;
+mod library;
 mod live;
 mod manuscript_panel;
 mod outline_view;
@@ -33,7 +37,7 @@ use gpui::{
 };
 
 use crate::{
-    config::{self, Appearance, CursorPosition, Session},
+    config::{self, Appearance, Session},
     outline::Outline,
     vault::{Kind, Vault, internal_path, text_title_end},
 };
@@ -46,9 +50,12 @@ const AUTOSAVE: Duration = Duration::from_millis(550);
 enum Form {
     Folder,
     NewVault,
+    RenameShelf(usize),
+    DailyGoal,
     Files,
     NewFolder,
     MoveFiles,
+    DeleteVaultItem { from_files: bool, folder: bool },
     DuplicateManuscript,
     RelinkChapter(usize),
     AssignOutlineRow(usize),
@@ -94,7 +101,16 @@ struct CreationFields {
 
 impl Form {
     fn toolbar_docked(self) -> bool {
-        matches!(self, Self::Commands | Self::PlaceDocument | Self::Settings) || self.creation()
+        matches!(
+            self,
+            Self::Commands
+                | Self::PlaceDocument
+                | Self::Settings
+                | Self::Files
+                | Self::MoveFiles
+                | Self::DeleteVaultItem { .. }
+                | Self::DailyGoal
+        ) || self.creation()
     }
 
     fn creation(self) -> bool {
@@ -108,6 +124,10 @@ impl Form {
                 | Self::NewChapter
                 | Self::DuplicateManuscript
         )
+    }
+
+    fn shelf_inline(self) -> bool {
+        matches!(self, Self::RenameShelf(_))
     }
 
     fn multiline(self) -> bool {
@@ -217,6 +237,9 @@ pub struct Workspace {
     theme_error: Option<String>,
     vault: Option<Vault>,
     session: Session,
+    device_id: Option<String>,
+    vault_time_start: Option<std::time::Instant>,
+    _activity_timer: Task<()>,
     manuscript_surfaces: [Entity<documents::ManuscriptSurface>; 2],
     panel_frames: [Entity<manuscript_panel::PanelFrame>; 2],
     panes: [Pane; 2],
@@ -241,6 +264,7 @@ pub struct Workspace {
     form_opened_at: std::time::Instant,
     closing_form: Option<ClosingForm>,
     pending_document: Option<PathBuf>,
+    context_menu: Option<context_menu::OpenMenu>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -264,16 +288,22 @@ impl Workspace {
         };
         appearance.apply(cx);
 
-        let mut session = Session::load(&config_dir).unwrap_or_else(|error| {
+        let session = Session::load(&config_dir);
+        let library_read_ok = session.is_ok();
+        let mut session = session.unwrap_or_else(|error| {
             status = Some(format!("{error:#}"));
             Session::default()
         });
+        let device_id = match config::device_id(&config_dir) {
+            Ok(device) => Some(device),
+            Err(error) => {
+                status = Some(format!("Set up vault sessions: {error:#}"));
+                None
+            }
+        };
         let vault = initial.and_then(|path| match Vault::open(&path) {
             Ok(vault) => {
                 session.visit(vault.root.clone(), None);
-                if let Err(error) = session.save(&config_dir) {
-                    status = Some(format!("{error:#}"));
-                }
                 Some(vault)
             }
             Err(error) => {
@@ -281,6 +311,21 @@ impl Workspace {
                 None
             }
         });
+        let mut save_library = vault.is_some();
+        if let Some(device) = &device_id {
+            for history in &mut session.vaults {
+                if history.path.is_dir() {
+                    let has_legacy_state = history.local != config::DeviceSession::default();
+                    if let Err(error) = history.load_portable(device) {
+                        status = Some(format!("Read vault session for {}: {error:#}", history.path.display()));
+                    }
+                    save_library |= has_legacy_state && history.is_portable();
+                }
+            }
+        }
+        if library_read_ok && save_library && let Err(error) = session.save(&config_dir) {
+            status = Some(format!("{error:#}"));
+        }
 
         let focus = cx.focus_handle();
         let command_panel = CommandPanel::new(cx.focus_handle());
@@ -307,10 +352,34 @@ impl Workspace {
         for search in &wiki_search {
             subscriptions.push(cx.subscribe(search, |_, _, _: &InputEvent, cx| cx.notify()));
         }
+        subscriptions.push(cx.observe_window_activation(window, |view, window, cx| {
+            view.track_vault_time(window, cx);
+        }));
+        let vault_time_start = (vault.is_some() && window.is_window_active())
+            .then(|| cx.background_executor().now());
+        let activity_timer = cx.spawn_in(window, async move |view, cx| {
+            loop {
+                cx.background_executor().timer(activity::ACTIVITY_INTERVAL).await;
+                let result = cx.update(|window, cx| {
+                    view.update(cx, |view, cx| view.track_vault_time(window, cx))
+                });
+                if !matches!(result, Ok(Ok(()))) {
+                    break;
+                }
+            }
+        });
 
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |_, cx| {
-            weak.update(cx, |view, cx| view.flush(cx)).unwrap_or(true)
+            weak.update(cx, |view, cx| {
+                if !view.flush(cx) {
+                    return false;
+                }
+                if view.checkpoint_vault_time(false, cx) {
+                    view.save_vault_session();
+                }
+                true
+            }).unwrap_or(true)
         });
         let text_system = cx.text_system().clone();
         let font_catalog = cx.spawn(async move |view, cx| {
@@ -360,6 +429,9 @@ impl Workspace {
             theme_error,
             vault,
             session,
+            device_id,
+            vault_time_start,
+            _activity_timer: activity_timer,
             manuscript_surfaces,
             panel_frames,
             panes: std::array::from_fn(|_| Pane::default()),
@@ -384,6 +456,7 @@ impl Workspace {
             form_opened_at: cx.background_executor().now(),
             closing_form: None,
             pending_document: None,
+            context_menu: None,
             _subscriptions: subscriptions,
         }
     }
@@ -418,8 +491,31 @@ impl Workspace {
     }
 
     fn save_session(&mut self) {
+        self.save_vault_session();
         if let Err(error) = self.session.save(&self.config_dir) {
             self.status = Some(format!("Remember workspace: {error:#}"));
+        }
+    }
+
+    fn save_vault_session(&mut self) {
+        if let Some(history) = self.active_vault_history_mut() {
+            if let Err(error) = history.save_portable() {
+                self.status = Some(format!("Remember vault: {error:#}"));
+            }
+        }
+        if self.device_id.is_none() || self.active_vault_history().is_some_and(|history| !history.is_portable()) {
+            if let Err(error) = self.session.save(&self.config_dir) {
+                self.status = Some(format!("Remember workspace: {error:#}"));
+            }
+        }
+    }
+
+    fn refresh_vault_session(&mut self) {
+        if let (Some(device), Some(vault)) = (&self.device_id, &self.vault)
+            && let Some(history) = self.session.vaults.iter_mut().find(|history| history.path == vault.root)
+            && let Err(error) = history.load_portable(device)
+        {
+            self.status = Some(format!("Read vault session: {error:#}"));
         }
     }
 
@@ -449,16 +545,10 @@ impl Workspace {
         else {
             return false;
         };
-        let position = CursorPosition {
-            editor: editor.path.clone(),
-            offset,
-        };
-        let mut changed = false;
-        for path in [document, position.editor.as_path()] {
-            if history.cursors.get(path) != Some(&position) {
-                history.cursors.insert(path.to_owned(), position.clone());
-                changed = true;
-            }
+        let changed = history.record_cursor(document, &editor.path, offset)
+            | history.record_cursor(&editor.path, &editor.path, offset);
+        if changed {
+            history.touch_navigation();
         }
         changed
     }
@@ -471,7 +561,7 @@ impl Workspace {
                 .session
                 .vaults
                 .first()
-                .and_then(|history| history.recent.first())
+                .and_then(|history| history.local.recent.first())
                 != Some(&document)
         {
             self.remember(Some(document));
@@ -485,10 +575,10 @@ impl Workspace {
             return;
         };
         let path = history.path.clone();
-        let recent = history.recent.clone();
         if self.open_folder(&path, window, cx)
             && let Some(vault) = &self.vault
-            && let Some(document) = recent
+            && let Some(history) = self.active_vault_history()
+            && let Some(document) = history.recent_documents()
                 .into_iter()
                 .find(|document| vault.entries.contains_key(document))
         {
@@ -513,6 +603,9 @@ impl Workspace {
 
     fn close_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.flush(cx) {
+            if self.checkpoint_vault_time(false, cx) {
+                self.save_vault_session();
+            }
             self.vault = None;
             self.reset_vault_view(window, cx);
         }
@@ -537,10 +630,16 @@ impl Workspace {
         }
         match Vault::open(path) {
             Ok(vault) => {
+                if self.checkpoint_vault_time(false, cx) {
+                    self.save_vault_session();
+                }
                 self.status = skipped_files(&vault);
                 self.vault = Some(vault);
                 self.reset_vault_view(window, cx);
-                self.remember(None);
+                self.session.visit(self.vault.as_ref().unwrap().root.clone(), None);
+                self.refresh_vault_session();
+                self.save_session();
+                self.checkpoint_vault_time(window.is_window_active(), cx);
                 cx.notify();
                 true
             }
@@ -592,6 +691,7 @@ impl Workspace {
             Ok(vault) => {
                 self.status = skipped_files(&vault);
                 self.vault = Some(vault);
+                self.refresh_vault_session();
                 let active = self.active;
                 for slot in 0..self.panes.len() {
                     let previous = self.panes[slot].page.clone();
@@ -881,6 +981,7 @@ impl Workspace {
             return;
         }
         self.active = slot;
+        self.context_menu = None;
         self.form = Some((slot, form));
         self.form_opened_at = cx.background_executor().now();
         self.closing_form = None;
@@ -888,6 +989,8 @@ impl Workspace {
         self.panes[slot].enter = None;
         let placeholder = match form {
             Form::Folder | Form::NewVault => "/path/to/folder",
+            Form::RenameShelf(_) => "Shelf name",
+            Form::DailyGoal => "Words per day",
             Form::NewFolder => "Folder path inside the vault",
             Form::MoveFiles => "Destination folder path",
             Form::DuplicateManuscript => "New manuscript name",
@@ -908,6 +1011,7 @@ impl Workspace {
             Form::Settings
             | Form::ConvertExport
             | Form::OutlineDelete(_)
+            | Form::DeleteVaultItem { .. }
             | Form::PlaceDocument
             | Form::ChapterBreak
             | Form::Contents
@@ -922,6 +1026,10 @@ impl Workspace {
             Form::OutlineNote(_) => "A short note about this section",
         };
         let initial = match form {
+            Form::RenameShelf(index) => self.session.shelves[index].name.clone(),
+            Form::DailyGoal => self.active_vault_history()
+                .and_then(|history| history.daily_goal())
+                .map_or_else(String::new, |goal| goal.to_string()),
             Form::NewFolder
                 if self.file_browser.return_to_files
                     && !self.file_browser.folder.as_os_str().is_empty() =>
@@ -1035,6 +1143,7 @@ impl Workspace {
             Form::Settings
                 | Form::ConvertExport
                 | Form::OutlineDelete(_)
+                | Form::DeleteVaultItem { .. }
                 | Form::PlaceDocument
                 | Form::ChapterBreak
                 | Form::Contents
@@ -1130,6 +1239,7 @@ impl Workspace {
     }
 
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.context_menu = None;
         self.pending_document = None;
         if let Some((slot, form)) = self.form.take() {
             let started = cx.background_executor().now();
@@ -1166,9 +1276,10 @@ impl Workspace {
             | Form::AssignOutlineRow(_) => {}
             Form::NewFolder => self.submit_new_vault_folder(slot, &input, window, cx),
             Form::MoveFiles => self.submit_move_files(slot, &input, window, cx),
+            Form::DeleteVaultItem { from_files, folder } => self.delete_confirmed_item(slot, from_files, folder, window, cx),
             Form::DuplicateManuscript => self.submit_duplicate_manuscript(slot, &input, window, cx),
             Form::OutlineDelete(index) => {
-                match self.update_outline(slot, |outline, source| outline.remove(source, index)) {
+                match self.update_outline(slot, cx, |outline, source| outline.remove(source, index)) {
                     Ok(()) => self.close_form(window, cx),
                     Err(error) => self.set_status(error, cx),
                 }
@@ -1203,6 +1314,16 @@ impl Workspace {
                 Err(error) => self.set_status(error, cx),
             },
             Form::NewVault => self.create_folder(window, cx),
+            Form::DailyGoal => match self.set_daily_goal(&input) {
+                Ok(()) => self.close_form(window, cx),
+                Err(error) => self.set_status(error, cx),
+            },
+            Form::RenameShelf(index) => {
+                match self.name_shelf(index, input) {
+                    Ok(()) => self.close_form(window, cx),
+                    Err(error) => self.set_status(error, cx),
+                }
+            }
             Form::New(kind) => self.create_document(slot, kind, &input, window, cx),
             Form::NewWiki | Form::NewCategory => {
                 self.create_wiki_folder(slot, form, &input, window, cx)
@@ -1259,7 +1380,7 @@ impl Workspace {
         let result = if let Some(chapter) = chapter {
             self.rename_document(&chapter, input, cx)
         } else {
-            self.update_outline(slot, |outline, source| match form {
+            self.update_outline(slot, cx, |outline, source| match form {
                 Form::OutlineAdd(parent) => outline.add(source, parent, input),
                 Form::OutlineAfter(index) => outline.add_after(source, index, input),
                 Form::OutlineTitle(index) => outline.rename(source, index, input),
@@ -1447,8 +1568,13 @@ impl Workspace {
             .position(|vault| vault.path == path)
         {
             let history = self.session.vaults.remove(index);
+            let shelves = self.session.shelves.clone();
+            for shelf in &mut self.session.shelves {
+                shelf.vaults.retain(|vault| vault != path);
+            }
             if let Err(error) = self.session.save(&self.config_dir) {
                 self.session.vaults.insert(index, history);
+                self.session.shelves = shelves;
                 self.set_status(error, cx);
             }
             cx.notify();
@@ -1458,6 +1584,7 @@ impl Workspace {
     fn update_outline(
         &mut self,
         slot: usize,
+        cx: &mut Context<Self>,
         change: impl FnOnce(&Outline, &str) -> Result<String>,
     ) -> Result<()> {
         let path = self.panes[slot]
@@ -1465,10 +1592,16 @@ impl Workspace {
             .context("Open an outline first")?;
         let vault = self.vault.as_mut().context("Open a vault first")?;
         let outline = Outline::read(vault, path);
-        let text = change(&outline, &vault.entries[path].text)?;
+        let previous = &vault.entries[path].text;
+        let text = change(&outline, previous)?;
+        let words = (text != *previous)
+            .then(|| activity::writing_words(&text) - activity::writing_words(previous));
         vault.save(path, text)?;
         self.panes[slot].outline_closed.clear();
         self.status = None;
+        if let Some(words) = words {
+            self.record_vault_work(words, cx);
+        }
         Ok(())
     }
 
@@ -1527,6 +1660,7 @@ impl Workspace {
         match result {
             Ok(path) => {
                 self.status = None;
+                self.record_vault_work(activity::writing_words(&description), cx);
                 self.navigate(slot, Page::Wiki(path), window, cx);
             }
             Err(error) => self.set_status(error, cx),
@@ -1546,12 +1680,16 @@ impl Workspace {
         }
         let options = self.creation_options(self.document_folder(slot, kind), cx);
         let Some(vault) = &mut self.vault else { return };
-        let result = options
-            .and_then(|(folder, initial)| vault.create_initialized(kind, &folder, name, &initial));
+        let result = options.and_then(|(folder, initial)| {
+            let path = vault.create_initialized(kind, &folder, name, &initial)?;
+            let words = if kind == Kind::Manuscript { 0 } else { activity::writing_words(&initial) };
+            Ok((path, words))
+        });
         match result {
-            Ok(path) => {
+            Ok((path, words)) => {
                 let caret = vault.entries[&path].text.len();
                 self.status = None;
+                self.record_vault_work(words, cx);
                 self.open_document(slot, path.clone(), window, cx);
                 if matches!(kind, Kind::Text | Kind::Wiki) {
                     self.start_editor(slot, path, Some(caret), window, cx);
@@ -1577,11 +1715,13 @@ impl Workspace {
         let options = self.creation_options(Vault::chapter_folder(manuscript), cx);
         let Some(vault) = &mut self.vault else { return };
         match options.and_then(|(folder, initial)| {
-            vault.create_chapter(manuscript, &folder, title, &initial)
+            let path = vault.create_chapter(manuscript, &folder, title, &initial)?;
+            Ok((path, activity::writing_words(&initial)))
         }) {
-            Ok(chapter) => {
+            Ok((chapter, words)) => {
                 let caret = vault.entries[&chapter].text.len();
                 self.status = None;
+                self.record_vault_work(words, cx);
                 self.close_form(window, cx);
                 self.start_editor(slot, chapter, Some(caret), window, cx);
             }
@@ -1660,7 +1800,7 @@ impl Workspace {
                 if let Some(index) = node {
                     let link = self.vault.as_ref().unwrap().wikilink(&current, &path);
                     link.and_then(|link| {
-                        self.update_outline(slot, |outline, source| {
+                        self.update_outline(slot, cx, |outline, source| {
                             outline.attach(source, index, &link)
                         })
                     })

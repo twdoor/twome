@@ -1,17 +1,24 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
+    rc::Rc,
+    time::Duration,
 };
 
 use ely_core::{
-    buttons::{Button, ButtonVariant, IconButton},
+    buttons::{Button, ButtonVariant},
     primitives::IconName,
     theme::{ActiveTheme, ControlSize},
 };
-use gpui::{Context, Div, ParentElement, Styled, Window, div, prelude::*, px};
+use gpui::{
+    Context, CursorStyle, Div, DragMoveEvent, ParentElement, ScrollHandle, Stateful, Styled, Task,
+    Window, div, prelude::*, px,
+};
 
 use super::{
     Form, Page, Workspace,
+    context_menu::Action,
+    outline_view::DragLabel,
     view::{column, display_name, icon_button, kind_icon, row},
 };
 
@@ -19,11 +26,219 @@ use super::{
 pub(super) struct FileBrowser {
     pub(super) folder: PathBuf,
     selected: BTreeSet<PathBuf>,
+    selection_anchor: Option<PathBuf>,
     newest_first: bool,
     pub(super) return_to_files: bool,
+    scroll: ScrollHandle,
+    spring_open: Option<(PathBuf, Task<()>)>,
+}
+
+struct FileDrag {
+    paths: Rc<BTreeSet<PathBuf>>,
+    label: String,
+}
+
+impl FileDrag {
+    fn moves_into(&self, destination: &Path) -> bool {
+        self.paths
+            .iter()
+            .any(|path| path.parent() != Some(destination))
+    }
 }
 
 impl Workspace {
+    pub(super) fn confirm_delete_item(
+        &mut self,
+        slot: usize,
+        path: &Path,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let from_files = matches!(self.form, Some((_, Form::Files)));
+        let form = Form::DeleteVaultItem { from_files, folder };
+        self.show_form(slot, form, window, cx);
+        if self.form == Some((slot, form)) {
+            self.pending_document = Some(path.to_owned());
+        }
+    }
+
+    pub(super) fn delete_confirmed_item(
+        &mut self,
+        slot: usize,
+        from_files: bool,
+        folder: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = self.pending_document.clone() else {
+            return;
+        };
+        if !self.flush(cx) {
+            return;
+        }
+        let Some(vault) = self.vault.as_mut() else {
+            return;
+        };
+        if let Err(error) = vault.trash_item(&path, folder) {
+            self.set_status(error, cx);
+            return;
+        }
+
+        let removed = |candidate: &Path| {
+            if folder {
+                candidate.starts_with(&path)
+            } else {
+                candidate == path
+            }
+        };
+        let removed_page = |page: &Page| match page {
+            Page::Document(path) | Page::Wiki(path) => removed(path),
+            Page::Home => false,
+        };
+        self.file_browser.selected.retain(|file| !removed(file));
+        if removed(&self.file_browser.folder) {
+            self.browse_folder(path.parent().unwrap_or(Path::new("")), cx);
+        }
+        if let Some(history) = self.active_vault_history_mut() {
+            history.local.recent.retain(|recent| !removed(recent));
+            history
+                .local
+                .cursors
+                .retain(|document, position| !removed(document) && !removed(&position.editor));
+        }
+        let wiki_parent = path.parent().filter(|folder| {
+            self.vault
+                .as_ref()
+                .is_some_and(|vault| vault.wiki_folders.contains(*folder))
+        });
+        let active = self.active;
+        for pane_slot in 0..self.panes.len() {
+            let pane = &mut self.panes[pane_slot];
+            pane.history.retain(|page| !removed_page(page));
+            pane.forward.retain(|page| !removed_page(page));
+            pane.chapter_history = Default::default();
+            pane.enter = None;
+            pane.wiki_hover = None;
+            pane.hover_close = None;
+            if removed_page(&pane.page) {
+                pane.close_editor();
+                let page = wiki_parent.map_or(Page::Home, |folder| Page::Wiki(folder.to_owned()));
+                self.set_page(pane_slot, page, window, cx);
+            } else {
+                pane.editors.retain(|path, _| !removed(path));
+                if pane.selected_editor.as_deref().is_some_and(removed) {
+                    pane.selected_editor = None;
+                }
+            }
+        }
+        self.active = active;
+        self.close_form(window, cx);
+        self.status = Some(format!("Moved {} to vault trash", path.display()));
+        self.save_session();
+        if from_files {
+            self.show_form(slot, Form::Files, window, cx);
+        }
+    }
+
+    fn file_context_actions(&self, slot: usize, path: &Path) -> Vec<Action> {
+        let mut actions = self.document_context_actions(slot, path);
+        if self
+            .vault
+            .as_ref()
+            .is_some_and(|vault| !vault.is_export(path))
+        {
+            let move_path = path.to_owned();
+            actions.insert(
+                3,
+                Action::new(
+                    "Move to folder",
+                    IconName::Folder,
+                    move |view, window, cx| {
+                        if !view.file_browser.selected.contains(&move_path) {
+                            view.file_browser.selected = BTreeSet::from([move_path.clone()]);
+                        }
+                        view.file_browser.return_to_files = true;
+                        view.show_form(slot, Form::MoveFiles, window, cx);
+                    },
+                ),
+            );
+        }
+        actions
+    }
+
+    fn folder_context_actions(&self, slot: usize, path: &Path) -> Vec<Action> {
+        let open = path.to_owned();
+        let create = open.clone();
+        let mut actions = vec![
+            Action::new("Open folder", IconName::FolderOpen, move |view, _, cx| {
+                view.browse_folder(&open, cx);
+            }),
+            Action::new(
+                "New folder here",
+                IconName::FolderPlus,
+                move |view, window, cx| {
+                    view.browse_folder(&create, cx);
+                    view.show_new_vault_folder(slot, true, window, cx);
+                },
+            ),
+        ];
+        actions.extend(self.path_context_actions(path));
+        if !path.as_os_str().is_empty() {
+            actions.push(Self::delete_folder_action(slot, path));
+        }
+        actions
+    }
+
+    fn click_browser_file(
+        &mut self,
+        slot: usize,
+        path: &Path,
+        ordered: &[PathBuf],
+        event: &gpui::ClickEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modifiers = event.modifiers();
+        let toggle = modifiers.secondary(cx);
+        if !toggle && !modifiers.shift && (event.click_count() == 2 || event.is_keyboard()) {
+            self.close_form(window, cx);
+            self.open_document(slot, path.to_owned(), window, cx);
+            return;
+        }
+        let Some(clicked) = ordered.iter().position(|file| file == path) else {
+            return;
+        };
+        let selection = &mut self.file_browser;
+        if modifiers.shift {
+            let anchor = selection
+                .selection_anchor
+                .as_ref()
+                .and_then(|anchor| ordered.iter().position(|file| file == anchor))
+                .unwrap_or_else(|| {
+                    selection.selection_anchor = Some(path.to_owned());
+                    clicked
+                });
+            if !toggle {
+                selection.selected.clear();
+            }
+            selection.selected.extend(
+                ordered[anchor.min(clicked)..=anchor.max(clicked)]
+                    .iter()
+                    .cloned(),
+            );
+        } else {
+            selection.selection_anchor = Some(path.to_owned());
+            if !toggle {
+                selection.selected.clear();
+            }
+            if !toggle || !selection.selected.remove(path) {
+                selection.selected.insert(path.to_owned());
+            }
+        }
+        cx.notify();
+    }
+
     pub(super) fn show_new_vault_folder(
         &mut self,
         slot: usize,
@@ -48,7 +263,7 @@ impl Workspace {
                 self.close_form(window, cx);
                 self.status = Some(format!("Created {}", path.display()));
                 if reopen {
-                    self.file_browser.folder = path;
+                    self.browse_folder(&path, cx);
                     self.show_form(slot, Form::Files, window, cx);
                 }
             }
@@ -63,7 +278,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(path) = self.panes[slot].document().map(Path::to_owned) {
-            self.file_browser.folder = path.parent().unwrap_or(Path::new("")).to_owned();
+            self.browse_folder(path.parent().unwrap_or(Path::new("")), cx);
             self.file_browser.selected = BTreeSet::from([path]);
             self.file_browser.return_to_files = false;
             self.show_form(slot, Form::MoveFiles, window, cx);
@@ -77,35 +292,142 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.flush(cx) {
-            return;
+        let folder = if matches!(folder.trim(), "" | ".") {
+            Path::new("")
+        } else {
+            match crate::vault::visible_path(folder) {
+                Ok(folder) => folder,
+                Err(error) => {
+                    self.set_status(error, cx);
+                    return;
+                }
+            }
+        };
+        let selection = self.file_browser.selected.clone();
+        if let Some(moves) = self.move_file_selection(&selection, folder, cx) {
+            let reopen = self.file_browser.return_to_files;
+            self.close_form(window, cx);
+            if let Some(path) = moves.values().next() {
+                self.browse_folder(path.parent().unwrap_or(Path::new("")), cx);
+            }
+            if reopen {
+                self.show_form(slot, Form::Files, window, cx);
+            }
         }
-        let result = self
-            .vault
-            .as_mut()
-            .unwrap()
-            .move_files(&self.file_browser.selected, folder);
+    }
+
+    fn move_file_selection(
+        &mut self,
+        paths: &BTreeSet<PathBuf>,
+        folder: &Path,
+        cx: &mut Context<Self>,
+    ) -> Option<BTreeMap<PathBuf, PathBuf>> {
+        if !self.flush(cx) {
+            return None;
+        }
+        let result = self.vault.as_mut().unwrap().move_files(paths, folder);
         match result {
             Ok(moves) => {
                 self.remap_moved_files(&moves, cx);
-                self.file_browser.selected.clear();
-                let reopen = self.file_browser.return_to_files;
-                self.close_form(window, cx);
-                if let Some(path) = moves.values().next() {
-                    self.file_browser.folder = path.parent().unwrap_or(Path::new("")).to_owned();
-                }
+                self.file_browser
+                    .selected
+                    .retain(|path| !paths.contains(path));
+                self.form_error = None;
                 self.status = Some(format!(
                     "Moved {} {}",
                     moves.len(),
                     if moves.len() == 1 { "file" } else { "files" }
                 ));
                 self.save_session();
-                if reopen {
-                    self.show_form(slot, Form::Files, window, cx);
-                }
+                cx.notify();
+                Some(moves)
             }
-            Err(error) => self.set_status(error, cx),
+            Err(error) => {
+                self.set_status(error, cx);
+                None
+            }
         }
+    }
+
+    fn browse_folder(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        if self.file_browser.folder != folder {
+            self.file_browser.selection_anchor = None;
+        }
+        self.file_browser.folder = folder.to_owned();
+        self.file_browser.scroll = ScrollHandle::new();
+        self.file_browser.spring_open = None;
+        cx.notify();
+    }
+
+    fn file_drop_target(
+        &self,
+        target: Stateful<Div>,
+        slot: usize,
+        destination: &Path,
+        current: &Path,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let drop_path = destination.to_owned();
+        let hover_path = drop_path.clone();
+        let source = current.to_owned();
+        let clip = (destination != current && destination.starts_with(current))
+            .then(|| self.file_browser.scroll.clone());
+        target
+            .drag_over::<FileDrag>(|style, _, _, cx| style.bg(cx.theme().colors.active))
+            .on_drop(cx.listener(move |view, drag: &FileDrag, _, cx| {
+                view.file_browser.spring_open = None;
+                if view.form == Some((slot, Form::Files)) && drag.moves_into(&drop_path) {
+                    view.move_file_selection(&drag.paths, &drop_path, cx);
+                }
+            }))
+            .when(destination != current, |target| {
+                target.on_drag_move(cx.listener(
+                    move |view, event: &DragMoveEvent<FileDrag>, window, cx| {
+                        let bounds = event.bounds;
+                        let clip = clip.clone();
+                        let inside = move |position| {
+                            bounds.contains(&position)
+                                && clip
+                                    .as_ref()
+                                    .is_none_or(|scroll| scroll.bounds().contains(&position))
+                        };
+                        let pending = view
+                            .file_browser
+                            .spring_open
+                            .as_ref()
+                            .is_some_and(|(path, _)| *path == hover_path);
+                        if !inside(event.event.position) {
+                            if pending {
+                                view.file_browser.spring_open = None;
+                            }
+                            return;
+                        }
+                        if pending {
+                            return;
+                        }
+                        let path = hover_path.clone();
+                        let source = source.clone();
+                        let task = cx.spawn_in(window, async move |view, cx| {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(650))
+                                .await;
+                            let _ = cx.update(|window, cx| {
+                                let _ = view.update(cx, |view, cx| {
+                                    view.file_browser.spring_open = None;
+                                    if cx.has_active_drag()
+                                        && view.form == Some((slot, Form::Files))
+                                        && view.file_browser.folder == source
+                                        && inside(window.mouse_position())
+                                    {
+                                        view.browse_folder(&path, cx);
+                                    }
+                                });
+                            });
+                        });
+                        view.file_browser.spring_open = Some((hover_path.clone(), task));
+                    },
+                ))
+            })
     }
 
     fn remap_moved_files(&mut self, moves: &BTreeMap<PathBuf, PathBuf>, cx: &mut Context<Self>) {
@@ -124,13 +446,13 @@ impl Workspace {
             .iter_mut()
             .find(|history| history.path == vault.root)
         {
-            for path in &mut history.recent {
+            for path in &mut history.local.recent {
                 remap(path);
             }
-            for (mut path, mut cursor) in std::mem::take(&mut history.cursors) {
+            for (mut path, mut cursor) in std::mem::take(&mut history.local.cursors) {
                 remap(&mut path);
                 remap(&mut cursor.editor);
-                history.cursors.insert(path, cursor);
+                history.local.cursors.insert(path, cursor);
             }
         }
         for pane in &mut self.panes {
@@ -309,7 +631,7 @@ impl Workspace {
             }))
     }
 
-    pub(super) fn file_browser(&self, slot: usize, cx: &Context<Self>) -> Div {
+    pub(super) fn file_browser(&self, slot: usize, list_height: f32, cx: &Context<Self>) -> Div {
         let vault = self.vault.as_ref().unwrap();
         let colors = &cx.theme().colors;
         let folder = self
@@ -349,33 +671,60 @@ impl Workspace {
             )
         });
         let is_empty = directories.is_empty() && files.is_empty();
-        let count = self.file_browser.selected.len();
+        let ordered = Rc::new(
+            files
+                .iter()
+                .filter(|(path, _)| !vault.is_export(path))
+                .map(|(path, _)| (*path).clone())
+                .collect::<Vec<_>>(),
+        );
+        let selection = Rc::new(self.file_browser.selected.clone());
+        let current = folder.to_owned();
         column()
             .gap_3()
             .child(
                 row()
                     .gap_2()
-                    .when_some(parent, |bar, parent| {
-                        bar.child(icon_button(
-                            "files-up",
-                            "Parent folder",
-                            IconName::ArrowUp,
-                            cx,
-                            move |view, _, cx| {
-                                view.file_browser.folder.clone_from(&parent);
-                                cx.notify();
-                            },
-                        ))
-                    })
+                    .when(
+                        parent
+                            .as_ref()
+                            .is_some_and(|parent| !parent.as_os_str().is_empty()),
+                        |bar| {
+                            let root = Path::new("");
+                            bar.child(self.file_drop_target(
+                                div().id("files-root").rounded(px(5.)).child(icon_button(
+                                    "files-home",
+                                    "Vault root",
+                                    IconName::FolderOpen,
+                                    cx,
+                                    move |view, _, cx| view.browse_folder(root, cx),
+                                )),
+                                slot,
+                                root,
+                                folder,
+                                cx,
+                            ))
+                        },
+                    )
                     .child(
-                        div()
-                            .flex_1()
-                            .truncate()
-                            .child(if folder.as_os_str().is_empty() {
-                                "Vault root".to_owned()
-                            } else {
-                                folder.to_string_lossy().into_owned()
-                            }),
+                        self.file_drop_target(
+                            div()
+                                .id("files-current-folder")
+                                .flex_1()
+                                .min_w_0()
+                                .rounded(px(5.))
+                                .p_1()
+                                .truncate()
+                                .child(if folder.as_os_str().is_empty() {
+                                    "Vault root".to_owned()
+                                } else {
+                                    folder.to_string_lossy().into_owned()
+                                }),
+                            slot,
+                            folder,
+                            folder,
+                            cx,
+                        ),
                     )
                     .child(
                         Button::new(
@@ -396,79 +745,90 @@ impl Workspace {
             )
             .child(
                 column()
-                    .id("vault-files-list")
-                    .max_h(px(360.))
-                    .overflow_y_scroll()
-                    .when(is_empty, |list| {
-                        list.child(
-                            div()
-                                .py_2()
-                                .text_color(colors.fg_muted)
-                                .child("This folder is empty."),
-                        )
-                    })
-                    .children(directories.into_iter().map(|path| {
-                        let path = path.clone();
-                        let selector = format!("folder/{}", path.display());
-                        self.pick_row(
-                            selector.clone(),
-                            display_name(&path),
-                            IconName::Folder,
-                            None,
-                            cx,
-                        )
-                        .debug_selector(move || selector.clone())
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            view.file_browser.folder.clone_from(&path);
-                            cx.notify();
-                        }))
-                    }))
-                    .children(files.into_iter().map(|(path, entry)| {
-                        let open = path.clone();
-                        let select = path.clone();
-                        let selected = self.file_browser.selected.contains(path);
-                        let can_move = !vault.is_export(path);
-                        let selector = format!("select/{}", path.display());
-                        row()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .debug_selector({
-                                        let selector = selector.clone();
-                                        move || selector.clone()
-                                    })
-                                    .child(
-                                        IconButton::new(
-                                            selector,
-                                            if selected {
-                                                IconName::SquareCheck
-                                            } else {
-                                                IconName::Square
-                                            },
-                                        )
-                                        .size(ControlSize::Sm)
-                                        .tooltip(if selected {
-                                            "Deselect file"
-                                        } else {
-                                            "Select file"
-                                        })
-                                        .disabled(!can_move)
-                                        .on_click(
-                                            cx.listener(move |view, _, _, cx| {
-                                                if !view.file_browser.selected.remove(&select) {
-                                                    view.file_browser
-                                                        .selected
-                                                        .insert(select.clone());
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    ),
+                    .when_some(parent, |list, parent| {
+                        let destination = parent.clone();
+                        let target = self
+                            .pick_row(
+                                "files-parent".to_owned(),
+                                "..".to_owned(),
+                                IconName::Folder,
+                                Some("Parent folder".to_owned()),
+                                cx,
                             )
-                            .child(
-                                div().flex_1().min_w_0().child(
+                            .debug_selector(|| "files-parent".into())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                view.browse_folder(&destination, cx);
+                            }));
+                        list.child(self.file_drop_target(target, slot, &parent, folder, cx))
+                    })
+                    .child(
+                        self.file_drop_target(
+                            column()
+                                .id("vault-files-list")
+                                .debug_selector(|| "vault-files-list".into())
+                                .min_h(px(94.))
+                                .max_h(px(list_height))
+                                .overflow_y_scroll()
+                                .track_scroll(&self.file_browser.scroll)
+                                .on_mouse_down(
+                                    gpui::MouseButton::Right,
+                                    cx.listener(move |view, event, window, cx| {
+                                        let actions = view.folder_context_actions(slot, &current);
+                                        view.show_context_actions(event, window, actions, cx);
+                                    }),
+                                )
+                                .on_scroll(
+                                    cx.listener(|view, _, _, _| {
+                                        view.file_browser.spring_open = None
+                                    }),
+                                )
+                                .when(is_empty, |list| {
+                                    list.child(
+                                        div()
+                                            .py_2()
+                                            .text_color(colors.fg_muted)
+                                            .child("This folder is empty."),
+                                    )
+                                })
+                                .children(directories.into_iter().map(|path| {
+                                    let path = path.clone();
+                                    let selector = format!("folder/{}", path.display());
+                                    let destination = path.clone();
+                                    let context_path = path.clone();
+                                    let target = self
+                                        .pick_row(
+                                            selector.clone(),
+                                            display_name(&path),
+                                            IconName::Folder,
+                                            None,
+                                            cx,
+                                        )
+                                        .debug_selector(move || selector.clone())
+                                        .on_mouse_down(
+                                            gpui::MouseButton::Right,
+                                            cx.listener(move |view, event, window, cx| {
+                                                let actions = view
+                                                    .folder_context_actions(slot, &context_path);
+                                                view.show_context_actions(
+                                                    event, window, actions, cx,
+                                                );
+                                            }),
+                                        )
+                                        .on_click(cx.listener(move |view, _, _, cx| {
+                                            view.browse_folder(&destination, cx);
+                                        }));
+                                    self.file_drop_target(target, slot, &path, folder, cx)
+                                }))
+                                .children(files.into_iter().map(|(path, entry)| {
+                                    let open = path.clone();
+                                    let context_path = path.clone();
+                                    let selected = self.file_browser.selected.contains(path);
+                                    let can_move = !vault.is_export(path);
+                                    let browse_selector = format!("browse/{}", path.display());
+                                    let workspace = cx.weak_entity();
+                                    let order = ordered.clone();
                                     self.pick_row(
-                                        format!("browse/{}", path.display()),
+                                        browse_selector.clone(),
                                         entry.title.clone(),
                                         kind_icon(entry.kind),
                                         Some(
@@ -479,39 +839,65 @@ impl Workspace {
                                         ),
                                         cx,
                                     )
+                                    .debug_selector(move || browse_selector.clone())
+                                    .role(gpui::Role::Button)
+                                    .aria_selected(selected)
+                                    .tab_index(0)
+                                    .rounded(px(5.))
+                                    .when(selected, |item| item.bg(colors.active))
+                                    .focus_visible(|style| style.bg(colors.hover))
+                                    .on_mouse_down(
+                                        gpui::MouseButton::Right,
+                                        cx.listener(move |view, event, window, cx| {
+                                            let actions =
+                                                view.file_context_actions(slot, &context_path);
+                                            view.show_context_actions(event, window, actions, cx);
+                                        }),
+                                    )
+                                    .when(can_move, |item| {
+                                        let paths = if selected {
+                                            selection.clone()
+                                        } else {
+                                            Rc::new(BTreeSet::from([path.clone()]))
+                                        };
+                                        let label = if paths.len() > 1 {
+                                            format!("{} files", paths.len())
+                                        } else {
+                                            entry.title.clone()
+                                        };
+                                        item.cursor(CursorStyle::OpenHand).on_drag(
+                                            FileDrag { paths, label },
+                                            move |drag, _, _, cx| {
+                                                let _ = workspace.update(cx, |view, _| {
+                                                    view.file_browser.spring_open = None;
+                                                });
+                                                cx.new(|_| DragLabel(drag.label.clone()))
+                                            },
+                                        )
+                                    })
                                     .on_click(cx.listener(
-                                        move |view, _, window, cx| {
-                                            view.close_form(window, cx);
-                                            view.open_document(slot, open.clone(), window, cx);
+                                        move |view, event: &gpui::ClickEvent, window, cx| {
+                                            view.click_browser_file(
+                                                slot, &open, &order, event, window, cx,
+                                            );
                                         },
-                                    )),
-                                ),
-                            )
-                    })),
-            )
-            .child(
-                row()
-                    .gap_2()
-                    .justify_end()
-                    .child(
-                        Button::new("new-vault-folder", "New folder")
-                            .size(ControlSize::Sm)
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.show_new_vault_folder(slot, true, window, cx)
-                            })),
-                    )
-                    .child(
-                        div().debug_selector(|| "move-selected-files".into()).child(
-                            Button::new("move-selected-files", format!("Move selected ({count})"))
-                                .size(ControlSize::Sm)
-                                .primary()
-                                .disabled(count == 0)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.file_browser.return_to_files = true;
-                                    view.show_form(slot, Form::MoveFiles, window, cx);
+                                    ))
                                 })),
+                            slot,
+                            folder,
+                            folder,
+                            cx,
                         ),
                     ),
+            )
+            .child(
+                row().gap_2().justify_end().child(
+                    Button::new("new-vault-folder", "New folder")
+                        .size(ControlSize::Sm)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.show_new_vault_folder(slot, true, window, cx)
+                        })),
+                ),
             )
     }
 }

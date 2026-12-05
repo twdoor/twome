@@ -11,7 +11,7 @@ use gpui::{
 };
 
 use super::{
-    Form, Workspace,
+    Form, Workspace, context_menu::Action,
     view::{button, column, icon, icon_button, row, small_label},
 };
 use crate::{
@@ -140,6 +140,18 @@ impl Workspace {
                     .pl_2()
                     .py_1()
                     .gap_1()
+                    .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |view, event, window, cx| {
+                        let actions = [
+                            ("Rename section", IconName::PenLine, Form::OutlineTitle(index)),
+                            ("Add subsection", IconName::Plus, Form::OutlineAdd(Some(index))),
+                            ("Edit note", IconName::StickyNote, Form::OutlineNote(index)),
+                            ("Attach text", IconName::Link, Form::Attach(Some(index))),
+                            ("Remove section", IconName::Trash2, Form::OutlineDelete(index)),
+                        ].into_iter().map(|(label, glyph, form)| {
+                            Action::new(label, glyph, move |view, window, cx| view.show_form(slot, form, window, cx))
+                        }).collect();
+                        view.show_context_actions(event, window, actions, cx);
+                    }))
                     .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                         let current = &mut view.panes[slot].outline_hover;
                         if *hovered && *current != Some(index) {
@@ -158,7 +170,7 @@ impl Workspace {
                             && drag.slot == slot
                             && drag.path == drop_path
                             && view.panes[slot].document() == Some(&drop_path)
-                            && let Err(error) = view.update_outline(slot, |outline, source| {
+                            && let Err(error) = view.update_outline(slot, cx, |outline, source| {
                                 outline.move_row(source, drag.index, index)
                             })
                         {

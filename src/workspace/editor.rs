@@ -9,6 +9,7 @@ use ely_core::forms::{InputEvent, TextInput, Undo};
 use gpui::{App, AppContext, Context, Entity, KeyDownEvent, Keystroke, Subscription, Window};
 
 use super::documents::CaretReveal;
+use super::activity::writing_words;
 use super::{AUTOSAVE, Form, Page, Workspace, live, prose_start, wiki::WikiDraft};
 use crate::vault::{
     ChapterCreation, ChapterRemoval, Kind, NextChapter, OpenedChapter, Vault, text_title_end,
@@ -119,7 +120,7 @@ impl Editor {
         }
     }
 
-    fn save(&mut self, vault: &mut Vault, text: String) -> anyhow::Result<()> {
+    fn save(&mut self, vault: &mut Vault, text: String) -> anyhow::Result<i64> {
         let saved = &vault
             .entries
             .get(&self.path)
@@ -133,13 +134,18 @@ impl Editor {
             "{} changed while this editor was open",
             self.path.display()
         );
+        let words = if vault.entries[&self.path].kind == Kind::Manuscript {
+            0
+        } else {
+            writing_words(&text) - writing_words(&self.baseline)
+        };
         vault.save_editor_text(&self.path, text.clone())?;
         if let Some(wiki) = &mut self.wiki {
             wiki.saved_source
                 .clone_from(&vault.entries[&self.path].text);
         }
         self.baseline = text;
-        Ok(())
+        Ok(words)
     }
 }
 
@@ -158,7 +164,7 @@ impl Workspace {
             .vaults
             .iter()
             .find(|history| history.path == vault.root)
-            .and_then(|history| history.cursors.get(path))
+            .and_then(|history| history.cursor(path))
             .filter(|position| {
                 position.editor == path
                     || (kind == Kind::Manuscript
@@ -360,7 +366,7 @@ impl Workspace {
             .vaults
             .iter()
             .find(|history| history.path == vault.root)
-            .and_then(|history| history.cursors.get(&path))
+            .and_then(|history| history.cursor(&path))
             .filter(|position| position.editor == path)
             .map_or_else(
                 || prose_start(&text),
@@ -566,6 +572,17 @@ impl Workspace {
             .iter()
             .flat_map(|pane| pane.editors.values())
             .any(|editor| step.edit.touches(&editor.path) && editor.dirty(cx));
+        let split_words = |vault: &Vault| {
+            step.before.editor.iter().chain(
+                match &step.edit {
+                    ChapterEdit::Create(creation) => Some(&creation.path),
+                    _ => None,
+                }
+            ).filter_map(|path| vault.entries.get(path))
+                .map(|entry| writing_words(&entry.text)).sum::<i64>()
+        };
+        let words_before = matches!(&step.edit, ChapterEdit::Create(_))
+            .then(|| split_words(self.vault.as_ref().unwrap()));
         let result = if open_elsewhere || unsaved_changes {
             Err(anyhow::anyhow!(
                 "A chapter involved in this edit is open elsewhere or has unsaved changes"
@@ -592,6 +609,7 @@ impl Workspace {
 
         let target = if redo { &step.after } else { &step.before };
         let vault = self.vault.as_ref().unwrap();
+        let word_delta = words_before.map(|before| split_words(vault) - before).unwrap_or(0);
         for pane in &mut self.panes {
             pane.editors.retain(|path, editor| {
                 if !step.edit.touches(path) {
@@ -635,6 +653,9 @@ impl Workspace {
         }
         self.panes[slot].chapter_history = history;
         self.status = None;
+        if word_delta != 0 {
+            self.record_vault_work(word_delta, cx);
+        }
         cx.notify();
         true
     }
@@ -665,6 +686,7 @@ impl Workspace {
             return true;
         }
         let mut error = None;
+        let mut words = None;
         let vault = self.vault.as_mut().expect("editing within a vault");
         for editor in self.panes[slot]
             .editors
@@ -672,17 +694,21 @@ impl Workspace {
             .filter(|editor| editor.dirty(cx))
         {
             let text = editor.input.read(cx).text().to_owned();
-            if let Err(failure) = editor.save(vault, text) {
-                error = Some(failure);
+            match editor.save(vault, text) {
+                Ok(delta) => words = Some(words.unwrap_or(0) + delta),
+                Err(failure) => error = Some(failure),
             }
+        }
+        if error.is_none() && !self.dirty(1 - slot, cx) {
+            self.status = None;
+        }
+        if let Some(words) = words {
+            self.record_vault_work(words, cx);
         }
         if let Some(error) = error {
             self.set_status(error, cx);
             false
         } else {
-            if !self.dirty(1 - slot, cx) {
-                self.status = None;
-            }
             cx.notify();
             true
         }
@@ -772,6 +798,7 @@ impl Workspace {
         let vault = self.vault.as_mut().unwrap();
         let field = input.read(cx);
         let selection = field.selection();
+        let words_before = create.then(|| writing_words(&vault.entries[&current].text));
         let result = if create {
             vault
                 .split_chapter(
@@ -793,6 +820,10 @@ impl Workspace {
                     OpenedChapter::Linked(path) => (path, None),
                     OpenedChapter::Created(creation) => (creation.path.clone(), Some(creation)),
                 };
+                let words = words_before.map(|before| {
+                    writing_words(&vault.entries[&current].text)
+                        + writing_words(&vault.entries[&path].text) - before
+                });
                 if create {
                     self.panes[slot].editors.remove(&current);
                 }
@@ -807,6 +838,9 @@ impl Workspace {
                 self.start_editor(slot, path, Some(caret), window, cx);
                 let edit = creation.map_or(ChapterEdit::Visit, ChapterEdit::Create);
                 self.record_chapter_step(slot, before, edit, cx);
+                if let Some(words) = words {
+                    self.record_vault_work(words, cx);
+                }
             }
             Ok(None) => {}
             Err(error) => self.set_status(error, cx),
@@ -908,10 +942,13 @@ impl Workspace {
                 let head = field.text()[..sequence.start].to_owned();
                 let tail = field.text()[sequence.end..].to_owned();
                 let vault = self.vault.as_mut().unwrap();
+                let words_before = writing_words(&vault.entries[&editor_path].text);
                 match vault.split_text(&editor_path, head, tail) {
                     Ok(mut creation) => {
                         creation.restore_selection(sequence.start, &sequence.replaced);
                         let path = creation.path.clone();
+                        let words = writing_words(&vault.entries[&editor_path].text)
+                            + writing_words(&vault.entries[&path].text) - words_before;
                         let selection = sequence.start..sequence.start + sequence.replaced.len();
                         let before = ChapterPosition {
                             document: editor_path.clone(),
@@ -931,6 +968,7 @@ impl Workspace {
                         self.start_editor(slot, path, Some(0), window, cx);
                         self.panes[slot].chapter_history = history;
                         self.record_chapter_step(slot, before, ChapterEdit::Create(creation), cx);
+                        self.record_vault_work(words, cx);
                     }
                     Err(error) => self.set_status(error, cx),
                 }

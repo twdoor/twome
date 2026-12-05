@@ -12,6 +12,7 @@ use gpui::{App, Context, Div, ParentElement, Styled, div, prelude::*, px};
 
 use super::{
     Form, Workspace,
+    context_menu::Action,
     edge_surface::{PanelEdge, SLIDE_DURATION, edge_surface, slide_easing},
     outline_view::DragLabel,
     view::{column, icon, icon_button, row},
@@ -369,6 +370,8 @@ impl Workspace {
         let chapter_path = chapter.path.clone();
         let book = book.to_owned();
         let drop_book = book.clone();
+        let context_book = book.clone();
+        let context_chapter = chapter_path.clone();
         let drag = ChapterDrag {
             slot,
             book,
@@ -381,6 +384,76 @@ impl Workspace {
             .gap_1()
             .rounded(cx.theme().radius(Radius::Md))
             .hover(|style| style.bg(colors.hover))
+            .on_mouse_down(
+                gpui::MouseButton::Right,
+                cx.listener(move |view, event, window, cx| {
+                    let mut actions = Vec::new();
+                    if let Some(path) = &context_chapter {
+                        let open = path.clone();
+                        let rename = path.clone();
+                        actions.push(Action::new(
+                            "Open chapter",
+                            IconName::FileText,
+                            move |view, window, cx| {
+                                view.panes[slot].manuscript_panel.set(false, cx);
+                                view.start_editor(slot, open.clone(), None, window, cx);
+                            },
+                        ));
+                        actions.push(Action::new(
+                            "Rename title",
+                            IconName::PenLine,
+                            move |view, window, cx| {
+                                if let Some(title) = view
+                                    .vault
+                                    .as_ref()
+                                    .and_then(|vault| vault.entries.get(&rename))
+                                    .map(|entry| entry.title.clone())
+                                {
+                                    view.panes[slot].manuscript_panel.set(false, cx);
+                                    view.start_editor(slot, rename.clone(), None, window, cx);
+                                    view.show_document_rename(
+                                        slot,
+                                        rename.clone(),
+                                        &title,
+                                        window,
+                                        cx,
+                                    );
+                                }
+                            },
+                        ));
+                        actions.extend(view.path_context_actions(path));
+                    } else if reorderable {
+                        actions.push(Action::new(
+                            "Replace missing chapter link",
+                            IconName::Link,
+                            move |view, window, cx| {
+                                view.show_form(slot, Form::RelinkChapter(index), window, cx);
+                            },
+                        ));
+                    }
+                    if reorderable {
+                        let count = view
+                            .vault
+                            .as_ref()
+                            .map_or(0, |vault| vault.chapters(&context_book).len());
+                        for (label, glyph, destination) in [
+                            ("Move chapter up", IconName::ArrowUp, index.checked_sub(1)),
+                            (
+                                "Move chapter down",
+                                IconName::ArrowDown,
+                                (index + 1 < count).then_some(index + 1),
+                            ),
+                        ] {
+                            if let Some(destination) = destination {
+                                actions.push(Action::new(label, glyph, move |view, window, cx| {
+                                    view.reorder_chapter(slot, index, destination, window, cx);
+                                }));
+                            }
+                        }
+                    }
+                    view.show_context_actions(event, window, actions, cx);
+                }),
+            )
             .when(selected, |row| row.bg(colors.accent.opacity(0.13)))
             .when(reorderable, |row| {
                 row.drag_over::<ChapterDrag>(move |style, drag, _, cx| {
