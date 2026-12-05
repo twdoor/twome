@@ -18,7 +18,7 @@ use super::{
 };
 use crate::{
     outline::Outline,
-    vault::{Kind, Vault, word_count},
+    vault::{Vault, word_count},
 };
 
 struct OutlineDrag {
@@ -85,9 +85,7 @@ impl Workspace {
             _ => None,
         };
         let mut rows = Vec::new();
-        let books = vault.entries.iter().filter(|(book, entry)| {
-            entry.kind == Kind::Manuscript && vault.outline(book).as_deref() == Some(path)
-        });
+        let books = vault.outline_manuscripts(path);
         for (index, item) in outline.rows.iter().enumerate() {
             if hidden[index] {
                 continue;
@@ -147,7 +145,7 @@ impl Workspace {
                             ("Rename section", IconName::PenLine, Form::OutlineTitle(index)),
                             ("Add subsection", IconName::Plus, Form::OutlineAdd(Some(index))),
                             ("Edit note", IconName::StickyNote, Form::OutlineNote(index)),
-                            ("Attach text", IconName::Link, Form::Attach(Some(index))),
+                            ("Attach existing chapter", IconName::Link, Form::Attach(Some(index))),
                             ("Remove section", IconName::Trash2, Form::OutlineDelete(index)),
                         ].into_iter().map(|(label, glyph, form)| {
                             Action::new(label, glyph, move |view, window, cx| view.show_form(slot, form, window, cx))
@@ -306,7 +304,9 @@ impl Workspace {
                                     move |view, window, cx| view.show_form(slot, Form::OutlineAdd(Some(index)), window, cx)))
                                 .child(icon_button(("row-note", index), "Edit note", IconName::StickyNote, cx,
                                     move |view, window, cx| view.show_form(slot, Form::OutlineNote(index), window, cx)))
-                                .child(icon_button(("row-link", index), "Attach text", IconName::Link, cx,
+                                .child(icon_button(("row-new-chapter", index), "New chapter for this section", IconName::FilePlus, cx,
+                                    move |view, window, cx| view.show_form(slot, Form::NewOutlineChapter(index), window, cx)))
+                                .child(icon_button(("row-link", index), "Attach existing chapter", IconName::Link, cx,
                                     move |view, window, cx| view.show_form(slot, Form::Attach(Some(index)), window, cx)))
                                 .child(icon_button(("row-remove", index), "Remove section", IconName::Trash2, cx,
                                     move |view, window, cx| view.show_form(slot, Form::OutlineDelete(index), window, cx)))))
@@ -357,11 +357,12 @@ impl Workspace {
         }
         column()
             .gap_3()
-            .children(books.map(|(path, entry)| {
+            .children(books.map(|path| {
+                let entry = &vault.entries[path];
                 let target = path.clone();
                 row()
                     .gap_2()
-                    .child(small_label("Followed by", colors.fg_muted))
+                    .child(small_label("Manuscript", colors.fg_muted))
                     .child(button(
                         format!("followed-by/{}", path.display()),
                         entry.title.clone(),
@@ -372,6 +373,13 @@ impl Workspace {
                         },
                     ))
             }))
+            .child(button(
+                format!("link-manuscript/{}", path.display()),
+                "Link manuscript",
+                IconName::Link,
+                cx,
+                move |view, window, cx| view.show_form(slot, Form::LinkOutline, window, cx),
+            ))
             .child(column().gap_1().children(rows))
             .when(form == Some(Form::OutlineAdd(None)), |body| {
                 body.child(self.inline_outline_field(slot, Form::OutlineAdd(None), cx))
@@ -397,7 +405,7 @@ impl Workspace {
                     ))
                     .child(icon_button(
                         ("append-text", slot),
-                        "Attach text",
+                        "Attach existing chapter",
                         IconName::Link,
                         cx,
                         move |view, window, cx| {

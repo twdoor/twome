@@ -3,11 +3,7 @@ use std::{
     time::Instant,
 };
 
-use ely_core::{
-    layout::ScrollArea,
-    primitives::IconName,
-    theme::ActiveTheme,
-};
+use ely_core::{layout::ScrollArea, primitives::IconName, theme::ActiveTheme};
 use gpui::{App, Context, Div, ParentElement, Styled, div, prelude::*, px};
 
 use crate::config::corner_radius;
@@ -130,9 +126,9 @@ impl Workspace {
         let (position, animating) = slide.position(cx.background_executor().now());
         let visible = slide.edge == side && (slide.open || animating);
         let editable = !vault.is_export(book);
-        let outline = vault.outline(book).is_some();
+        let outlines = vault.outlines(book).len();
         let viewport = f32::from(self.panes[slot].scroll.bounds().size.height);
-        let height = (120. + if outline { 38. } else { 0. } + 39. * chapters.len().max(1) as f32)
+        let height = (120. + 38. * outlines as f32 + 39. * chapters.len().max(1) as f32)
             .min(440.)
             .min(viewport.max(1.));
         let top = (slide.anchor - height / 2.).clamp(0., (viewport - height).max(0.));
@@ -217,27 +213,12 @@ impl Workspace {
                             .child(edge_surface(side, cx))
                             .debug_selector(move || format!("manuscript-panel-{slot}"))
                             .child(
-                                row()
-                                    .gap_2()
-                                    .px_3()
-                                    .h(px(42.))
-                                    .flex_shrink_0()
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                                            .child("Chapters"),
-                                    )
-                                    .child(icon_button(
-                                        ("chapter-details", slot),
-                                        "Open chapter details",
-                                        IconName::List,
-                                        cx,
-                                        move |view, window, cx| {
-                                            view.panes[slot].manuscript_panel.set(false, cx);
-                                            view.show_form(slot, Form::Contents, window, cx);
-                                        },
-                                    )),
+                                row().gap_2().px_3().h(px(42.)).flex_shrink_0().child(
+                                    div()
+                                        .flex_1()
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .child("Chapters"),
+                                ),
                             )
                             .child(self.manuscript_actions(slot, book, editable, vault, cx))
                             .child(
@@ -285,7 +266,7 @@ impl Workspace {
         vault: &Vault,
         cx: &Context<Self>,
     ) -> Div {
-        let outline = vault.outline(book);
+        let outlines = vault.outlines(book);
         let actions = if editable {
             vec![
                 (
@@ -302,11 +283,7 @@ impl Workspace {
                 ),
                 (
                     "link-book-outline",
-                    if outline.is_some() {
-                        "Change outline"
-                    } else {
-                        "Link outline"
-                    },
+                    "Link outline",
                     IconName::List,
                     Form::LinkOutline,
                 ),
@@ -348,7 +325,7 @@ impl Workspace {
                         ))
                     }),
             )
-            .children(outline.map(|outline| {
+            .children(outlines.into_iter().map(|outline| {
                 self.document_row(slot, &outline, "book-outline", cx)
                     .rounded(corner_radius(cx))
             }))

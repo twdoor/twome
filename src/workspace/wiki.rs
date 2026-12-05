@@ -478,10 +478,16 @@ impl Workspace {
                         self.wiki_editable_text(
                             slot,
                             Form::CategoryDescription,
-                            if category.description.is_empty() {
-                                "Add a description".to_owned()
+                            if category.description.trim().is_empty() {
+                                div().child("Add a description").into_any_element()
                             } else {
-                                category.description
+                                self.reading_view(
+                                    slot,
+                                    &folder.join(".category.md"),
+                                    &category.description,
+                                    super::documents::ReadingMode::Plain,
+                                    cx,
+                                )
                             },
                             cx,
                         )
@@ -521,89 +527,87 @@ impl Workspace {
                             column()
                                 .gap_2()
                                 .child(small_label("Categories", colors.fg_muted))
-                                .child(column().children(categories.iter().map(
-                                    |path| {
-                                        let count = vault
-                                            .entries
-                                            .keys()
-                                            .filter(|entry| entry.starts_with(path))
-                                            .count();
-                                        let category = (*path).clone();
-                                        let context_path = category.clone();
-                                        let description = vault
-                                            .wiki_category(path)
-                                            .map(|metadata| metadata.description.trim())
-                                            .filter(|description| !description.is_empty());
-                                        row()
-                                            .id(SharedString::from(format!(
-                                                "category-card/{}",
-                                                path.display()
-                                            )))
-                                            .gap_3()
-                                            .px_3()
-                                            .py_3()
-                                            .rounded(corner_radius(cx))
-                                            .cursor_pointer()
-                                            .hover(|style| style.bg(colors.hover))
-                                            .on_mouse_down(MouseButton::Right, cx.listener(move |view, event, window, cx| {
-                                                let actions = Self::wiki_context_actions(slot, &context_path);
-                                                view.show_context_actions(event, window, actions, cx);
-                                            }))
-                                            .child(icon(IconName::Folder, colors.accent))
-                                            .child(
-                                                column()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .gap_1()
-                                                    .child(
-                                                        div().truncate().child(display_name(path)),
-                                                    )
-                                                    .children(description.map(|description| {
-                                                        let paragraph_end = description
-                                                            .split_inclusive('\n')
-                                                            .take_while(|line| {
-                                                                !line.trim().is_empty()
-                                                            })
-                                                            .map(str::len)
-                                                            .sum();
-                                                        div()
-                                                            .debug_selector(|| {
-                                                                "wiki-category-description".into()
-                                                            })
-                                                            .text_size(px(12.))
-                                                            .line_height(px(17.))
-                                                            .text_color(colors.fg_muted)
-                                                            .child(
-                                                                description[..paragraph_end]
-                                                                    .trim_end()
-                                                                    .to_owned(),
-                                                            )
-                                                    })),
+                                .child(column().children(categories.iter().map(|path| {
+                                    let count = vault
+                                        .entries
+                                        .keys()
+                                        .filter(|entry| entry.starts_with(path))
+                                        .count();
+                                    let category = (*path).clone();
+                                    let context_path = category.clone();
+                                    let description = vault
+                                        .wiki_category(path)
+                                        .map(|metadata| metadata.description.trim())
+                                        .filter(|description| !description.is_empty());
+                                    row()
+                                        .id(SharedString::from(format!(
+                                            "category-card/{}",
+                                            path.display()
+                                        )))
+                                        .gap_3()
+                                        .px_3()
+                                        .py_3()
+                                        .rounded(corner_radius(cx))
+                                        .cursor_pointer()
+                                        .hover(|style| style.bg(colors.hover))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |view, event, window, cx| {
+                                                let actions =
+                                                    Self::wiki_context_actions(slot, &context_path);
+                                                view.show_context_actions(
+                                                    event, window, actions, cx,
+                                                );
+                                            }),
+                                        )
+                                        .child(icon(IconName::Folder, colors.accent))
+                                        .child(
+                                            column()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .gap_1()
+                                                .child(div().truncate().child(display_name(path)))
+                                                .children(description.and_then(|description| {
+                                                    let markdown = vault.reading_markdown(
+                                                        &path.join(".category.md"),
+                                                        description,
+                                                    );
+                                                    super::view::wiki_preview_paragraph(&markdown)
+                                                        .map(|excerpt| {
+                                                            div()
+                                                                .debug_selector(|| {
+                                                                    "wiki-category-description"
+                                                                        .into()
+                                                                })
+                                                                .text_color(colors.fg_muted)
+                                                                .child(
+                                                                    super::view::preview_excerpt(
+                                                                        "category-excerpt",
+                                                                        excerpt,
+                                                                    ),
+                                                                )
+                                                        })
+                                                })),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .text_color(colors.fg_muted)
+                                                .child(format!(
+                                                    "{count} {}",
+                                                    if count == 1 { "entry" } else { "entries" }
+                                                )),
+                                        )
+                                        .child(icon(IconName::ChevronRight, colors.fg_muted))
+                                        .on_click(cx.listener(move |view, _, window, cx| {
+                                            view.navigate(
+                                                slot,
+                                                Page::Wiki(category.clone()),
+                                                window,
+                                                cx,
                                             )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.))
-                                                    .text_color(colors.fg_muted)
-                                                    .child(format!(
-                                                        "{count} {}",
-                                                        if count == 1 {
-                                                            "entry"
-                                                        } else {
-                                                            "entries"
-                                                        }
-                                                    )),
-                                            )
-                                            .child(icon(IconName::ChevronRight, colors.fg_muted))
-                                            .on_click(cx.listener(move |view, _, window, cx| {
-                                                view.navigate(
-                                                    slot,
-                                                    Page::Wiki(category.clone()),
-                                                    window,
-                                                    cx,
-                                                )
-                                            }))
-                                    },
-                                ))),
+                                        }))
+                                }))),
                         )
                     })
                     .when(!entries.is_empty(), |body| {
@@ -971,7 +975,7 @@ impl Workspace {
         &self,
         slot: usize,
         form: Form,
-        label: String,
+        label: impl IntoElement,
         cx: &Context<Self>,
     ) -> gpui::Div {
         if self.form == Some((slot, form)) {

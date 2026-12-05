@@ -249,7 +249,7 @@ impl Appearance {
         Ok(appearance)
     }
 
-    pub fn apply(&self, cx: &mut App) {
+    pub fn apply(&self, previous: Option<&Self>, cx: &mut App) {
         let (mode, mut palette) = match self.mode {
             ColorMode::Light => (Mode::Light, Palette::light(false)),
             ColorMode::Dark => (Mode::Dark, Palette::dark(false)),
@@ -275,8 +275,16 @@ impl Appearance {
         palette.border = colors.border.into();
         palette.border_strong = palette.border;
         palette.danger = colors.error.into();
-        let font_family = self.typography.writing_family(cx);
-        Theme::set_mode_now(mode, cx);
+        let font_family = if previous
+            .is_some_and(|old| old.typography.writing_font == self.typography.writing_font)
+        {
+            cx.theme().font_family.clone()
+        } else {
+            self.typography.writing_family(cx)
+        };
+        if cx.theme().mode() != mode {
+            Theme::set_mode_now(mode, cx);
+        }
         Theme::update(cx, |theme| {
             theme.colors = palette;
             theme.radius_scale = self.layout.corner_radius / ELY_MEDIUM_RADIUS_PX;

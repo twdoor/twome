@@ -929,8 +929,13 @@ impl Vault {
             return self.explicit_chapters(path);
         }
         let outline_path = self.outline(path);
-        let originals = if let Some(outline) = &outline_path {
-            self.outline_chapters(outline)
+        let originals = if outline_path.is_some() {
+            let mut seen = HashSet::new();
+            self.outlines(path)
+                .iter()
+                .flat_map(|outline| self.outline_chapters(outline))
+                .filter(|chapter| seen.insert(chapter.clone()))
+                .collect()
         } else if let Some(export) = self.exports.get(path) {
             export.sources.clone()
         } else {
@@ -1083,7 +1088,14 @@ impl Vault {
                     insert_chapter_after_line(&mut book, previous.line, &link);
                     vec![
                         self.chapter_change(manuscript, book),
-                        self.chapter_change(&outline, updated_outline),
+                        self.chapter_change(
+                            &outline,
+                            updated_structure.attach(
+                                &updated_outline,
+                                row,
+                                &full_wikilink(&outline, &path, &title),
+                            )?,
+                        ),
                     ]
                 } else {
                     let link = full_wikilink(&outline, &path, &title);
@@ -1104,14 +1116,18 @@ impl Vault {
         let Some(entry) = self.entries.get(path) else {
             return Vec::new();
         };
-        let old_format = section(&entry.text, "Chapters");
-        let section = old_format.clone().unwrap_or(0..entry.text.len());
+        self.explicit_chapters_in(path, &entry.text)
+    }
+
+    fn explicit_chapters_in(&self, path: &Path, source: &str) -> Vec<Chapter> {
+        let old_format = section(source, "Chapters");
+        let section = old_format.clone().unwrap_or(0..source.len());
         let mut offset = section.start;
         let mut chapters = Vec::new();
-        for line in entry.text[section].split_inclusive('\n') {
+        for line in source[section].split_inclusive('\n') {
             let line_span = offset..offset + line.len();
             offset = line_span.end;
-            if (old_format.is_none() || has_chapter_list(&entry.text))
+            if (old_format.is_none() || has_chapter_list(source))
                 && chapter_list_prefix(line).is_none()
             {
                 continue;
@@ -1134,17 +1150,39 @@ impl Vault {
     }
 
     pub fn outline(&self, manuscript: &Path) -> Option<PathBuf> {
+        self.outlines(manuscript).into_iter().next()
+    }
+
+    pub fn outlines(&self, manuscript: &Path) -> Vec<PathBuf> {
         if let Some(export) = self.exports.get(manuscript) {
-            return export.outline.clone();
+            return export.outline.iter().cloned().collect();
         }
-        let entry = self.entries.get(manuscript)?;
-        let section = outline_field(&entry.text).or_else(|| section(&entry.text, "Outline"))?;
-        written_links(&entry.text[section])
+        let Some(entry) = self.entries.get(manuscript) else {
+            return Vec::new();
+        };
+        let mut seen = HashSet::new();
+        outline_field(&entry.text)
+            .or_else(|| section(&entry.text, "Outline"))
             .into_iter()
-            .find_map(|link| {
+            .flat_map(|span| written_links(&entry.text[span]))
+            .filter_map(|link| {
                 let path = self.resolve(manuscript, &link.target, link.wiki)?;
-                (self.entries[&path].kind == Kind::Outline).then_some(path)
+                (self.entries[&path].kind == Kind::Outline && seen.insert(path.clone()))
+                    .then_some(path)
             })
+            .collect()
+    }
+
+    pub fn outline_manuscripts<'a>(
+        &'a self,
+        outline: &'a Path,
+    ) -> impl Iterator<Item = &'a PathBuf> {
+        self.entries.iter().filter_map(move |(book, entry)| {
+            (entry.kind == Kind::Manuscript
+                && !self.exported_copies.contains(book)
+                && self.outlines(book).iter().any(|path| path == outline))
+            .then_some(book)
+        })
     }
 
     pub fn outline_chapters(&self, path: &Path) -> Vec<PathBuf> {
@@ -1222,18 +1260,24 @@ impl Vault {
             path.parent().and_then(wiki_root).is_none() || kind == Kind::Wiki,
             "Only wiki entries can be created inside wiki folders"
         );
+        let mut linked_outline = None;
         if !initial.trim().is_empty() {
             if kind == Kind::Manuscript {
                 let outline = self
                     .resolve(&path, initial.trim(), true)
                     .filter(|outline| self.entries[outline].kind == Kind::Outline)
                     .context("Enter the path or unique name of an existing outline")?;
-                set_outline_field(&mut text, &self.wikilink(&path, &outline)?);
+                linked_outline = Some(outline);
             } else {
                 append_line(&mut text, initial.trim_end());
             }
         }
         self.create_file(&path, kind.preserve_at(&path, text))?;
+        if let Some(outline) = linked_outline
+            && let Err(error) = self.link_manuscript_outline(&path, &outline)
+        {
+            return self.recover_new_file(&path, error);
+        }
         if kind == Kind::Wiki {
             self.wiki_folders.extend(
                 path.ancestors()
@@ -1579,6 +1623,27 @@ impl Vault {
         Ok(chapter)
     }
 
+    pub fn create_outline_chapter(
+        &mut self,
+        outline: &Path,
+        row: usize,
+        folder: &Path,
+        title: &str,
+        initial: &str,
+    ) -> Result<PathBuf> {
+        let chapter = self.create_initialized(Kind::Text, folder, title, initial)?;
+        let result = (|| {
+            let link = self.wikilink(outline, &chapter)?;
+            let plan = Outline::read(self, outline);
+            let text = plan.attach(&self.entries[outline].text, row, &link)?;
+            self.save_outline(outline, text)
+        })();
+        if let Err(error) = result {
+            return self.recover_new_file(&chapter, error);
+        }
+        Ok(chapter)
+    }
+
     pub fn attach(&mut self, parent: &Path, child: &Path) -> Result<()> {
         ensure!(
             !self.is_export(parent),
@@ -1595,7 +1660,7 @@ impl Vault {
             .context("The linked file is missing")?;
         ensure!(parent != child, "A document cannot attach to itself");
         let link = self.wikilink(parent, child)?;
-        let mut text = entry.text.clone();
+        let text = &entry.text;
         match (entry.kind, child_entry.kind) {
             (Kind::Manuscript, Kind::Text) => return self.attach_manuscript_chapter(parent, child),
             (Kind::Manuscript, Kind::Outline) => {
@@ -1606,11 +1671,11 @@ impl Vault {
                     !self.outline_chapters(parent).contains(&child.to_owned()),
                     "This chapter is already in the outline"
                 );
-                append_line(&mut text, &format!("- {link}"));
+                let text = Outline::read(self, parent).add(text, None, &link)?;
+                return self.save_outline(parent, text);
             }
             _ => bail!("These documents cannot be attached here"),
         }
-        self.save(parent, text)
     }
 
     fn chapter_change(&self, path: &Path, after: String) -> ChapterChange {
@@ -1700,7 +1765,7 @@ impl Vault {
             number += 1;
         };
 
-        let (index_path, updated_index) = if chapters[index].line.is_empty() {
+        let mut changes = if chapters[index].line.is_empty() {
             let outline = self
                 .outline(manuscript)
                 .context("Convert the exported manuscript to chapter links first")?;
@@ -1711,14 +1776,19 @@ impl Vault {
             let source = &self.entries[&outline].text;
             let link = full_wikilink(&outline, &new_path, &title);
             let updated = structure.add_after(source, row, &format!("{title} {link}"))?;
-            (outline, updated)
+            vec![self.chapter_change(&outline, updated)]
         } else {
             let mut source = self.entries[manuscript].text.clone();
+            let mut changes = Vec::new();
+            for outline in self.outlines(manuscript) {
+                let (change, _) = self.attach_chapter_to_outline(&outline, &new_path, &title)?;
+                changes.push(change);
+            }
             let link = full_wikilink(manuscript, &new_path, &title);
             insert_chapter_after_line(&mut source, chapters[index].line.clone(), &link);
-            (manuscript.to_owned(), source)
+            changes.push(self.chapter_change(manuscript, source));
+            changes
         };
-        let mut changes = vec![self.chapter_change(&index_path, updated_index)];
         changes.push(self.chapter_change(chapter, head.clone()));
         self.create_linked_chapter(&changes, &new_path, tail.clone())?;
         changes.rotate_right(1);
@@ -2708,6 +2778,62 @@ mod tests {
     }
 
     #[test]
+    fn manuscripts_and_outlines_share_chapter_additions_across_multiple_links() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(directory.path()).unwrap();
+        let book = vault.create(Kind::Manuscript, "Draft").unwrap();
+        let other = vault.create(Kind::Manuscript, "Second draft").unwrap();
+        let outline = vault.create(Kind::Outline, "Plan").unwrap();
+        let second_outline = vault.create(Kind::Outline, "Second plan").unwrap();
+        let existing = vault.create(Kind::Text, "Opening").unwrap();
+        vault.attach(&outline, &existing).unwrap();
+        vault.attach(&book, &outline).unwrap();
+        vault.attach(&book, &second_outline).unwrap();
+        vault.attach(&other, &outline).unwrap();
+
+        let from_outline = vault
+            .create_outline_chapter(
+                &outline,
+                0,
+                Path::new("Texts"),
+                "An alternate opening",
+                "Draft prose.",
+            )
+            .unwrap();
+        let from_book = vault
+            .create_chapter(&book, Path::new("Texts"), "Ending", "The end.")
+            .unwrap();
+        let shared = vault.create(Kind::Text, "Bridge").unwrap();
+        vault.attach(&outline, &shared).unwrap();
+
+        let vault = Vault::open(directory.path()).unwrap();
+        assert_eq!(
+            vault.outlines(&book),
+            [outline.clone(), second_outline.clone()]
+        );
+        assert_eq!(vault.outline_manuscripts(&outline).count(), 2);
+        assert!(vault.outline_chapters(&outline).contains(&from_outline));
+        assert!(vault.outline_chapters(&outline).contains(&from_book));
+        assert_eq!(vault.outline_chapters(&second_outline), [from_book.clone()]);
+        for manuscript in [book, other] {
+            let chapters: Vec<_> = vault
+                .chapters(&manuscript)
+                .into_iter()
+                .filter_map(|chapter| chapter.path)
+                .collect();
+            assert_eq!(
+                chapters,
+                [
+                    existing.clone(),
+                    from_outline.clone(),
+                    from_book.clone(),
+                    shared.clone()
+                ]
+            );
+        }
+    }
+
+    #[test]
     fn linked_markdown_files_keep_order_and_external_edits_survive_a_failed_split() {
         let directory = tempfile::tempdir().unwrap();
         let mut vault = Vault::open(directory.path()).unwrap();
@@ -2721,7 +2847,7 @@ mod tests {
         assert!(vault.entries[&book].text.contains("outline = [[Plan]]"));
 
         assert_eq!(vault.outline(&book), Some(outline.clone()));
-        assert!(vault.outline_chapters(&outline).is_empty());
+        assert_eq!(vault.outline_chapters(&outline), [next.clone()]);
         assert_eq!(
             vault
                 .chapters(&book)

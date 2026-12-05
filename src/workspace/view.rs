@@ -741,10 +741,21 @@ impl Workspace {
         let entry = &self.vault.as_ref().unwrap().entries[path];
         let path = path.to_owned();
         let context_path = path.clone();
-        let parent = path
-            .parent()
+        let overview = group == "wiki-overview-entry";
+        let parent = (!overview)
+            .then(|| path.parent())
+            .flatten()
             .filter(|folder| !folder.as_os_str().is_empty())
             .map(|folder| folder.to_string_lossy().into_owned());
+        let excerpt = overview
+            .then(|| {
+                let body = wiki_body(&entry.text);
+                let title = wiki_title(&body).unwrap_or_else(|| file_title(&path));
+                let body = body_without_title(&body, &[&entry.title, &title]);
+                let markdown = self.vault.as_ref().unwrap().reading_markdown(&path, body);
+                wiki_preview_paragraph(&markdown)
+            })
+            .flatten();
         self.pick_row(
             format!("{group}/{}", path.display()),
             entry.title.clone(),
@@ -752,10 +763,23 @@ impl Workspace {
             parent,
             cx,
         )
-        .on_mouse_down(MouseButton::Right, cx.listener(move |view, event, window, cx| {
-            let actions = view.document_context_actions(slot, &context_path);
-            view.show_context_actions(event, window, actions, cx);
-        }))
+        .when(overview, |row| {
+            row.flex_wrap().children(excerpt.map(|excerpt| {
+                div()
+                    .debug_selector(|| "wiki-entry-excerpt".into())
+                    .w_full()
+                    .pl_6()
+                    .text_color(cx.theme().colors.fg_muted)
+                    .child(preview_excerpt("entry-excerpt", excerpt))
+            }))
+        })
+        .on_mouse_down(
+            MouseButton::Right,
+            cx.listener(move |view, event, window, cx| {
+                let actions = view.document_context_actions(slot, &context_path);
+                view.show_context_actions(event, window, actions, cx);
+            }),
+        )
         .on_click(cx.listener(move |view, _, window, cx| {
             view.open_link(
                 slot,
@@ -888,9 +912,12 @@ impl Workspace {
             Some((slot, Form::NewFolder | Form::MoveFiles)) => {
                 self.cancel_file_form(slot, window, cx)
             }
-            Some((slot, Form::DeleteVaultItem { from_files: true, .. })) => {
-                self.show_form(slot, Form::Files, window, cx)
-            }
+            Some((
+                slot,
+                Form::DeleteVaultItem {
+                    from_files: true, ..
+                },
+            )) => self.show_form(slot, Form::Files, window, cx),
             Some((slot, Form::RelinkChapter(_) | Form::AssignOutlineRow(_))) => {
                 self.show_form(slot, Form::Contents, window, cx)
             }
@@ -975,10 +1002,19 @@ impl Workspace {
             Form::New(kind) => format!("Create {}", kind.label().to_lowercase()),
             Form::NewWiki => "Create wiki".to_owned(),
             Form::NewCategory => "Create category".to_owned(),
-            Form::NewChapter => "Create chapter".to_owned(),
+            Form::NewChapter | Form::NewOutlineChapter(_) => "Create chapter".to_owned(),
             Form::Contents => "Chapters".to_owned(),
-            Form::LinkOutline => "Link an outline".to_owned(),
-            Form::Attach(_) => "Attach a document".to_owned(),
+            Form::LinkOutline => if self.panes[slot].document().is_some_and(|path| {
+                self.vault
+                    .as_ref()
+                    .is_some_and(|vault| vault.entries[path].kind == Kind::Outline)
+            }) {
+                "Link a manuscript"
+            } else {
+                "Link an outline"
+            }
+            .to_owned(),
+            Form::Attach(_) => "Attach an existing chapter".to_owned(),
             Form::InsertLink => "Insert a link".to_owned(),
             Form::Settings => "Settings".to_owned(),
             Form::ChapterBreak => "Chapter break".to_owned(),
@@ -1048,7 +1084,7 @@ impl Workspace {
                     }),
                 ))
             }
-            Form::New(_) | Form::NewChapter | Form::NewWiki | Form::NewCategory => {
+            Form::New(_) | Form::NewChapter | Form::NewOutlineChapter(_) | Form::NewWiki | Form::NewCategory => {
                 let initial_label = match form {
                     Form::New(Kind::Manuscript) => "Outline (optional)",
                     Form::New(Kind::Outline) => "Starting sections (optional)",
@@ -1065,7 +1101,7 @@ impl Workspace {
             }
             _ => body
                 .when(form == Form::LinkOutline, |body| body.child(
-                    div().text_color(colors.fg_muted).child("Chapters with matching outline rows will be associated with those rows.")
+                    div().text_color(colors.fg_muted).child("Chapters attached to this outline will be added to the manuscript.")
                 ))
                 .child(Field::new(&self.form_input))
                 .when(picker, |body| body.child(self.picker_results(slot, form, cx))),
@@ -1204,7 +1240,9 @@ impl Workspace {
                                             Form::MoveFiles => "Move",
                                             Form::DuplicateManuscript => "Duplicate",
                                             Form::OutlineDelete(_) => "Remove",
-                                            Form::DeleteVaultItem { folder: true, .. } => "Delete folder",
+                                            Form::DeleteVaultItem { folder: true, .. } => {
+                                                "Delete folder"
+                                            }
                                             Form::DeleteVaultItem { .. } => "Delete file",
                                             _ => "Create",
                                         },
@@ -1562,27 +1600,25 @@ impl Workspace {
                                         view.save_preference(preference, &value.to_string(), cx);
                                     });
                                 });
-                            row()
-                                .justify_between()
-                                .gap_2()
-                                .child(label)
-                                .child(
-                                    row()
-                                        .gap_3()
-                                        .child(
-                                            div()
-                                                .debug_selector(move || format!("settings-slider-{label}"))
-                                                .w(px(122.))
-                                                .child(slider),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(66.))
-                                                .text_right()
-                                                .text_color(colors.fg_muted)
-                                                .child(format!("{value} px")),
-                                        ),
-                                )
+                            row().justify_between().gap_2().child(label).child(
+                                row()
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .debug_selector(move || {
+                                                format!("settings-slider-{label}")
+                                            })
+                                            .w(px(122.))
+                                            .child(slider),
+                                    )
+                                    .child(
+                                        div()
+                                            .w(px(66.))
+                                            .text_right()
+                                            .text_color(colors.fg_muted)
+                                            .child(format!("{value} px")),
+                                    ),
+                            )
                         }),
                     ),
             )

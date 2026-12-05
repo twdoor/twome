@@ -276,7 +276,7 @@ impl ManuscriptSurface {
 }
 
 impl Render for ManuscriptSurface {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(test)]
         {
             self.renders += 1;
@@ -290,7 +290,7 @@ impl Render for ManuscriptSurface {
                     self.slot,
                     book,
                     vault,
-                    view.manuscript(self.slot, chapters, vault, cx),
+                    view.manuscript(self.slot, chapters, vault, window, cx),
                     cx,
                 )
             })
@@ -325,7 +325,12 @@ impl Workspace {
         let manuscript_source =
             kind == Kind::Manuscript && pane.editor().is_some_and(|editor| editor.path == path);
         let outline_source = kind == Kind::Outline && pane.editor().is_some();
-        let (icon, tooltip) = if manuscript_source {
+        let text_source = kind == Kind::Text && pane.editors.contains_key(path);
+        let (icon, tooltip) = if text_source {
+            (IconName::BookOpen, "Preview Markdown")
+        } else if kind == Kind::Text {
+            (IconName::PenLine, "Edit Markdown")
+        } else if manuscript_source {
             (IconName::BookOpen, "Return to manuscript")
         } else if outline_source {
             (IconName::List, "Return to outline")
@@ -340,13 +345,15 @@ impl Workspace {
                 .size(ControlSize::Sm)
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |view, _, window, cx| {
-                    if manuscript_source || outline_source {
+                    if manuscript_source || outline_source || text_source {
                         if view.save_pane(slot, cx) {
                             view.panes[slot].close_editor();
-                            view.begin_writing(slot, window, cx);
+                            if !text_source {
+                                view.begin_writing(slot, window, cx);
+                            }
                             view.focus_pane(slot, window, cx);
                         }
-                    } else if kind == Kind::Outline {
+                    } else if matches!(kind, Kind::Outline | Kind::Text) {
                         view.start_editor(slot, path.clone(), None, window, cx);
                     }
                 }))
@@ -503,6 +510,7 @@ impl Workspace {
         slot: usize,
         chapters: Vec<Chapter>,
         vault: &Vault,
+        window: &Window,
         cx: &Context<Self>,
     ) -> Div {
         let colors = &cx.theme().colors;
@@ -537,18 +545,22 @@ impl Workspace {
                     .gap_3()
                     .pt_3()
                     .child(self.editable_document_title(slot, &path, &chapter.title, false, cx))
-                    .child(if let Some(editor) = editor.filter(|_| first) {
-                        self.editor_view(slot, editor, cx)
-                    } else {
-                        let body = self.reading_view(
-                            slot,
-                            &path,
-                            body_without_title(text, &[&chapter.title, &file_title(&path)]),
-                            ReadingMode::Chapter,
-                            cx,
-                        );
-                        self.click_to_edit(slot, &path, body, cx)
-                    })
+                    .child(
+                        if let Some(editor) = editor.filter(|editor| {
+                            first && editor.input.read(cx).focus().is_focused(window)
+                        }) {
+                            self.editor_view(slot, editor, cx)
+                        } else {
+                            let body = self.reading_view(
+                                slot,
+                                &path,
+                                body_without_title(text, &[&chapter.title, &file_title(&path)]),
+                                ReadingMode::Chapter,
+                                cx,
+                            );
+                            self.click_to_edit(slot, &path, body, cx)
+                        },
+                    )
                     .into_any_element();
                 VisibleChapter {
                     child,
@@ -1154,6 +1166,7 @@ impl Workspace {
                         .gap_2()
                         .child(
                             div()
+                                .debug_selector(|| "chapter-drop-cap".into())
                                 .flex_shrink_0()
                                 .text_size(px(size))
                                 .line_height(px(size))

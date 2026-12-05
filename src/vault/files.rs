@@ -144,8 +144,9 @@ impl Vault {
                     && !self.is_export(path)
                     && (moves.contains_key(*path)
                         || self
-                            .outline(path)
-                            .is_some_and(|outline| moves.contains_key(&outline))
+                            .outlines(path)
+                            .iter()
+                            .any(|outline| moves.contains_key(outline))
                         || self.chapters(path).iter().any(|chapter| {
                             chapter
                                 .path

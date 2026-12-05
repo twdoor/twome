@@ -8,8 +8,8 @@ use std::{
 use ely_core::forms::{InputEvent, TextInput, Undo};
 use gpui::{App, AppContext, Context, Entity, KeyDownEvent, Keystroke, Subscription, Window};
 
-use super::documents::CaretReveal;
 use super::activity::writing_words;
+use super::documents::CaretReveal;
 use super::{AUTOSAVE, Form, Page, Workspace, live, prose_start, wiki::WikiDraft};
 use crate::vault::{
     ChapterCreation, ChapterRemoval, Kind, NextChapter, OpenedChapter, Vault, text_title_end,
@@ -199,10 +199,27 @@ impl Workspace {
         let Some(path) = self.panes[slot].document().map(Path::to_owned) else {
             return;
         };
-        let kind = self.vault.as_ref().unwrap().entries[&path].kind;
+        let vault = self.vault.as_ref().unwrap();
+        let kind = vault.entries[&path].kind;
         match kind {
-            Kind::Manuscript => self.sync_manuscript_editors(slot, window, cx),
+            Kind::Manuscript => {
+                self.sync_manuscript_editors(slot, window, cx);
+                self.active = slot;
+                window.focus(&self.focus, cx);
+                cx.notify();
+                return;
+            }
             Kind::Outline => {}
+            Kind::Text
+                if !super::documents::body_without_title(
+                    &vault.entries[&path].text,
+                    &[
+                        &vault.entries[&path].title,
+                        &crate::vault::file_title(&path),
+                    ],
+                )
+                .trim()
+                .is_empty() => {}
             _ => return self.start_editor(slot, path, None, window, cx),
         }
         self.focus_pane(slot, window, cx);
@@ -253,13 +270,16 @@ impl Workspace {
         let linked = self.panes[slot].document().and_then(|book| {
             let vault = self.vault.as_ref()?;
             if vault.entries[book].kind == Kind::Manuscript {
-                vault.outline(book)
+                Some(vault.outlines(book))
             } else {
                 None
             }
         });
-        linked.is_none_or(|outline| {
-            self.panes[other].document() != Some(outline.as_path()) || self.save_pane(other, cx)
+        linked.is_none_or(|outlines| {
+            !self.panes[other]
+                .document()
+                .is_some_and(|path| outlines.iter().any(|outline| outline == path))
+                || self.save_pane(other, cx)
         })
     }
 
@@ -425,6 +445,7 @@ impl Workspace {
                     if view.panes[slot].selected_editor.as_ref() == Some(&event_path) =>
                 {
                     view.panes[slot].enter = None;
+                    cx.notify();
                 }
                 _ => {}
             }

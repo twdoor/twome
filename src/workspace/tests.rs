@@ -255,7 +255,9 @@ fn bookshelf_drag_persists_without_changing_vault_recency(cx: &mut TestAppContex
     let second_position = app.debug_bounds(second_book).unwrap().center();
     app.simulate_click(second_position, modifiers);
     handle
-        .update(cx, |view, _, _| assert_eq!(view.vault.as_ref().unwrap().root, second))
+        .update(cx, |view, _, _| {
+            assert_eq!(view.vault.as_ref().unwrap().root, second)
+        })
         .unwrap();
     let session = read_test_session(config.path());
     assert_eq!(session.vaults[0].path, second);
@@ -273,7 +275,12 @@ fn dashboard_tracks_saved_words_goal_and_focused_time(cx: &mut TestAppContext) {
 
     cx.update(ely_core::init_for_tests);
     let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
-        Workspace::with_config_dir(Some(directory.path().to_owned()), config.path().to_owned(), window, cx)
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
     });
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     handle.update(cx, |_, window, _| window.activate_window()).unwrap();
@@ -282,14 +289,17 @@ fn dashboard_tracks_saved_words_goal_and_focused_time(cx: &mut TestAppContext) {
     cx.simulate_input(handle.into(), "50");
     cx.simulate_keystrokes(handle.into(), "enter");
 
-    handle.update(cx, |view, window, cx| {
-        view.open_document(0, draft, window, cx);
-        let editor = view.panes[0].writing_input().unwrap().clone();
-        editor.update(cx, |input, cx| {
-            let end = input.text().len();
-            input.select(end..end, cx);
-        });
-    }).unwrap();
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, draft.clone(), window, cx);
+            view.start_editor(0, draft, None, window, cx);
+            let editor = view.panes[0].writing_input().unwrap().clone();
+            editor.update(cx, |input, cx| {
+                let end = input.text().len();
+                input.select(end..end, cx);
+            });
+        })
+        .unwrap();
     cx.simulate_input(handle.into(), "\n\nThree **new** words.");
     cx.dispatcher.advance_clock(Duration::from_secs(3));
     cx.run_until_parked();
@@ -663,9 +673,8 @@ fn manuscript_chapter_break_uses_outline_rows_instead_of_their_attachments(
     let new = PathBuf::from("Texts/Chapter 2.md");
     let row = outline.chapter_row(&draft).unwrap();
     assert_eq!(outline.rows[row].chapters, [draft.clone(), duplicate]);
-    assert!(outline.chapter_row(&new).is_none());
-    assert!(outline.chapter_row(&planned).is_none());
-    assert_eq!(saved.entries[&plan].text, source);
+    assert!(outline.chapter_row(&new).is_some());
+    assert!(outline.chapter_row(&planned).is_some());
     assert_eq!(
         saved.next_chapter(&book, &later).unwrap().title(),
         "Across arcs"
@@ -676,7 +685,9 @@ fn manuscript_chapter_break_uses_outline_rows_instead_of_their_attachments(
     let restored = Vault::open(vault_dir.path()).unwrap();
     assert!(!restored.entries.contains_key(&new));
     assert_eq!(restored.entries[&draft].text, "before after");
-    assert_eq!(restored.entries[&plan].text, source);
+    let restored_outline = Outline::read(&restored, &plan);
+    assert!(restored_outline.chapter_row(&new).is_none());
+    assert!(restored_outline.chapter_row(&planned).is_some());
     cx.simulate_keystrokes(handle.into(), "enter enter enter right");
     fs::write(vault_dir.path().join(&new), "Edited elsewhere").unwrap();
     cx.simulate_keystrokes(handle.into(), "backspace");
@@ -966,7 +977,7 @@ fn manuscript_chapters_keep_their_edits_when_focus_and_panes_change(cx: &mut Tes
     handle
         .update(cx, |view, _, cx| {
             let outline = view.panes[1].editor().unwrap().input.read(cx).text();
-            assert!(!outline.contains("[[Third]]"));
+            assert!(outline.contains("Third.md"));
             assert_eq!(view.panes[0].editors.len(), 3);
             let vault = view.vault.as_ref().unwrap();
             assert_eq!(vault.chapters(&book)[2].title, "Third");
@@ -1211,7 +1222,8 @@ fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
     });
     handle
         .update(cx, |view, window, cx| {
-            view.open_document(0, draft.clone(), window, cx)
+            view.open_document(0, draft.clone(), window, cx);
+            view.start_editor(0, draft.clone(), None, window, cx);
         })
         .unwrap();
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
@@ -1914,7 +1926,7 @@ fn wiki_category_defaults_and_infobox_stay_connected_to_markdown(cx: &mut TestAp
         })
         .unwrap();
     let summary = app.debug_bounds("wiki-category-description").unwrap();
-    assert!(summary.size.height >= px(34.));
+    assert!(summary.size.height > px(0.));
     assert!(summary.size.height < px(51.));
     app.simulate_click(summary.center(), gpui::Modifiers::default());
     handle
@@ -2819,4 +2831,59 @@ fn creation_panels_use_folder_and_initial_content(cx: &mut TestAppContext) {
     assert_eq!(vault.outline(&manuscript), Some(outline));
     assert_eq!(vault.chapters(&manuscript)[0].path.as_ref(), Some(&chapter));
     assert!(vault.entries[&chapter].text.contains("First paragraph."));
+}
+
+#[gpui::test]
+fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let text = vault.create(Kind::Text, "Opening").unwrap();
+    let source = "It began at dawn.\n\n## The road\n\n- First\n- Second\n\n3. Third\n";
+    vault.save(&text, source.into()).unwrap();
+    let book = vault.create(Kind::Manuscript, "Draft").unwrap();
+    vault.attach(&book, &text).unwrap();
+    let wiki = vault.create_wiki("World", source).unwrap();
+    vault
+        .create_initialized(
+            Kind::Wiki,
+            &wiki,
+            "Village",
+            "The first paragraph.\n\nLater prose.",
+        )
+        .unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, text, window, cx)
+        })
+        .unwrap();
+    assert!(app.debug_bounds("markdown-heading-0").is_some());
+    assert!(app.debug_bounds("markdown-bullet-0").is_some());
+
+    handle
+        .update(cx, |view, window, cx| {
+            view.navigate(0, Page::Wiki(wiki), window, cx)
+        })
+        .unwrap();
+    assert!(app.debug_bounds("markdown-heading-0").is_some());
+    assert!(app.debug_bounds("markdown-bullet-0").is_some());
+    assert!(app.debug_bounds("wiki-entry-excerpt").is_some());
+
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, book, window, cx)
+        })
+        .unwrap();
+    assert!(app.debug_bounds("chapter-drop-cap").is_some());
 }

@@ -66,6 +66,7 @@ enum Form {
     NewWiki,
     NewCategory,
     NewChapter,
+    NewOutlineChapter(usize),
     RenameDocument,
     Contents,
     LinkOutline,
@@ -124,6 +125,7 @@ impl Form {
                 | Self::NewWiki
                 | Self::NewCategory
                 | Self::NewChapter
+                | Self::NewOutlineChapter(_)
                 | Self::DuplicateManuscript
         )
     }
@@ -297,7 +299,7 @@ impl Workspace {
             Ok(appearance) => (appearance, None),
             Err(error) => (Appearance::defaults(), Some(format!("{error:#}"))),
         };
-        appearance.apply(cx);
+        appearance.apply(None, cx);
 
         let session = Session::load(&config_dir);
         let library_read_ok = session.is_ok();
@@ -406,7 +408,7 @@ impl Workspace {
         let theme_watch = cx.spawn(async move |view, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(800))
+                    .timer(Duration::from_millis(200))
                     .await;
                 let directory = theme_directory.clone();
                 let appearance = cx
@@ -476,7 +478,7 @@ impl Workspace {
                     cx.notify();
                 }
                 if appearance != self.appearance {
-                    appearance.apply(cx);
+                    appearance.apply(Some(&self.appearance), cx);
                     self.appearance = appearance;
                     cx.notify();
                 }
@@ -1020,7 +1022,7 @@ impl Workspace {
             Form::New(_) => "Document name",
             Form::NewWiki => "Wiki name",
             Form::NewCategory => "Category name",
-            Form::NewChapter => "Chapter name",
+            Form::NewChapter | Form::NewOutlineChapter(_) => "Chapter name",
             Form::RenameDocument => "Document title",
             Form::Commands => {
                 self.command_panel.reset();
@@ -1191,6 +1193,7 @@ impl Workspace {
         let folder = match form {
             Form::New(kind) => Some(self.document_folder(slot, kind)),
             Form::NewChapter => self.panes[slot].document().map(Vault::chapter_folder),
+            Form::NewOutlineChapter(_) => Some(Path::new(Kind::Text.folder())),
             _ => None,
         };
         let description = matches!(form, Form::NewWiki | Form::NewCategory);
@@ -1298,7 +1301,9 @@ impl Workspace {
             | Form::AssignOutlineRow(_) => {}
             Form::NewFolder => self.submit_new_vault_folder(slot, &input, window, cx),
             Form::MoveFiles => self.submit_move_files(slot, &input, window, cx),
-            Form::DeleteVaultItem { from_files, folder } => self.delete_confirmed_item(slot, from_files, folder, window, cx),
+            Form::DeleteVaultItem { from_files, folder } => {
+                self.delete_confirmed_item(slot, from_files, folder, window, cx)
+            }
             Form::DuplicateManuscript => self.submit_duplicate_manuscript(slot, &input, window, cx),
             Form::OutlineDelete(index) => {
                 match self.update_outline(slot, cx, |outline, source| outline.remove(source, index)) {
@@ -1340,17 +1345,17 @@ impl Workspace {
                 Ok(()) => self.close_form(window, cx),
                 Err(error) => self.set_status(error, cx),
             },
-            Form::RenameShelf(index) => {
-                match self.name_shelf(index, input) {
-                    Ok(()) => self.close_form(window, cx),
-                    Err(error) => self.set_status(error, cx),
-                }
-            }
+            Form::RenameShelf(index) => match self.name_shelf(index, input) {
+                Ok(()) => self.close_form(window, cx),
+                Err(error) => self.set_status(error, cx),
+            },
             Form::New(kind) => self.create_document(slot, kind, &input, window, cx),
             Form::NewWiki | Form::NewCategory => {
                 self.create_wiki_folder(slot, form, &input, window, cx)
             }
-            Form::NewChapter => self.create_chapter(slot, &input, window, cx),
+            Form::NewChapter | Form::NewOutlineChapter(_) => {
+                self.create_chapter(slot, &input, window, cx)
+            }
             Form::RenameDocument => {
                 if let Some(path) = self.pending_document.clone() {
                     match self.rename_document(&path, &input, cx) {
@@ -1618,7 +1623,10 @@ impl Workspace {
         let text = change(&outline, previous)?;
         let words = (text != *previous)
             .then(|| activity::writing_words(&text) - activity::writing_words(previous));
-        vault.save(path, text)?;
+        vault.save_outline(path, text)?;
+        if let Some(other) = self.panes[1 - slot].document().map(Path::to_owned) {
+            self.sync_renamed_editor(&other, cx);
+        }
         self.panes[slot].outline_closed.clear();
         self.status = None;
         if let Some(words) = words {
@@ -1728,16 +1736,28 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.save_pane(slot, cx) || !self.save_linked_outline(slot, cx) {
+        if !self.save_pane(slot, cx) || !self.save_pane(1 - slot, cx) {
             return;
         }
-        let Some(manuscript) = self.panes[slot].document() else {
+        let Some(document) = self.panes[slot].document() else {
             return;
         };
-        let options = self.creation_options(Vault::chapter_folder(manuscript), cx);
+        let row = match self.form {
+            Some((_, Form::NewOutlineChapter(row))) => Some(row),
+            _ => None,
+        };
+        let folder = row.map_or_else(
+            || Vault::chapter_folder(document),
+            |_| Path::new(Kind::Text.folder()),
+        );
+        let options = self.creation_options(folder, cx);
         let Some(vault) = &mut self.vault else { return };
         match options.and_then(|(folder, initial)| {
-            let path = vault.create_chapter(manuscript, &folder, title, &initial)?;
+            let path = if let Some(row) = row {
+                vault.create_outline_chapter(document, row, &folder, title, &initial)?
+            } else {
+                vault.create_chapter(document, &folder, title, &initial)?
+            };
             Ok((path, activity::writing_words(&initial)))
         }) {
             Ok((chapter, words)) => {
@@ -1745,6 +1765,11 @@ impl Workspace {
                 self.status = None;
                 self.record_vault_work(words, cx);
                 self.close_form(window, cx);
+                self.sync_index_editor(1 - slot, cx);
+                self.sync_manuscript_editors(1 - slot, window, cx);
+                if row.is_some() {
+                    self.open_document(slot, chapter.clone(), window, cx);
+                }
                 self.start_editor(slot, chapter, Some(caret), window, cx);
             }
             Err(error) => self.set_status(error, cx),
@@ -1787,9 +1812,18 @@ impl Workspace {
                             }
                     }),
                     Form::LinkOutline => {
-                        entry.kind == Kind::Outline
-                            && current
-                                .is_some_and(|book| vault.outline(book).as_ref() != Some(*path))
+                        current.is_some_and(|parent| match vault.entries[parent].kind {
+                            Kind::Manuscript => {
+                                entry.kind == Kind::Outline
+                                    && !vault.outlines(parent).contains(path)
+                            }
+                            Kind::Outline => {
+                                entry.kind == Kind::Manuscript
+                                    && !vault.is_export(path)
+                                    && !vault.outlines(path).iter().any(|outline| outline == parent)
+                            }
+                            _ => false,
+                        })
                     }
                     _ => false,
                 };
@@ -1816,7 +1850,7 @@ impl Workspace {
         };
         let result = match form {
             Form::Attach(node) => {
-                if !self.save_pane(slot, cx) || !self.save_linked_outline(slot, cx) {
+                if !self.save_pane(slot, cx) || !self.save_pane(1 - slot, cx) {
                     return;
                 }
                 if let Some(index) = node {
@@ -1852,7 +1886,12 @@ impl Workspace {
                 if !self.save_pane(slot, cx) || !self.save_pane(1 - slot, cx) {
                     return;
                 }
-                self.vault.as_mut().unwrap().attach(&current, &path)
+                let vault = self.vault.as_mut().unwrap();
+                if vault.entries[&current].kind == Kind::Outline {
+                    vault.attach(&path, &current)
+                } else {
+                    vault.attach(&current, &path)
+                }
             }
             Form::InsertLink => {
                 let Some(editor) = self.panes[slot].editor() else {
@@ -1875,6 +1914,12 @@ impl Workspace {
             Ok(()) => {
                 self.status = None;
                 self.close_form(window, cx);
+                if matches!(form, Form::LinkOutline | Form::Attach(_)) {
+                    for pane in 0..2 {
+                        self.sync_index_editor(pane, cx);
+                        self.sync_manuscript_editors(pane, window, cx);
+                    }
+                }
                 if matches!(form, Form::RelinkChapter(_)) {
                     self.sync_index_editor(slot, cx);
                     self.sync_manuscript_editors(slot, window, cx);
