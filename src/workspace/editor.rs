@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     path::{Path, PathBuf},
     rc::Rc,
@@ -18,6 +18,7 @@ pub(super) struct Editor {
     pub(super) path: PathBuf,
     pub(super) input: Entity<TextInput>,
     pub(super) reveal: Rc<Cell<Option<CaretReveal>>>,
+    pub(super) markdown: Rc<RefCell<live::EditorMarkdown>>,
     pub(super) highlight_selection: Rc<Cell<Option<(usize, usize)>>>,
     baseline: String,
     pub(super) wiki: Option<WikiDraft>,
@@ -368,29 +369,32 @@ impl Workspace {
         let live = entry.kind == Kind::Text;
         let highlight_selection = Rc::new(Cell::new(Some((caret, caret))));
         let selected = highlight_selection.clone();
+        let markdown = Rc::new(RefCell::new(live::EditorMarkdown::default()));
+        let highlighter = markdown.clone();
         let input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
                 .multi_line(4, usize::MAX)
                 .label("Markdown editor")
                 .placeholder("Start writing…")
                 .highlighter(move |text, cx| {
-                    if live {
-                        live::highlights(text, selected.get(), cx)
-                    } else {
-                        ely_documents::markdown_highlights(text, cx)
-                    }
+                    highlighter
+                        .borrow_mut()
+                        .highlights(text, selected.get(), live, cx)
                 });
             input.set_text(text, cx);
             input.select(caret..caret, cx);
             input
         });
-        let event_path = path.clone();
         let subscription = cx.subscribe(&input, move |view, input, event, cx| {
-            let Some(slot) = view.panes.iter().position(|pane| {
-                pane.editors
-                    .get(&event_path)
-                    .is_some_and(|editor| editor.input == input)
-            }) else {
+            let Some((slot, event_path)) =
+                view.panes.iter().enumerate().find_map(|(slot, pane)| {
+                    let path = pane
+                        .editors
+                        .iter()
+                        .find_map(|(path, editor)| (editor.input == input).then(|| path.clone()))?;
+                    Some((slot, path))
+                })
+            else {
                 return;
             };
             match event {
@@ -425,6 +429,7 @@ impl Workspace {
                 path,
                 input,
                 reveal: Rc::default(),
+                markdown,
                 highlight_selection,
                 baseline,
                 wiki,

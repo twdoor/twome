@@ -12,19 +12,7 @@ use gpui::{
 
 use crate::vault::internal_path;
 
-pub(super) fn label_span(text: &str, span: Range<usize>) -> Range<usize> {
-    let written = &text[span.clone()];
-    if let Some(inner) = written
-        .strip_prefix("[[")
-        .and_then(|text| text.strip_suffix("]]"))
-    {
-        let start = inner
-            .rsplit_once('|')
-            .map_or(2, |(target, _)| 3 + target.len());
-        return span.start + start..span.end - 2;
-    }
-    span
-}
+pub(super) use crate::vault::reference_label_span as label_span;
 
 pub(super) fn paint_reference(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
     let y = (bounds.bottom() - px(4.)).round();

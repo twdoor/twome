@@ -1,17 +1,68 @@
-use std::ops::Range;
+use std::{ops::Range, rc::Rc};
 
 use ely_core::{forms::Highlight, theme::ActiveTheme};
-use gpui::App;
+use gpui::{App, Hsla};
 use pulldown_cmark::{Event, LinkType, Tag};
 
 use crate::vault::markdown;
 
-pub(super) fn highlights(
-    text: &str,
-    selection: Option<(usize, usize)>,
-    cx: &App,
-) -> Vec<(Range<usize>, Highlight)> {
-    markdown_styles(text, selection, true, cx)
+type Selection = Option<(usize, usize)>;
+type Marks = Vec<(Range<usize>, Highlight)>;
+
+#[derive(Default)]
+pub(super) struct EditorMarkdown {
+    source: String,
+    marks: Option<(Selection, [Hsla; 5], Marks)>,
+    breaks: Option<Rc<[Range<usize>]>>,
+}
+
+impl EditorMarkdown {
+    fn update_source(&mut self, text: &str) {
+        if self.source != text {
+            text.clone_into(&mut self.source);
+            self.marks = None;
+            self.breaks = None;
+        }
+    }
+
+    pub(super) fn highlights(
+        &mut self,
+        text: &str,
+        selection: Selection,
+        prose: bool,
+        cx: &App,
+    ) -> Marks {
+        self.update_source(text);
+        let colors = &cx.theme().colors;
+        let palette = [
+            colors.fg,
+            colors.fg_muted,
+            colors.fg_subtle,
+            colors.sunken,
+            colors.link,
+        ];
+        let selection = prose.then_some(selection).flatten();
+        if let Some((previous, previous_palette, marks)) = &self.marks
+            && *previous == selection
+            && *previous_palette == palette
+        {
+            return marks.clone();
+        }
+        let marks = if prose {
+            markdown_styles(text, selection, true, cx)
+        } else {
+            ely_documents::markdown_highlights(text, cx)
+        };
+        self.marks = Some((selection, palette, marks.clone()));
+        marks
+    }
+
+    pub(super) fn scene_breaks(&mut self, text: &str) -> Rc<[Range<usize>]> {
+        self.update_source(text);
+        self.breaks
+            .get_or_insert_with(|| scene_breaks(text).collect())
+            .clone()
+    }
 }
 
 pub(super) fn source_highlights(text: &str, cx: &App) -> Vec<(Range<usize>, Highlight)> {

@@ -24,12 +24,33 @@ pub(crate) struct OutlineRow {
     pub end: usize,
     pub indent: usize,
     pub chapters: Vec<PathBuf>,
+    pub id: Option<String>,
+}
+
+const ROW_MARKER: &str = "<!-- twome: row ";
+
+pub(crate) fn row_id(line: &str) -> Option<&str> {
+    let (_, marker) = line.trim_end().rsplit_once(ROW_MARKER)?;
+    let id = marker.strip_suffix(" -->")?;
+    (!id.is_empty()
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-'))
+    .then_some(id)
+}
+
+pub(crate) fn row_marker(id: &str) -> String {
+    format!("{ROW_MARKER}{id} -->")
 }
 
 impl Outline {
     pub fn read(vault: &Vault, path: &Path) -> Self {
         let source = &vault.entries[path].text;
-        let links: Vec<_> = vault.outline_links(path).collect();
+        Self::parse(vault, path, source)
+    }
+
+    pub fn parse(vault: &Vault, path: &Path, source: &str) -> Self {
+        let links: Vec<_> = vault.outline_links_in(path, source);
         let mut rows: Vec<OutlineRow> = Vec::new();
         let mut parents: Vec<Option<usize>> = Vec::new();
         for (event, span) in Parser::new(source).into_offset_iter() {
@@ -48,8 +69,17 @@ impl Outline {
                         continue;
                     };
                     let content_start = line_start + marker.end();
+                    let content = source[content_start..first_line_end].trim_end();
+                    let id = row_id(content).map(str::to_owned);
                     let title = content_start
-                        ..content_start + source[content_start..first_line_end].trim_end().len();
+                        ..content_start
+                            + if id.is_some() {
+                                content[..content.rfind(ROW_MARKER).unwrap()]
+                                    .trim_end()
+                                    .len()
+                            } else {
+                                content.len()
+                            };
                     let title_links: Vec<_> = links
                         .iter()
                         .filter(|(link, _)| {
@@ -97,6 +127,7 @@ impl Outline {
                         end: span.end,
                         indent: marker.end(),
                         chapters,
+                        id,
                     });
                     parents.push(Some(index));
                 }
@@ -107,6 +138,23 @@ impl Outline {
             }
         }
         Self { rows }
+    }
+
+    pub fn with_row_ids(&self, source: &str) -> String {
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let mut updated = source.to_owned();
+        for (index, row) in self.rows.iter().enumerate().rev() {
+            if row.id.is_none() {
+                updated.insert_str(
+                    row.title.end,
+                    &format!(" {}", row_marker(&format!("{timestamp:x}-{index:x}"))),
+                );
+            }
+        }
+        updated
     }
 
     pub fn numbering(&self) -> Vec<String> {

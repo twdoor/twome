@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::Path, rc::Rc};
 
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
-    forms::{ColorPicker, ColorSwatch, FontPicker, Input, Slider, hex},
+    forms::{ColorPicker, ColorSwatch, Combobox, Input, Slider, hex},
     layout::ScrollArea,
     overlays::Popover,
     primitives::{Icon, IconName},
@@ -11,14 +11,108 @@ use ely_core::{
 use ely_documents::{MarkdownBlock, MarkdownReader, MarkdownRenderer, markdown_tree, mdast};
 use gpui::{
     AnyElement, App, ClickEvent, Context, Div, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    ParentElement, Render, SharedString, Styled, Window, anchored, div, point, prelude::*, px,
+    NavigationDirection, ParentElement, Render, SharedString, Styled, Window, anchored, div, point,
+    prelude::*, px,
 };
 
-use super::{Form, Page, Workspace, documents::body_without_title};
+use super::{
+    Form, Page, Workspace,
+    documents::body_without_title,
+    edge_surface::{slide_easing, slide_progress, top_edge_surface},
+};
 use crate::{
     config::{self, Preference},
     vault::{Kind, Vault, file_title, wiki_body, wiki_title},
 };
+
+pub(super) const TOOLBAR_HEIGHT: f32 = 46.;
+
+pub(super) fn toolbar_panel(cx: &App) -> Div {
+    column()
+        .relative()
+        .px_2()
+        .pb_2()
+        .child(top_edge_surface(cx))
+}
+
+struct ToolbarSlide {
+    position: f32,
+    animating: bool,
+    closing: bool,
+    panel: AnyElement,
+}
+
+impl IntoElement for ToolbarSlide {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl gpui::Element for ToolbarSlide {
+    type RequestLayoutState = ();
+    type PrepaintState = bool;
+
+    fn id(&self) -> Option<gpui::ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, ()) {
+        (self.panel.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        bounds: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let offset = point(px(0.), bounds.size.height * (self.position - 1.));
+        window.with_element_offset(offset, |window| self.panel.prepaint(window, cx));
+        if self.closing {
+            // Keep the retracting controls inert while leaving the document clickable.
+            window.insert_hitbox(
+                gpui::Bounds::new(bounds.origin + offset, bounds.size),
+                gpui::HitboxBehavior::BlockMouse,
+            );
+        }
+        self.animating
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&gpui::GlobalElementId>,
+        _: Option<&gpui::InspectorElementId>,
+        _: gpui::Bounds<gpui::Pixels>,
+        _: &mut (),
+        animating: &mut bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.panel.paint(window, cx);
+        if *animating {
+            window.request_animation_frame();
+        }
+    }
+}
+
+pub(super) fn toolbar_panel_overlay() -> Div {
+    div().absolute().inset_0().occlude()
+}
 
 pub(super) fn kind_icon(kind: Kind) -> IconName {
     match kind {
@@ -61,25 +155,6 @@ pub(super) fn preview_card(cx: &App) -> Div {
         .font_family(theme.font_family.clone())
         .text_size(px(13.))
         .text_color(theme.colors.fg)
-}
-
-pub(super) fn preview_block(markdown: &str) -> Option<MarkdownBlock> {
-    let tree = markdown_tree(markdown);
-    let reader = MarkdownReader::joined(markdown, &tree);
-    let mut blocks = Vec::new();
-    for node in tree.children().into_iter().flatten() {
-        if matches!(
-            node,
-            mdast::Node::Yaml(_) | mdast::Node::Toml(_) | mdast::Node::ThematicBreak(_)
-        ) {
-            continue;
-        }
-        reader.block(node, &mut blocks);
-        if !blocks.is_empty() {
-            break;
-        }
-    }
-    blocks.into_iter().next()
 }
 
 pub(super) fn wiki_preview_paragraph(markdown: &str) -> Option<MarkdownBlock> {
@@ -139,6 +214,14 @@ pub(super) fn icon_button(
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = cx.background_executor().now();
+        if self
+            .closing_form
+            .is_some_and(|exit| cx.reduce_motion() || slide_progress(exit.started, now) >= 1.)
+        {
+            self.closing_form = None;
+            self.creation_fields = Default::default();
+        }
         for slot in 0..if self.split { 2 } else { 1 } {
             self.sync_index_editor(slot, cx);
             self.sync_manuscript_editors(slot, window, cx);
@@ -148,6 +231,7 @@ impl Render for Workspace {
         let split_width = (width - 36.).max(1.);
         let minimum = 220_f32.min(split_width / 2.);
         let left_width = (split_width * self.split_fraction).clamp(minimum, split_width - minimum);
+        let divider_center = px(left_width + 18.);
         let settings_open = matches!(self.form, Some((_, Form::Settings)));
         column()
             .key_context("Twome")
@@ -209,7 +293,6 @@ impl Render for Workspace {
                                 .w(px(12.))
                                 .flex_shrink_0()
                                 .cursor(gpui::CursorStyle::ResizeLeftRight)
-                                .hover(|style| style.bg(colors.accent.opacity(0.25)))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(
@@ -255,22 +338,53 @@ impl Render for Workspace {
             .children(self.hover_preview(window, cx))
             .children(
                 self.form
+                    .or_else(|| self.closing_form.map(|exit| (exit.slot, exit.form)))
                     .filter(|(_, form)| {
                         !form.inline() && !form.wiki_inline() && *form != Form::RenameDocument
                     })
-                    .map(|(slot, form)| self.form_view(slot, form, window, cx)),
+                    .map(|(slot, form)| {
+                        if form == Form::PlaceDocument {
+                            self.pane_chooser(divider_center, cx)
+                        } else {
+                            self.form_view(slot, form, window, cx)
+                        }
+                    }),
             )
     }
 }
 
 impl Workspace {
+    pub(super) fn slide_from_toolbar(&self, panel: impl IntoElement, cx: &App) -> Div {
+        let now = cx.background_executor().now();
+        let closing = self.form.is_none();
+        let (progress, position) = if closing && let Some(exit) = self.closing_form {
+            let progress = slide_progress(exit.started, now);
+            (progress, exit.from * (1. - slide_easing(progress)))
+        } else {
+            let progress = if cx.reduce_motion() {
+                1.
+            } else {
+                slide_progress(self.form_opened_at, now)
+            };
+            (progress, slide_easing(progress))
+        };
+        column()
+            .w_full()
+            .items_center()
+            .overflow_hidden()
+            .child(ToolbarSlide {
+                position,
+                animating: progress < 1.,
+                closing,
+                panel: panel.into_any_element(),
+            })
+    }
+
     fn workspace_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
         if key == "escape" && !modifiers.modified() && self.form.is_some() {
-            if !matches!(self.form, Some((_, Form::CategoryDescription))) || self.flush_inline(cx) {
-                self.close_form(window, cx);
-            }
+            self.dismiss_popup(window, cx);
         } else if key == "escape" && !modifiers.modified() && self.close_wiki_block(self.active, cx)
         {
             self.focus_pane(self.active, window, cx);
@@ -301,7 +415,7 @@ impl Workspace {
         let slot = self.active;
         let home = self.panes[slot].page == Page::Home;
         row()
-            .h(px(46.))
+            .h(px(TOOLBAR_HEIGHT))
             .px_4()
             .gap_2()
             .flex_shrink_0()
@@ -351,7 +465,7 @@ impl Workspace {
                             .size(ControlSize::Sm)
                             .tooltip("Command panel (Ctrl+Space)")
                             .on_click(cx.listener(|view, _, window, cx| {
-                                view.open_command_panel(window, cx);
+                                view.toggle_command_panel(window, cx);
                             })),
                     ),
             )
@@ -532,6 +646,7 @@ impl Workspace {
         let colors = &cx.theme().colors;
         column()
             .id(("pane", slot))
+            .debug_selector(move || format!("pane-frame-{slot}"))
             .bg(colors.sunken)
             .rounded(px(5.))
             .overflow_hidden()
@@ -550,64 +665,94 @@ impl Workspace {
                     }
                 }),
             )
-            .child(
-                row()
-                    .h(px(36.))
-                    .px_2()
-                    .gap_2()
-                    .flex_shrink_0()
-                    .child(
-                        row().flex_1().min_w_0().children(
-                            [
-                                (false, IconName::ArrowLeft, "Back", &pane.history),
-                                (true, IconName::ArrowRight, "Forward", &pane.forward),
-                            ]
-                            .into_iter()
-                            .filter(|(_, _, _, pages)| !pages.is_empty())
-                            .map(|(forward, icon, label, _)| {
-                                icon_button(
-                                    ("history", slot * 2 + usize::from(forward)),
-                                    label,
-                                    icon,
-                                    cx,
-                                    move |view, window, cx| view.travel(slot, forward, window, cx),
-                                )
-                            }),
-                        ),
-                    )
-                    .child(self.pane_title(slot, vault, cx))
-                    .child(
-                        row()
-                            .flex_1()
-                            .min_w_0()
-                            .justify_end()
-                            .when(pane.document().is_some(), |bar| {
-                                bar.children(self.document_controls(slot, vault, cx))
-                            })
-                            .when(self.split, |bar| {
-                                bar.child(
-                                    IconButton::new(("close-pane", slot), IconName::X)
-                                        .size(ControlSize::Sm)
-                                        .tooltip("Close pane")
-                                        .on_click(cx.listener(move |view, _, window, cx| {
-                                            view.close_pane(slot, window, cx)
-                                        })),
-                                )
-                            }),
-                    ),
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(move |view, _, window, cx| {
+                    if view.form.is_none() {
+                        cx.stop_propagation();
+                        view.travel(slot, false, window, cx);
+                    }
+                }),
+            )
+            .on_mouse_down(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(move |view, _, window, cx| {
+                    if view.form.is_none() {
+                        cx.stop_propagation();
+                        view.travel(slot, true, window, cx);
+                    }
+                }),
             )
             .child(match &pane.page {
-                Page::Home => self.vault_home(slot, vault, pane_width, cx),
+                Page::Home => column()
+                    .min_h_0()
+                    .flex_1()
+                    .child(self.pane_header(slot, vault, cx))
+                    .child(self.vault_home(slot, vault, pane_width, cx))
+                    .into_any_element(),
                 Page::Wiki(folder) => self.wiki(slot, folder, None, vault, pane_width, cx),
                 Page::Document(path) => {
                     if let Some((folder, _)) = self.wiki_context(slot) {
                         self.wiki(slot, folder, Some(path), vault, pane_width, cx)
                     } else {
-                        self.document(slot, path, vault, cx)
+                        column()
+                            .min_h_0()
+                            .flex_1()
+                            .child(self.pane_header(slot, vault, cx))
+                            .child(self.document(slot, path, vault, cx))
+                            .into_any_element()
                     }
                 }
             })
             .into_any_element()
+    }
+
+    pub(super) fn pane_header(&self, slot: usize, vault: &Vault, cx: &Context<Self>) -> Div {
+        let pane = &self.panes[slot];
+        row()
+            .h(px(36.))
+            .px_2()
+            .gap_2()
+            .flex_shrink_0()
+            .child(
+                row().flex_1().min_w_0().children(
+                    [
+                        (false, IconName::ArrowLeft, "Back", &pane.history),
+                        (true, IconName::ArrowRight, "Forward", &pane.forward),
+                    ]
+                    .into_iter()
+                    .map(|(forward, icon, label, pages)| {
+                        icon_button(
+                            ("history", slot * 2 + usize::from(forward)),
+                            label,
+                            icon,
+                            cx,
+                            move |view, window, cx| view.travel(slot, forward, window, cx),
+                        )
+                        .disabled(pages.is_empty())
+                    }),
+                ),
+            )
+            .child(self.pane_title(slot, vault, cx))
+            .child(
+                row()
+                    .flex_1()
+                    .min_w_0()
+                    .justify_end()
+                    .when(pane.document().is_some(), |bar| {
+                        bar.children(self.document_controls(slot, vault, cx))
+                    })
+                    .when(self.split, |bar| {
+                        bar.child(
+                            IconButton::new(("close-pane", slot), IconName::X)
+                                .size(ControlSize::Sm)
+                                .tooltip("Close pane")
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.close_pane(slot, window, cx)
+                                })),
+                        )
+                    }),
+            )
     }
 
     fn pane_title(&self, slot: usize, vault: &Vault, cx: &Context<Self>) -> Div {
@@ -733,19 +878,31 @@ impl Workspace {
                                     .min_w_0()
                                     .truncate(),
                             )
-                            .child(row().flex_wrap().gap_1().children(categories.map(
-                                |(kind, _, label, form)| {
-                                    button(
-                                        label,
-                                        label,
-                                        kind_icon(kind),
+                            .child(
+                                row()
+                                    .flex_wrap()
+                                    .gap_1()
+                                    .child(button(
+                                        "browse-vault-files",
+                                        "Files",
+                                        IconName::FolderOpen,
                                         cx,
                                         move |view, window, cx| {
-                                            view.show_form(slot, form, window, cx)
+                                            view.show_form(slot, Form::Files, window, cx)
                                         },
-                                    )
-                                },
-                            ))),
+                                    ))
+                                    .children(categories.map(|(kind, _, label, form)| {
+                                        button(
+                                            label,
+                                            label,
+                                            kind_icon(kind),
+                                            cx,
+                                            move |view, window, cx| {
+                                                view.show_form(slot, form, window, cx)
+                                            },
+                                        )
+                                    })),
+                            ),
                     )
                     .when(!recent.is_empty(), |home| {
                         home.child(
@@ -916,7 +1073,7 @@ impl Workspace {
         path: &Path,
         group: &str,
         cx: &Context<Self>,
-    ) -> AnyElement {
+    ) -> gpui::Stateful<Div> {
         let entry = &self.vault.as_ref().unwrap().entries[path];
         let path = path.to_owned();
         let parent = path
@@ -939,10 +1096,9 @@ impl Workspace {
                 cx,
             )
         }))
-        .into_any_element()
     }
 
-    fn pick_row(
+    pub(super) fn pick_row(
         &self,
         id: String,
         title: String,
@@ -1052,6 +1208,75 @@ impl Workspace {
         )
     }
 
+    fn dismiss_popup(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let form = self.form;
+        match form {
+            Some((_, Form::CategoryDescription)) => {
+                if self.flush_inline(cx) {
+                    self.close_form(window, cx);
+                }
+            }
+            Some((slot, Form::NewFolder | Form::MoveFiles)) => {
+                self.cancel_file_form(slot, window, cx)
+            }
+            Some((slot, Form::RelinkChapter(_) | Form::AssignOutlineRow(_))) => {
+                self.show_form(slot, Form::Contents, window, cx)
+            }
+            _ => self.close_form(window, cx),
+        }
+    }
+
+    fn pane_chooser(&self, divider_center: gpui::Pixels, cx: &Context<Self>) -> AnyElement {
+        let width = px(104.);
+        div()
+            .absolute()
+            .inset_0()
+            .when(self.form.is_some(), |layer| {
+                layer.child(toolbar_panel_overlay())
+            })
+            .child(
+                div()
+                    .absolute()
+                    .top(px(TOOLBAR_HEIGHT))
+                    .left(divider_center - width / 2.)
+                    .w(width)
+                    .child(
+                        self.slide_from_toolbar(
+                            toolbar_panel(cx)
+                                .id("pane-chooser")
+                                .role(gpui::Role::Dialog)
+                                .aria_label("Open in pane")
+                                .debug_selector(|| "pane-chooser".into())
+                                .child(
+                                    row().justify_center().gap_2().py_2().children(
+                                        [
+                                            ("Open in left pane", IconName::PanelLeft),
+                                            ("Open in right pane", IconName::PanelRight),
+                                        ]
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(
+                                            |(target, (label, glyph))| {
+                                                icon_button(
+                                                    ("place-document", target),
+                                                    label,
+                                                    glyph,
+                                                    cx,
+                                                    move |view, window, cx| {
+                                                        view.place_document(target, window, cx)
+                                                    },
+                                                )
+                                            },
+                                        ),
+                                    ),
+                                ),
+                            cx,
+                        ),
+                    ),
+            )
+            .into_any_element()
+    }
+
     fn form_view(
         &self,
         slot: usize,
@@ -1063,9 +1288,17 @@ impl Workspace {
             return self.command_panel_view(slot, window, cx).into_any_element();
         }
         let colors = &cx.theme().colors;
+        let creation = form.creation();
+        let docked = form == Form::Settings || creation;
         let title = match form {
             Form::Folder => "Open a vault".to_owned(),
             Form::NewVault => "Create a vault".to_owned(),
+            Form::Files => "Files".to_owned(),
+            Form::NewFolder => "New folder".to_owned(),
+            Form::MoveFiles => "Move to folder".to_owned(),
+            Form::DuplicateManuscript => "Duplicate manuscript with chapters".to_owned(),
+            Form::RelinkChapter(_) => "Replace missing chapter link".to_owned(),
+            Form::AssignOutlineRow(_) => "Assign outline row".to_owned(),
             Form::New(kind) => format!("Create {}", kind.label().to_lowercase()),
             Form::NewWiki => "Create wiki".to_owned(),
             Form::NewCategory => "Create category".to_owned(),
@@ -1075,15 +1308,20 @@ impl Workspace {
             Form::Attach(_) => "Attach a document".to_owned(),
             Form::InsertLink => "Insert a link".to_owned(),
             Form::Settings => "Settings".to_owned(),
-            Form::PlaceDocument => "Open in pane".to_owned(),
             Form::ChapterBreak => "Chapter break".to_owned(),
             Form::OutlineDelete(_) => "Remove outline section?".to_owned(),
             Form::ConvertExport => "Convert exported manuscript".to_owned(),
             _ => unreachable!("outline fields render in their rows"),
         };
-        let picker = matches!(form, Form::Attach(_) | Form::InsertLink | Form::LinkOutline);
+        let picker = matches!(
+            form,
+            Form::Attach(_) | Form::InsertLink | Form::LinkOutline | Form::RelinkChapter(_)
+        );
         let settings = form == Form::Settings;
-        let choice = matches!(form, Form::PlaceDocument | Form::ChapterBreak);
+        let choice = matches!(
+            form,
+            Form::ChapterBreak | Form::Files | Form::AssignOutlineRow(_)
+        );
         let body = column().px_5().py_4().gap_3();
         let body = match form {
             Form::Settings => body.child(self.settings_view(
@@ -1091,22 +1329,14 @@ impl Workspace {
                 cx,
             )),
             Form::Contents => body.child(self.chapter_contents(slot, cx)),
+            Form::Files => body.child(self.file_browser(slot, cx)),
+            Form::AssignOutlineRow(chapter) => body.child(self.outline_row_choices(slot, chapter, cx)),
+            Form::MoveFiles => body.child(Input::new(&self.form_input)).child(self.folder_choices(cx)),
             Form::ConvertExport => body.child(div().text_color(colors.fg_muted).child(
                 "Replace the compiled export with links to the original chapters. The numbered export files stay on disk.",
             )),
             Form::OutlineDelete(_) => body.child(div().text_color(colors.fg_muted).child(
                 "This removes the section, its notes, and its subsections from the outline. Linked document files stay in the vault.",
-            )),
-            Form::PlaceDocument => body.child(row().gap_2().children(
-                ["Left", "Right"].into_iter().enumerate().map(|(target, label)| {
-                    div().flex_1().child(
-                        Button::new(("place-document", target), label)
-                            .full_width()
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.place_document(target, window, cx)
-                            })),
-                    )
-                }),
             )),
             Form::ChapterBreak => {
                 let next = self.next_manuscript_chapter(slot);
@@ -1125,9 +1355,24 @@ impl Workspace {
                     }),
                 ))
             }
+            Form::New(_) | Form::NewChapter | Form::NewWiki | Form::NewCategory => {
+                let initial_label = match form {
+                    Form::New(Kind::Manuscript) => "Outline (optional)",
+                    Form::New(Kind::Outline) => "Starting sections (optional)",
+                    Form::NewWiki | Form::NewCategory => "Description (optional)",
+                    _ => "Starting text (optional)",
+                };
+                body.child(column().gap_1().child("Name").child(Input::new(&self.form_input)))
+                    .children(self.creation_fields.destination.as_ref().map(|field| {
+                        column().gap_1().child("Folder inside the vault").child(Input::new(field))
+                    }))
+                    .children(self.creation_fields.initial.as_ref().map(|field| {
+                        column().gap_1().child(initial_label).child(Input::new(field))
+                    }))
+            }
             _ => body
                 .when(form == Form::LinkOutline, |body| body.child(
-                    div().text_color(colors.fg_muted).child("Existing chapters will be added to the outline. The outline sets the reading order.")
+                    div().text_color(colors.fg_muted).child("Chapters with matching outline rows will be associated with those rows.")
                 ))
                 .child(Input::new(&self.form_input))
                 .when(picker, |body| body.child(self.picker_results(slot, form, cx))),
@@ -1136,122 +1381,158 @@ impl Workspace {
             .absolute()
             .inset_0()
             .flex()
-            .items_center()
             .justify_center()
             .px_5()
-            .bg(gpui::black().opacity(0.55))
-            .occlude()
-            .child(
-                column()
-                    .w_full()
-                    .max_w(px(match form {
-                        Form::PlaceDocument => 270.,
-                        Form::ChapterBreak => 310.,
-                        _ if picker => 550.,
-                        _ => 460.,
-                    }))
-                    .bg(colors.overlay)
-                    .rounded(px(5.))
-                    .shadow_lg()
-                    .child(
-                        row()
-                            .px_5()
-                            .py_3()
-                            .justify_between()
-                            .border_b_1()
-                            .border_color(colors.border)
-                            .child(
-                                div()
-                                    .text_size(px(16.))
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(title),
-                            )
-                            .child(
-                                row()
-                                    .gap_2()
-                                    .when(settings, |actions| {
-                                        actions.child(button(
-                                            "config-file",
-                                            "Show config",
-                                            IconName::FolderOpen,
-                                            cx,
-                                            |view, _, cx| {
-                                                cx.reveal_path(&view.config_dir.join("config.toml"))
-                                            },
-                                        ))
-                                    })
-                                    .child(
-                                        IconButton::new("close-popup", IconName::X)
-                                            .size(ControlSize::Sm)
-                                            .tooltip("Close")
-                                            .on_click(cx.listener(|view, _, window, cx| {
-                                                view.close_form(window, cx)
-                                            })),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        body.children(
-                            self.form_error.as_ref().map(|message| {
-                                div().text_color(colors.danger).child(message.clone())
-                            }),
+            .when_else(
+                docked,
+                |layer| {
+                    layer
+                        .items_start()
+                        .pt(px(TOOLBAR_HEIGHT))
+                        .when(self.form.is_some(), |layer| {
+                            layer.child(toolbar_panel_overlay().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, window, cx| {
+                                    window.prevent_default();
+                                    cx.stop_propagation();
+                                    view.dismiss_popup(window, cx);
+                                }),
+                            ))
+                        })
+                },
+                |layer| {
+                    layer
+                        .items_center()
+                        .bg(gpui::black().opacity(0.55))
+                        .occlude()
+                },
+            )
+            .child({
+                let panel = if docked {
+                    toolbar_panel(cx).occlude()
+                } else {
+                    column().bg(colors.overlay).rounded(px(5.)).shadow_lg()
+                }
+                .w_full()
+                .max_w(px(match form {
+                    Form::Settings => 530.,
+                    Form::ChapterBreak => 310.,
+                    Form::Files => 690.,
+                    _ if picker => 550.,
+                    _ => 460.,
+                }))
+                .child(
+                    row()
+                        .px_5()
+                        .py_3()
+                        .justify_between()
+                        .when(!docked, |header| {
+                            header.border_b_1().border_color(colors.border)
+                        })
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(title),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .when(settings, |actions| {
+                                    actions.child(button(
+                                        "config-file",
+                                        "Show config",
+                                        IconName::FolderOpen,
+                                        cx,
+                                        |view, _, cx| {
+                                            cx.reveal_path(&view.config_dir.join("config.toml"))
+                                        },
+                                    ))
+                                })
+                                .child(
+                                    IconButton::new("close-popup", IconName::X)
+                                        .size(ControlSize::Sm)
+                                        .tooltip("Close")
+                                        .on_click(cx.listener(|view, _, window, cx| {
+                                            view.dismiss_popup(window, cx)
+                                        })),
+                                ),
                         ),
-                    )
-                    .when(
-                        !settings && !picker && !choice && form != Form::Contents,
-                        |popup| {
-                            popup.child(
-                                row()
-                                    .justify_end()
-                                    .gap_2()
-                                    .px_5()
-                                    .py_3()
-                                    .border_t_1()
-                                    .border_color(colors.border)
-                                    .when(form == Form::Folder, |actions| {
-                                        actions.child(icon_button(
-                                            "browse-popup",
-                                            "Browse",
-                                            IconName::FolderOpen,
-                                            cx,
-                                            |view, window, cx| view.browse(window, cx),
-                                        ))
-                                    })
-                                    .child(
+                )
+                .child(
+                    body.children(
+                        self.form_error
+                            .as_ref()
+                            .map(|message| div().text_color(colors.danger).child(message.clone())),
+                    ),
+                )
+                .when(
+                    !settings && !picker && !choice && form != Form::Contents,
+                    |popup| {
+                        popup.child(
+                            row()
+                                .justify_end()
+                                .gap_2()
+                                .px_5()
+                                .py_3()
+                                .when(!creation, |footer| {
+                                    footer.border_t_1().border_color(colors.border)
+                                })
+                                .when(form == Form::Folder, |actions| {
+                                    actions.child(icon_button(
+                                        "browse-popup",
+                                        "Browse",
+                                        IconName::FolderOpen,
+                                        cx,
+                                        |view, window, cx| view.browse(window, cx),
+                                    ))
+                                })
+                                .when(!creation, |footer| {
+                                    footer.child(
                                         Button::new("cancel-popup", "Cancel")
                                             .size(ControlSize::Sm)
                                             .on_click(cx.listener(|view, _, window, cx| {
-                                                view.close_form(window, cx)
+                                                view.dismiss_popup(window, cx)
                                             })),
                                     )
-                                    .child(
-                                        Button::new(
-                                            "submit-popup",
-                                            match form {
-                                                Form::Folder => "Open",
-                                                Form::ConvertExport => "Convert",
-                                                Form::OutlineDelete(_) => "Remove",
-                                                _ => "Create",
-                                            },
-                                        )
-                                        .primary()
-                                        .size(ControlSize::Sm)
-                                        .on_click(
-                                            cx.listener(|view, _, window, cx| {
-                                                view.submit_form(window, cx)
-                                            }),
-                                        ),
-                                    ),
-                            )
-                        },
-                    ),
-            )
+                                })
+                                .child(
+                                    Button::new(
+                                        "submit-popup",
+                                        match form {
+                                            Form::Folder => "Open",
+                                            Form::ConvertExport => "Convert",
+                                            Form::MoveFiles => "Move",
+                                            Form::DuplicateManuscript => "Duplicate",
+                                            Form::OutlineDelete(_) => "Remove",
+                                            _ => "Create",
+                                        },
+                                    )
+                                    .primary()
+                                    .size(ControlSize::Sm)
+                                    .on_click(cx.listener(
+                                        |view, _, window, cx| view.submit_form(window, cx),
+                                    )),
+                                ),
+                        )
+                    },
+                );
+                if docked {
+                    self.slide_from_toolbar(panel, cx)
+                } else {
+                    panel
+                }
+            })
             .into_any_element()
     }
 
     fn chapter_contents(&self, slot: usize, cx: &Context<Self>) -> impl IntoElement {
         let vault = self.vault.as_ref().unwrap();
-        let chapters = vault.chapters(self.panes[slot].document().unwrap());
+        let book = self.panes[slot].document().unwrap();
+        let chapters = vault.chapters(book);
+        let editable = !vault.is_export(book);
+        let has_outline = editable && vault.outline(book).is_some();
+        let count = chapters.len();
         let colors = &cx.theme().colors;
         column()
             .id("chapter-contents-list")
@@ -1262,7 +1543,7 @@ impl Workspace {
             })
             .children(chapters.into_iter().enumerate().map(|(index, chapter)| {
                 let label = format!("{}. {}", index + 1, chapter.title);
-                match chapter.path {
+                let item = match chapter.path {
                     Some(path) => {
                         let text = self.panes[slot]
                             .editors
@@ -1288,14 +1569,124 @@ impl Workspace {
                         }))
                         .into_any_element()
                     }
-                    None => div()
-                        .px_2()
-                        .py_1()
-                        .text_color(colors.fg_muted)
-                        .child(format!("{label} (missing file)"))
+                    None => self
+                        .pick_row(
+                            format!("contents-missing-{index}"),
+                            label,
+                            IconName::Link,
+                            Some("Missing file · Replace link".to_owned()),
+                            cx,
+                        )
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.show_form(slot, Form::RelinkChapter(index), window, cx);
+                        }))
                         .into_any_element(),
-                }
+                };
+                row()
+                    .gap_1()
+                    .child(div().min_w_0().flex_1().child(item))
+                    .when(has_outline, |row| {
+                        row.child(
+                            IconButton::new(("assign-outline-row", index), IconName::Link)
+                                .size(ControlSize::Sm)
+                                .tooltip("Assign outline row")
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.show_form(slot, Form::AssignOutlineRow(index), window, cx);
+                                })),
+                        )
+                    })
+                    .when(editable && count > 1, |row| {
+                        row.child(
+                            IconButton::new(("chapter-up", index), IconName::ArrowUp)
+                                .size(ControlSize::Sm)
+                                .tooltip("Move chapter up")
+                                .disabled(index == 0)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.reorder_chapter(
+                                        slot,
+                                        index,
+                                        index.saturating_sub(1),
+                                        window,
+                                        cx,
+                                    );
+                                })),
+                        )
+                        .child(
+                            IconButton::new(("chapter-down", index), IconName::ArrowDown)
+                                .size(ControlSize::Sm)
+                                .tooltip("Move chapter down")
+                                .disabled(index + 1 == count)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.reorder_chapter(slot, index, index + 1, window, cx);
+                                })),
+                        )
+                    })
             }))
+    }
+
+    fn outline_row_choices(
+        &self,
+        slot: usize,
+        chapter: usize,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let vault = self.vault.as_ref().unwrap();
+        let rows = self.panes[slot]
+            .document()
+            .and_then(|book| vault.outline(book))
+            .map(|path| {
+                let outline = crate::outline::Outline::read(vault, &path);
+                let source = &vault.entries[&path].text;
+                outline
+                    .numbering()
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, number)| {
+                        let mut title = outline.title(index, source);
+                        if title.is_empty()
+                            && let Some(path) = outline.rows[index].chapters.first()
+                        {
+                            title = vault.entries[path].title.clone();
+                        }
+                        (Some(index), format!("{number}. {title}"))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        column()
+            .id("assign-outline-rows")
+            .max_h(px(320.))
+            .overflow_y_scroll()
+            .children(
+                std::iter::once((None, "Clear outline row".to_owned()))
+                    .chain(rows)
+                    .map(|(index, title)| {
+                        self.pick_row(
+                            format!("assign-row/{index:?}"),
+                            title,
+                            IconName::List,
+                            None,
+                            cx,
+                        )
+                        .on_click(cx.listener(
+                            move |view, _, window, cx| {
+                                if !view.flush(cx) {
+                                    return;
+                                }
+                                let book = view.panes[slot].document().unwrap().to_owned();
+                                match view
+                                    .vault
+                                    .as_mut()
+                                    .unwrap()
+                                    .assign_outline_row(&book, chapter, index)
+                                {
+                                    Ok(()) => view.show_form(slot, Form::Contents, window, cx),
+                                    Err(error) => view.set_status(error, cx),
+                                }
+                            },
+                        ))
+                    }),
+            )
     }
 
     fn picker_results(&self, slot: usize, form: Form, cx: &Context<Self>) -> impl IntoElement {
@@ -1379,13 +1770,40 @@ impl Workspace {
                             .child(Preference::Font.label())
                             .child(
                                 div().w(px(224.)).min_w_0().child(
-                                    FontPicker::new("writing-font", &self.form_input)
-                                        .selected(self.appearance.typography.writing_font.clone())
-                                        .on_change(cx.listener(
-                                            |view, font: &SharedString, _, cx| {
-                                                view.save_preference(Preference::Font, font, cx);
-                                            },
-                                        )),
+                                    column()
+                                        .gap_2()
+                                        .child(
+                                            Combobox::new(
+                                                "writing-font",
+                                                &self.form_input,
+                                                self.font_choices.iter().cloned(),
+                                            )
+                                            .selected(
+                                                self.appearance.typography.writing_font.clone(),
+                                            )
+                                            .on_change(cx.listener(
+                                                |view, font: &SharedString, _, cx| {
+                                                    view.save_preference(
+                                                        Preference::Font,
+                                                        font,
+                                                        cx,
+                                                    );
+                                                },
+                                            )),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(
+                                                    self.appearance.typography.writing_font.clone(),
+                                                )
+                                                .text_size(cx.theme().text_size(TextSize::Lg))
+                                                .text_color(colors.fg_muted)
+                                                .child(ely_core::i18n::text(
+                                                    cx,
+                                                    "theme.size.sample",
+                                                    &[],
+                                                )),
+                                        ),
                                 ),
                             ),
                     )

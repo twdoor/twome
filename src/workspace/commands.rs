@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use ely_core::{
-    buttons::{Button, ButtonVariant, IconButton},
+    buttons::{ButtonVariant, IconButton},
     forms::Input,
     primitives::{FocusScope, IconName, Tooltip},
     theme::{ActiveTheme, ControlSize},
@@ -14,7 +14,7 @@ use gpui::{
 use super::{
     Form, Workspace,
     search::match_rank,
-    view::{column, icon, kind_icon, row},
+    view::{TOOLBAR_HEIGHT, column, icon, kind_icon, row, toolbar_panel, toolbar_panel_overlay},
 };
 use crate::vault::Kind;
 
@@ -52,6 +52,10 @@ enum Target {
     SwapPanes,
     History { forward: bool },
     Rename,
+    NewFolder,
+    MoveDocument,
+    ApplyOutlineOrder,
+    ImportOutlineChapters,
 }
 
 struct CommandRow {
@@ -63,8 +67,10 @@ struct CommandRow {
 }
 
 impl Workspace {
-    pub(super) fn open_command_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.form, Some((_, Form::Commands))) {
+    pub(super) fn toggle_command_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.form, Some((_, Form::Commands))) {
+            self.close_form(window, cx);
+        } else {
             self.show_form(self.active, Form::Commands, window, cx);
         }
     }
@@ -130,6 +136,12 @@ impl Workspace {
         if let Some(vault) = &self.vault {
             add("Save changes", IconName::Save, Target::Save);
             add(
+                "Browse files",
+                IconName::FolderOpen,
+                Target::Form(Form::Files),
+            );
+
+            add(
                 "Refresh vault from disk",
                 IconName::RotateCw,
                 Target::Refresh,
@@ -171,6 +183,7 @@ impl Workspace {
                 add(label, kind_icon(kind), Target::Form(Form::New(kind)));
             }
             add("New wiki", IconName::Globe, Target::Form(Form::NewWiki));
+            add("New folder", IconName::FolderPlus, Target::NewFolder);
             if self.wiki_context(slot).is_some() {
                 add(
                     "New wiki category",
@@ -187,6 +200,13 @@ impl Workspace {
             }
             if let Some(path) = pane.document() {
                 add("Rename document", IconName::Pencil, Target::Rename);
+                if !vault.is_export(path) {
+                    add(
+                        "Move file to folder",
+                        IconName::Folder,
+                        Target::MoveDocument,
+                    );
+                }
                 match vault.entries[path].kind {
                     Kind::Manuscript => {
                         add(
@@ -205,6 +225,23 @@ impl Workspace {
                             Target::Form(Form::Attach(None)),
                         );
                         if !vault.is_export(path) {
+                            add(
+                                "Duplicate manuscript with chapters",
+                                IconName::FilePlus,
+                                Target::Form(Form::DuplicateManuscript),
+                            );
+                            if vault.outline(path).is_some() {
+                                add(
+                                    "Apply outline order",
+                                    IconName::List,
+                                    Target::ApplyOutlineOrder,
+                                );
+                                add(
+                                    "Import chapters from outline",
+                                    IconName::List,
+                                    Target::ImportOutlineChapters,
+                                );
+                            }
                             add(
                                 "Link outline",
                                 IconName::List,
@@ -316,6 +353,14 @@ impl Workspace {
             Target::ToggleSplit => self.toggle_split(window, cx),
             Target::SwapPanes => self.swap_panes(window, cx),
             Target::History { forward } => self.travel(slot, forward, window, cx),
+            Target::NewFolder => self.show_new_vault_folder(slot, false, window, cx),
+            Target::MoveDocument => self.move_current_document(slot, window, cx),
+            Target::ApplyOutlineOrder => {
+                self.update_manuscript_from_outline(slot, false, window, cx)
+            }
+            Target::ImportOutlineChapters => {
+                self.update_manuscript_from_outline(slot, true, window, cx)
+            }
             Target::Rename => {
                 if let Some(path) = self.panes[slot].document().map(ToOwned::to_owned) {
                     let title = self.vault.as_ref().unwrap().entries[&path].title.clone();
@@ -352,20 +397,12 @@ impl Workspace {
             .selected
             .min(results.len().saturating_sub(1));
         let has_files = self.vault.is_some() && !commands_only;
-        let modifier = if cx.platform_info().is_mac() {
-            "⌘"
-        } else {
-            "Ctrl"
-        };
         let viewport = f32::from(window.viewport_size().height);
 
         let header = row()
             .px_3()
             .py_2()
             .gap_2()
-            .border_b_1()
-            .border_color(colors.border)
-            .child(icon(IconName::Search, colors.fg_muted))
             .child(div().flex_1().min_w_0().child(Input::new(&self.form_input)))
             .when(self.vault.is_some(), |bar| {
                 bar.child(
@@ -373,14 +410,14 @@ impl Workspace {
                         .id("command-filter")
                         .debug_selector(|| "command-filter".into())
                         .child(
-                            Button::new("commands-only", "Commands")
+                            IconButton::new("commands-only", IconName::Terminal)
                                 .size(ControlSize::Sm)
                                 .variant(if commands_only {
                                     ButtonVariant::Subtle
                                 } else {
                                     ButtonVariant::Ghost
                                 })
-                                .name(if commands_only {
+                                .tooltip(if commands_only {
                                     "Show files and commands"
                                 } else {
                                     "Show commands only"
@@ -419,47 +456,28 @@ impl Workspace {
                     self.command_row(slot, index, selected == index, result, cx)
                 }));
 
-        let shortcuts = row()
-            .px_3()
-            .py_2()
-            .gap_x_4()
-            .gap_y_1()
-            .border_t_1()
-            .border_color(colors.border)
-            .flex_wrap()
-            .text_size(px(11.))
-            .text_color(colors.fg_muted)
-            .child("↑ ↓ Select")
-            .child("Enter Open or run")
-            .when(has_files, |bar| {
-                bar.child(format!("{modifier}+Enter or {modifier}-click Open beside"))
-            })
-            .child("Esc Close");
-
         div()
             .absolute()
             .inset_0()
             .flex()
             .justify_center()
             .items_start()
-            .pt(px((viewport * 0.12).min(96.)))
+            .pt(px(TOOLBAR_HEIGHT))
             .px_4()
-            .child(
-                div()
-                    .id("command-panel-scrim")
-                    .absolute()
-                    .inset_0()
-                    .bg(colors.backdrop)
-                    .occlude()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|view, _, window, cx| {
-                            window.prevent_default();
-                            cx.stop_propagation();
-                            view.close_form(window, cx);
-                        }),
-                    ),
-            )
+            .when(self.form.is_some(), |layer| {
+                layer.child(
+                    toolbar_panel_overlay()
+                        .id("command-panel-overlay")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _, window, cx| {
+                                window.prevent_default();
+                                cx.stop_propagation();
+                                view.close_form(window, cx);
+                            }),
+                        ),
+                )
+            })
             .child(
                 FocusScope::new(&self.command_panel.focus)
                     .trap()
@@ -467,20 +485,18 @@ impl Workspace {
                     .w_full()
                     .max_w(px(620.))
                     .child(
-                        column()
-                            .id("command-panel")
-                            .debug_selector(|| "command-panel".into())
-                            .role(Role::Dialog)
-                            .aria_label("Command panel")
-                            .occlude()
-                            .bg(colors.overlay)
-                            .border_1()
-                            .border_color(colors.border)
-                            .rounded(px(9.))
-                            .shadow_lg()
-                            .child(header)
-                            .child(list)
-                            .child(shortcuts),
+                        self.slide_from_toolbar(
+                            toolbar_panel(cx)
+                                .w_full()
+                                .id("command-panel")
+                                .debug_selector(|| "command-panel".into())
+                                .role(Role::Dialog)
+                                .aria_label("Command panel")
+                                .occlude()
+                                .child(header)
+                                .child(list),
+                            cx,
+                        ),
                     ),
             )
     }

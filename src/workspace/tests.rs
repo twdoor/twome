@@ -15,6 +15,8 @@ fn settings_color_picker_floats_over_palette(cx: &mut TestAppContext) {
         })
         .unwrap();
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    cx.dispatcher.advance_clock(Duration::from_millis(120));
+    app.update(|window, cx| window.simulate_next_frame(cx));
     let swatch = app.debug_bounds("settings-swatch-Background").unwrap();
     let next_row = app.debug_bounds("settings-color-Pane background").unwrap();
     app.simulate_click(swatch.center(), gpui::Modifiers::default());
@@ -47,6 +49,10 @@ fn settings_color_picker_floats_over_palette(cx: &mut TestAppContext) {
             assert_eq!(view.form, Some((0, Form::Settings)))
         })
         .unwrap();
+    app.simulate_click(gpui::point(px(30.), px(400.)), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| assert!(view.form.is_none()))
+        .unwrap();
 }
 
 #[gpui::test]
@@ -56,7 +62,7 @@ fn vault_home_browses_one_category_in_a_grid(cx: &mut TestAppContext) {
     let mut vault = Vault::open(directory.path()).unwrap();
     vault.create(Kind::Manuscript, "First").unwrap();
     vault.create(Kind::Manuscript, "Second").unwrap();
-    let wiki = vault.create_wiki("World").unwrap();
+    let wiki = vault.create_wiki("World", "").unwrap();
 
     cx.update(ely_core::init_for_tests);
     let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
@@ -283,6 +289,8 @@ fn manuscript_chapter_break_uses_outline_rows_instead_of_their_attachments(
     vault.save(&plan, source.into()).unwrap();
     vault.save(&draft, "before after".into()).unwrap();
     vault.attach(&book, &plan).unwrap();
+    vault.import_outline_chapters(&book).unwrap();
+    let source = vault.entries[&plan].text.clone();
 
     cx.update(ely_core::init_for_tests);
     let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
@@ -321,9 +329,15 @@ fn manuscript_chapter_break_uses_outline_rows_instead_of_their_attachments(
     );
     cx.simulate_keystrokes(handle.into(), "ctrl-shift-z");
     assert!(
-        fs::read_to_string(vault_dir.path().join(&plan))
+        !Vault::open(vault_dir.path())
             .unwrap()
-            .contains("- Later\n")
+            .chapters(&book)
+            .iter()
+            .any(|chapter| chapter.path.as_ref() == Some(&later))
+    );
+    assert_eq!(
+        fs::read_to_string(vault_dir.path().join(&plan)).unwrap(),
+        source
     );
     cx.simulate_keystrokes(handle.into(), "ctrl-z");
     handle
@@ -371,16 +385,10 @@ fn manuscript_chapter_break_uses_outline_rows_instead_of_their_attachments(
     let outline = Outline::read(&saved, &plan);
     let new = PathBuf::from("Texts/Chapter 2.md");
     let row = outline.chapter_row(&draft).unwrap();
-    let new_row = outline.chapter_row(&new).unwrap();
-    assert_eq!(new_row, row + 1);
     assert_eq!(outline.rows[row].chapters, [draft.clone(), duplicate]);
-    assert_eq!(outline.rows[new_row].chapters, std::slice::from_ref(&new));
-    assert_eq!(outline.rows[new_row].parent, outline.rows[row].parent);
-    assert_eq!(outline.chapter_row(&planned), Some(new_row + 1));
-    assert_eq!(
-        outline.rows[new_row + 1].chapters,
-        std::slice::from_ref(&planned)
-    );
+    assert!(outline.chapter_row(&new).is_none());
+    assert!(outline.chapter_row(&planned).is_none());
+    assert_eq!(saved.entries[&plan].text, source);
     assert_eq!(
         saved.next_chapter(&book, &later).unwrap().title(),
         "Across arcs"
@@ -391,10 +399,7 @@ fn manuscript_chapter_break_uses_outline_rows_instead_of_their_attachments(
     let restored = Vault::open(vault_dir.path()).unwrap();
     assert!(!restored.entries.contains_key(&new));
     assert_eq!(restored.entries[&draft].text, "before after");
-    assert_eq!(
-        Outline::read(&restored, &plan).chapter_row(&planned),
-        Some(new_row)
-    );
+    assert_eq!(restored.entries[&plan].text, source);
     cx.simulate_keystrokes(handle.into(), "enter enter enter right");
     fs::write(vault_dir.path().join(&new), "Edited elsewhere").unwrap();
     cx.simulate_keystrokes(handle.into(), "backspace");
@@ -406,12 +411,9 @@ fn manuscript_chapter_break_uses_outline_rows_instead_of_their_attachments(
     handle
         .update(cx, |view, window, cx| {
             view.refresh(window, cx);
-            view.toggle_split(window, cx);
-            view.open_document(1, plan.clone(), window, cx);
-            view.show_form(1, Form::OutlineTitle(new_row), window, cx);
+            view.show_document_rename(0, new.clone(), "Chapter 2", window, cx);
         })
         .unwrap();
-    cx.simulate_keystrokes(handle.into(), "shift-home");
     cx.simulate_input(handle.into(), "A better name");
     cx.simulate_keystrokes(handle.into(), "enter");
     let renamed = Vault::open(vault_dir.path()).unwrap();
@@ -543,15 +545,9 @@ fn adding_an_outline_keeps_drafts_and_renames_sync_across_views(cx: &mut TestApp
         .update(cx, |view, window, cx| {
             let vault = view.vault.as_ref().unwrap();
             assert_eq!(vault.outline(&book), Some(plan.clone()));
-            assert_eq!(
-                vault.outline_chapters(&plan),
-                [second.clone(), first.clone(), third.clone()]
-            );
-            assert!(
-                vault.entries[&plan]
-                    .text
-                    .contains("- Second [[Second]]\n  Keep this note.")
-            );
+            assert_eq!(vault.outline_chapters(&plan), std::slice::from_ref(&first));
+            assert!(vault.entries[&plan].text.contains("  Keep this note."));
+            assert_eq!(vault.chapters(&book)[0].path.as_ref(), Some(&first));
             view.toggle_split(window, cx);
             view.open_document(1, first.clone(), window, cx);
         })
@@ -570,7 +566,7 @@ fn adding_an_outline_keeps_drafts_and_renames_sync_across_views(cx: &mut TestApp
             assert_eq!(vault.entries[&first].title, "Crossing");
             assert!(vault.entries[&first].text.contains("Draft still open."));
             assert!(vault.entries[&plan].text.contains("- Crossing [[First]]"));
-            assert_eq!(vault.chapters(&book)[1].title, "Crossing");
+            assert_eq!(vault.chapters(&book)[0].title, "Crossing");
             view.show_document_rename(0, first.clone(), "Crossing", window, cx);
         })
         .unwrap();
@@ -610,6 +606,7 @@ fn manuscript_chapters_keep_their_edits_when_focus_and_panes_change(cx: &mut Tes
         vault.attach(&outline, chapter).unwrap();
     }
     vault.attach(&book, &outline).unwrap();
+    vault.import_outline_chapters(&book).unwrap();
 
     cx.update(ely_core::init_for_tests);
     let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
@@ -665,23 +662,12 @@ fn manuscript_chapters_keep_their_edits_when_focus_and_panes_change(cx: &mut Tes
         .unwrap();
     cx.simulate_input(handle.into(), " continues");
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    let marker = app.debug_bounds("chapter-marker-0-1").unwrap();
-    let resting_mark = app.debug_bounds("chapter-mark-0-1").unwrap();
-    assert_eq!(resting_mark.size.width, px(10.));
-    app.simulate_mouse_move(marker.center(), None, gpui::Modifiers::default());
-    let hovered_mark = app.debug_bounds("chapter-mark-0-1").unwrap();
-    assert_eq!(hovered_mark.size.width, px(20.));
-    assert_eq!(hovered_mark.left(), resting_mark.left());
-    assert!(hovered_mark.right() <= marker.right());
-    assert_eq!(
-        app.debug_bounds("chapter-mark-0-0").unwrap().size.width,
-        px(15.)
-    );
-    cx.dispatcher.advance_clock(Duration::from_millis(500));
-    cx.run_until_parked();
-    assert!(app.debug_bounds("chapter-preview-title").is_some());
-    assert!(app.debug_bounds("chapter-preview-excerpt").is_some());
-    app.simulate_click(marker.center(), gpui::Modifiers::default());
+    let edge = app.debug_bounds("manuscript-panel-edge-left-0").unwrap();
+    app.simulate_mouse_move(edge.center(), None, gpui::Modifiers::default());
+    cx.dispatcher.advance_clock(Duration::from_millis(120));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let chapter = app.debug_bounds("jump-to-manuscript-chapter-0-1").unwrap();
+    app.simulate_click(chapter.center(), gpui::Modifiers::default());
     handle
         .update(cx, |view, _, _| {
             assert_eq!(view.panes[0].editor().unwrap().path, second);
@@ -703,8 +689,10 @@ fn manuscript_chapters_keep_their_edits_when_focus_and_panes_change(cx: &mut Tes
     handle
         .update(cx, |view, _, cx| {
             let outline = view.panes[1].editor().unwrap().input.read(cx).text();
-            assert!(outline.contains("[[Third]]"));
+            assert!(!outline.contains("[[Third]]"));
             assert_eq!(view.panes[0].editors.len(), 3);
+            let vault = view.vault.as_ref().unwrap();
+            assert_eq!(vault.chapters(&book)[2].title, "Third");
         })
         .unwrap();
     assert_eq!(
@@ -899,7 +887,8 @@ fn live_markdown_hides_delimiters_outside_the_active_line(cx: &mut TestAppContex
         let source = "# Heading\nA **bold** word\nÉcrit";
         let last_line = source.find("Écrit").unwrap();
         let hidden = |selection| {
-            super::live::highlights(source, selection, cx)
+            super::live::EditorMarkdown::default()
+                .highlights(source, selection, true, cx)
                 .into_iter()
                 .filter(|(_, highlight)| highlight.color.a == 0.0)
                 .map(|(range, _)| &source[range])
@@ -931,7 +920,7 @@ fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
     let mut vault = Vault::open(directory.path()).unwrap();
     let draft = vault.create(Kind::Text, "Draft").unwrap();
     let target = vault.create(Kind::Text, "Target").unwrap();
-    let wiki = vault.create_wiki("World").unwrap();
+    let wiki = vault.create_wiki("World", "").unwrap();
     let label = "[A link]";
     vault.save(&draft, format!("{label}(Target.md)")).unwrap();
     cx.update(ely_core::init_for_tests);
@@ -1000,7 +989,14 @@ fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
         .unwrap();
     let sidebar = app.debug_bounds("wiki-sidebar").unwrap();
     let wiki_divider = app.debug_bounds("wiki-sidebar-divider").unwrap();
-    assert!(sidebar.left() >= wiki_divider.right());
+    let radius = app.update(|window, cx| {
+        use ely_core::theme::{ActiveTheme, Radius};
+        cx.theme().radius(Radius::Md).to_pixels(window.rem_size())
+    });
+    assert_eq!(wiki_divider.center().x, sidebar.left() + radius);
+    let pane = app.debug_bounds("pane-frame-1").unwrap();
+    assert_eq!(sidebar.top(), pane.top());
+    assert_eq!(sidebar.bottom(), pane.bottom());
     handle
         .update(cx, |view, window, cx| {
             view.swap_panes(window, cx);
@@ -1015,7 +1011,10 @@ fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
     );
     let sidebar = app.debug_bounds("wiki-sidebar").unwrap();
     let wiki_divider = app.debug_bounds("wiki-sidebar-divider").unwrap();
-    assert!(sidebar.right() <= wiki_divider.left());
+    assert_eq!(wiki_divider.center().x, sidebar.right() - radius);
+    let pane = app.debug_bounds("pane-frame-0").unwrap();
+    assert_eq!(sidebar.top(), pane.top());
+    assert_eq!(sidebar.bottom(), pane.bottom());
 }
 
 #[gpui::test]
@@ -1043,6 +1042,21 @@ fn command_panel_opens_files_and_preserves_pane_history(cx: &mut TestAppContext)
         .unwrap();
     cx.simulate_keystrokes(handle.into(), "ctrl-space");
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let toolbar_bottom = px(super::view::TOOLBAR_HEIGHT);
+    let clock = cx.dispatcher.clone();
+    let advance_frame = |app: &mut gpui::VisualTestContext, ms| {
+        clock.advance_clock(Duration::from_millis(ms));
+        app.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    let start = app.debug_bounds("command-panel").unwrap().top();
+    advance_frame(&mut app, 45);
+    let middle = app.debug_bounds("command-panel").unwrap().top();
+    assert!(start < middle && middle < toolbar_bottom);
+    advance_frame(&mut app, 75);
+    assert_eq!(
+        app.debug_bounds("command-panel").unwrap().top(),
+        toolbar_bottom
+    );
     let result = app.debug_bounds("command-file/Wiki/A place.md").unwrap();
     app.simulate_click(
         result.center(),
@@ -1062,16 +1076,30 @@ fn command_panel_opens_files_and_preserves_pane_history(cx: &mut TestAppContext)
     cx.simulate_keystrokes(handle.into(), "ctrl-space");
     cx.simulate_input(handle.into(), "a place");
     cx.simulate_keystrokes(handle.into(), "enter");
+    let pane = app.debug_bounds("pane-frame-0").unwrap();
+    for (direction, expected) in [
+        (gpui::NavigationDirection::Back, &draft),
+        (gpui::NavigationDirection::Forward, &wiki),
+        (gpui::NavigationDirection::Back, &draft),
+    ] {
+        app.simulate_event(gpui::MouseDownEvent {
+            position: pane.center(),
+            modifiers: gpui::Modifiers::default(),
+            button: gpui::MouseButton::Navigate(direction),
+            click_count: 1,
+            first_mouse: false,
+        });
+        handle
+            .update(cx, |view, _, _| {
+                assert!(view.form.is_none() && !view.split);
+                assert_eq!(view.panes[0].document(), Some(expected.as_path()));
+            })
+            .unwrap();
+    }
     handle
         .update(cx, |view, window, cx| {
-            assert!(view.form.is_none() && !view.split);
-            assert_eq!(view.panes[0].document(), Some(wiki.as_path()));
-            view.travel(0, false, window, cx);
-            assert_eq!(view.panes[0].document(), Some(draft.as_path()));
-            view.travel(0, true, window, cx);
-            assert_eq!(view.panes[0].document(), Some(wiki.as_path()));
-            view.travel(0, false, window, cx);
             view.toggle_split(window, cx);
+            view.split_fraction = 0.63;
             assert!(view.split);
             view.open_document(1, wiki.clone(), window, cx);
             assert_eq!(view.panes[0].document(), Some(draft.as_path()));
@@ -1086,6 +1114,16 @@ fn command_panel_opens_files_and_preserves_pane_history(cx: &mut TestAppContext)
             assert_eq!(view.form, Some((1, Form::PlaceDocument)))
         })
         .unwrap();
+    assert!(app.debug_bounds("pane-chooser").unwrap().top() < toolbar_bottom);
+    advance_frame(&mut app, 120);
+    assert_eq!(
+        app.debug_bounds("pane-chooser").unwrap().top(),
+        toolbar_bottom
+    );
+    assert_eq!(
+        app.debug_bounds("pane-chooser").unwrap().center().x,
+        app.debug_bounds("split-divider").unwrap().center().x,
+    );
     cx.simulate_keystrokes(handle.into(), "left");
     handle
         .update(cx, |view, window, cx| {
@@ -1107,6 +1145,7 @@ fn command_panel_opens_files_and_preserves_pane_history(cx: &mut TestAppContext)
         .unwrap();
     cx.simulate_keystrokes(handle.into(), "ctrl-space");
     cx.simulate_input(handle.into(), "a place");
+    advance_frame(&mut app, 120);
     let beside = app
         .debug_bounds("command-file/Wiki/A place.md/open-beside")
         .unwrap();
@@ -1136,6 +1175,11 @@ fn command_panel_filters_and_runs_commands_with_mouse_and_keyboard(cx: &mut Test
         )
     });
 
+    cx.simulate_keystrokes(handle.into(), "ctrl-space ctrl-space");
+    handle
+        .update(cx, |view, _, _| assert!(view.form.is_none()))
+        .unwrap();
+
     cx.simulate_keystrokes(handle.into(), "ctrl-space");
     cx.simulate_input(handle.into(), "> new");
     cx.simulate_keystrokes(handle.into(), "down down up enter");
@@ -1154,6 +1198,8 @@ fn command_panel_filters_and_runs_commands_with_mouse_and_keyboard(cx: &mut Test
         app.debug_bounds("command-file/Texts/New manuscript.md")
             .is_some()
     );
+    cx.dispatcher.advance_clock(Duration::from_millis(120));
+    app.update(|window, cx| window.simulate_next_frame(cx));
     let filter = app.debug_bounds("command-filter").unwrap();
     app.simulate_click(filter.center(), gpui::Modifiers::default());
     assert!(
@@ -1176,7 +1222,18 @@ fn command_panel_filters_and_runs_commands_with_mouse_and_keyboard(cx: &mut Test
             assert_eq!(view.form, Some((0, Form::Commands)))
         })
         .unwrap();
+    cx.dispatcher.advance_clock(Duration::from_millis(120));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let open = app.debug_bounds("command-panel").unwrap().top();
     cx.simulate_keystrokes(handle.into(), "escape");
+    handle
+        .update(cx, |view, _, _| assert!(view.form.is_none()))
+        .unwrap();
+    cx.dispatcher.advance_clock(Duration::from_millis(55));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    assert!(app.debug_bounds("command-panel").unwrap().top() < open);
+    cx.dispatcher.advance_clock(Duration::from_millis(65));
+    app.update(|window, cx| window.simulate_next_frame(cx));
     assert!(app.debug_bounds("command-panel").is_none());
 
     cx.simulate_keystrokes(handle.into(), "ctrl-space");
@@ -1466,8 +1523,8 @@ fn wiki_sidebar_fuzzy_matches_categories_titles_aliases_and_tags(cx: &mut TestAp
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(directory.path()).unwrap();
-    let root = vault.create_wiki("Sangea").unwrap();
-    let category = vault.create_wiki_category(&root, "Characters").unwrap();
+    let root = vault.create_wiki("Sangea", "").unwrap();
+    let category = vault.create_wiki_category(&root, "Characters", "").unwrap();
     let entry = vault
         .create_in(Kind::Wiki, &category, "Captain Mira")
         .unwrap();
@@ -1518,8 +1575,8 @@ fn wiki_category_defaults_and_infobox_stay_connected_to_markdown(cx: &mut TestAp
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(directory.path()).unwrap();
-    let root = vault.create_wiki("Sangea").unwrap();
-    let category = vault.create_wiki_category(&root, "Characters").unwrap();
+    let root = vault.create_wiki("Sangea", "").unwrap();
+    let category = vault.create_wiki_category(&root, "Characters", "").unwrap();
     let species = vault.create_in(Kind::Wiki, &root, "Demikin").unwrap();
     cx.update(ely_core::init_for_tests);
     let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
@@ -2015,4 +2072,312 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
             assert_eq!(view.panes[0].document(), Some(target.as_path()));
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn files_browser_moves_a_selection_and_preserves_the_open_editor(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let first = vault.create(Kind::Text, "Crossing").unwrap();
+    let second = vault.create(Kind::Text, "Harbour").unwrap();
+    vault.save(&first, "First draft".into()).unwrap();
+    vault.save(&second, "[[./Crossing.md]]".into()).unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, first.clone(), window, cx);
+            view.start_editor(0, first.clone(), Some(5), window, cx);
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), ">new folder");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    cx.simulate_input(handle.into(), "Sangu");
+    cx.simulate_keystrokes(handle.into(), "enter ctrl-space");
+    cx.simulate_input(handle.into(), ">browse files");
+    cx.simulate_keystrokes(handle.into(), "enter");
+
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    for selector in [
+        "folder/Texts",
+        "select/Texts/Crossing.md",
+        "select/Texts/Harbour.md",
+        "move-selected-files",
+    ] {
+        let bounds = app
+            .debug_bounds(selector)
+            .unwrap_or_else(|| panic!("Missing {selector}"));
+        app.simulate_click(bounds.center(), gpui::Modifiers::default());
+    }
+    drop(app);
+    cx.simulate_keystrokes(handle.into(), "ctrl-a");
+    cx.simulate_input(handle.into(), "Sangu");
+    cx.simulate_keystrokes(handle.into(), "enter escape");
+
+    let new = PathBuf::from("Sangu/Crossing.md");
+    handle
+        .update(cx, |view, _, cx| {
+            assert_eq!(view.panes[0].document(), Some(new.as_path()));
+            let editor = view.panes[0].editor().unwrap();
+            assert_eq!(editor.path, new);
+            assert_eq!(editor.input.read(cx).cursor(), 5);
+            assert!(view.form.is_none());
+        })
+        .unwrap();
+    cx.simulate_input(handle.into(), " revised");
+    cx.simulate_keystrokes(handle.into(), "ctrl-s");
+    let vault = Vault::open(directory.path()).unwrap();
+    assert_eq!(vault.entries[&new].text, "First revised draft");
+    assert_eq!(
+        vault.resolve(Path::new("Sangu/Harbour.md"), "./Crossing.md", true),
+        Some(new.clone())
+    );
+    let session = Session::load(config.path()).unwrap();
+    assert!(session.vaults[0].recent.contains(&new));
+    assert!(!session.vaults[0].recent.contains(&first));
+}
+
+#[gpui::test]
+fn manuscript_panel_opens_on_hover_and_reorders_chapters(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let book = vault.create(Kind::Manuscript, "Book").unwrap();
+    let first = vault.create(Kind::Text, "Crossing").unwrap();
+    let second = vault.create(Kind::Text, "Harbour").unwrap();
+    vault
+        .save(&first, "Long first chapter.\n\n".repeat(90))
+        .unwrap();
+    vault.attach(&book, &first).unwrap();
+    vault.attach(&book, &second).unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let (scroll, surface) = handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, book.clone(), window, cx);
+            (
+                view.panes[0].scroll.clone(),
+                view.manuscript_surfaces[0].clone(),
+            )
+        })
+        .unwrap();
+
+    let clock = cx.dispatcher.clone();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let advance_frame = |app: &mut gpui::VisualTestContext, ms| {
+        clock.advance_clock(Duration::from_millis(ms));
+        app.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    let modifiers = gpui::Modifiers::default();
+    assert!(app.debug_bounds("manuscript-panel-0").is_none());
+    let hover = app
+        .debug_bounds("manuscript-panel-edge-right-0")
+        .unwrap()
+        .center();
+    app.simulate_mouse_move(hover, None, modifiers);
+    let start = app.debug_bounds("manuscript-panel-0").unwrap();
+    advance_frame(&mut app, 20);
+    let _ = app.debug_bounds("manuscript-panel-0");
+    advance_frame(&mut app, 25);
+    let middle = app.debug_bounds("manuscript-panel-0").unwrap();
+    let renders = app.update(|_, cx| surface.read(cx).renders);
+    advance_frame(&mut app, 22);
+    let _ = app.debug_bounds("manuscript-panel-0");
+    assert_eq!(app.update(|_, cx| surface.read(cx).renders), renders);
+    advance_frame(&mut app, 53);
+    let end = app.debug_bounds("manuscript-panel-0").unwrap();
+    assert!(start.left() > middle.left() && middle.left() > end.left());
+    app.simulate_mouse_move(gpui::point(px(275.), px(140.)), None, modifiers);
+    advance_frame(&mut app, 45);
+    let closing = app.debug_bounds("manuscript-panel-0").unwrap();
+    assert!(closing.left() > end.left() && closing.left() < start.left());
+    advance_frame(&mut app, 75);
+    assert!(app.debug_bounds("manuscript-panel-0").is_none());
+    let left = app
+        .debug_bounds("manuscript-panel-edge-left-0")
+        .unwrap()
+        .center();
+    app.simulate_mouse_move(left, None, modifiers);
+    let left_start = app.debug_bounds("manuscript-panel-0").unwrap();
+    advance_frame(&mut app, 120);
+    let left_end = app.debug_bounds("manuscript-panel-0").unwrap();
+    assert!(left_start.left() < left_end.left());
+    assert!(left_end.right() < end.left());
+    assert!(app.debug_bounds("chapter-marker-0-0").is_none());
+    app.simulate_mouse_move(gpui::point(px(500.), left.y), None, modifiers);
+    advance_frame(&mut app, 120);
+    assert!(app.debug_bounds("manuscript-panel-0").is_none());
+    app.simulate_mouse_move(left, None, modifiers);
+    advance_frame(&mut app, 120);
+    app.simulate_mouse_move(hover, None, modifiers);
+    advance_frame(&mut app, 120);
+    assert_eq!(
+        app.debug_bounds("manuscript-panel-0").unwrap().left(),
+        end.left()
+    );
+    app.simulate_mouse_move(gpui::point(px(500.), px(140.)), None, modifiers);
+    advance_frame(&mut app, 120);
+    let writing = gpui::point(px(300.), px(300.));
+    app.simulate_mouse_move(writing, None, modifiers);
+    app.simulate_event(gpui::ScrollEvent {
+        position: writing,
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), -px(420.))),
+        ..Default::default()
+    });
+    let precise = scroll.offset().y;
+    assert!(precise < -px(100.));
+    app.simulate_event(gpui::ScrollEvent {
+        position: writing,
+        delta: gpui::ScrollDelta::Lines(gpui::point(0., -3.)),
+        ..Default::default()
+    });
+    assert_eq!(scroll.offset().y, precise);
+    advance_frame(&mut app, 60);
+    let easing = scroll.offset().y;
+    assert!(easing < precise);
+    advance_frame(&mut app, 70);
+    assert!(
+        scroll.offset().y < easing,
+        "precise={precise:?}, easing={easing:?}, final={:?}",
+        scroll.offset().y
+    );
+    app.simulate_mouse_move(hover, None, modifiers);
+    advance_frame(&mut app, 120);
+
+    let grip = app
+        .debug_bounds("manuscript-chapter-grip-0-1")
+        .unwrap()
+        .center();
+    let target = app
+        .debug_bounds("manuscript-panel-chapter-0-0")
+        .unwrap()
+        .center();
+    app.simulate_mouse_move(grip, None, modifiers);
+    app.simulate_event(gpui::MouseDownEvent {
+        position: grip,
+        modifiers,
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+        first_mouse: false,
+    });
+    app.simulate_mouse_move(target, gpui::MouseButton::Left, modifiers);
+    app.simulate_event(gpui::MouseUpEvent {
+        position: target,
+        modifiers,
+        button: gpui::MouseButton::Left,
+        click_count: 1,
+    });
+    let jump = app
+        .debug_bounds("jump-to-manuscript-chapter-0-1")
+        .unwrap()
+        .center();
+    app.simulate_click(jump, modifiers);
+
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.panes[0].editor().unwrap().path, first);
+        })
+        .unwrap();
+    let reopened = Vault::open(directory.path()).unwrap();
+    let chapters: Vec<_> = reopened
+        .chapters(&book)
+        .into_iter()
+        .map(|chapter| chapter.path.unwrap())
+        .collect();
+    assert_eq!(chapters, [second, first]);
+}
+
+#[gpui::test]
+fn creation_panels_use_folder_and_initial_content(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let outline = vault.create(Kind::Outline, "Plan").unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.show_form(0, Form::New(Kind::Text), window, cx)
+        })
+        .unwrap();
+    cx.simulate_input(handle.into(), "Discard this draft");
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    app.simulate_click(gpui::point(px(30.), px(400.)), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| assert!(view.form.is_none()))
+        .unwrap();
+    assert!(
+        !directory
+            .path()
+            .join("Texts/Discard this draft.md")
+            .exists()
+    );
+
+    let manuscript = PathBuf::from("Project/Book.md");
+    let chapter = PathBuf::from("Project/Drafts/Crossing.md");
+    for (form, title, folder, initial) in [
+        (
+            Form::New(Kind::Manuscript),
+            "Book",
+            "Project",
+            "Outlines/Plan.md",
+        ),
+        (
+            Form::NewChapter,
+            "Crossing",
+            "Project/Drafts",
+            "First paragraph.",
+        ),
+    ] {
+        handle
+            .update(cx, |view, window, cx| {
+                view.show_form(0, form, window, cx);
+                view.creation_fields
+                    .destination
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |field, cx| field.set_text(folder, cx));
+                view.creation_fields
+                    .initial
+                    .as_ref()
+                    .unwrap()
+                    .update(cx, |field, cx| field.set_text(initial, cx));
+            })
+            .unwrap();
+        cx.simulate_input(handle.into(), title);
+        cx.simulate_keystrokes(handle.into(), "enter");
+        handle
+            .update(cx, |view, _, _| assert!(view.form.is_none()))
+            .unwrap();
+    }
+    let vault = Vault::open(directory.path()).unwrap();
+    assert_eq!(vault.outline(&manuscript), Some(outline));
+    assert_eq!(vault.chapters(&manuscript)[0].path.as_ref(), Some(&chapter));
+    assert!(vault.entries[&chapter].text.contains("First paragraph."));
 }

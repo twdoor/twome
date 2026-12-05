@@ -1,10 +1,14 @@
 mod commands;
 mod documents;
+mod edge_surface;
 mod editor;
+mod files;
 mod live;
+mod manuscript_panel;
 mod outline_view;
 mod references;
 mod search;
+mod smooth_scroll;
 mod view;
 mod wiki;
 
@@ -42,6 +46,12 @@ const AUTOSAVE: Duration = Duration::from_millis(550);
 enum Form {
     Folder,
     NewVault,
+    Files,
+    NewFolder,
+    MoveFiles,
+    DuplicateManuscript,
+    RelinkChapter(usize),
+    AssignOutlineRow(usize),
     Commands,
     New(Kind),
     NewWiki,
@@ -68,7 +78,38 @@ enum Form {
     ChapterBreak,
 }
 
+#[derive(Clone, Copy)]
+struct ClosingForm {
+    slot: usize,
+    form: Form,
+    started: std::time::Instant,
+    from: f32,
+}
+
+#[derive(Default)]
+struct CreationFields {
+    destination: Option<Entity<TextInput>>,
+    initial: Option<Entity<TextInput>>,
+}
+
 impl Form {
+    fn toolbar_docked(self) -> bool {
+        matches!(self, Self::Commands | Self::PlaceDocument | Self::Settings) || self.creation()
+    }
+
+    fn creation(self) -> bool {
+        matches!(
+            self,
+            Self::New(_)
+                | Self::NewVault
+                | Self::NewFolder
+                | Self::NewWiki
+                | Self::NewCategory
+                | Self::NewChapter
+                | Self::DuplicateManuscript
+        )
+    }
+
     fn multiline(self) -> bool {
         matches!(self, Self::OutlineNote(_) | Self::CategoryDescription)
     }
@@ -121,8 +162,9 @@ struct Pane {
     selected_editor: Option<PathBuf>,
     enter: Option<EnterSequence>,
     chapter_history: ChapterHistory,
-    chapter_marker_hover: Option<usize>,
+    manuscript_panel: manuscript_panel::PanelSlide,
     scroll: ScrollHandle,
+    smooth_scroll: smooth_scroll::SmoothScroll,
     writing_padding: Rc<Cell<(gpui::Pixels, gpui::Pixels)>>,
     outline_closed: HashSet<usize>,
     outline_hover: Option<usize>,
@@ -175,6 +217,8 @@ pub struct Workspace {
     theme_error: Option<String>,
     vault: Option<Vault>,
     session: Session,
+    manuscript_surfaces: [Entity<documents::ManuscriptSurface>; 2],
+    panel_frames: [Entity<manuscript_panel::PanelFrame>; 2],
     panes: [Pane; 2],
     active: usize,
     split: bool,
@@ -184,12 +228,18 @@ pub struct Workspace {
     form_error: Option<String>,
     autosave: Option<Task<()>>,
     _theme_watch: Task<()>,
+    _font_catalog: Task<()>,
+    font_choices: Vec<ely_core::forms::Choice>,
     focus: FocusHandle,
     form_input: Entity<TextInput>,
+    creation_fields: CreationFields,
     form_subscription: Option<Subscription>,
     command_panel: CommandPanel,
+    file_browser: files::FileBrowser,
     wiki_search: [Entity<TextInput>; 2],
     form: Option<(usize, Form)>,
+    form_opened_at: std::time::Instant,
+    closing_form: Option<ClosingForm>,
     pending_document: Option<PathBuf>,
     _subscriptions: Vec<Subscription>,
 }
@@ -262,6 +312,23 @@ impl Workspace {
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |view, cx| view.flush(cx)).unwrap_or(true)
         });
+        let text_system = cx.text_system().clone();
+        let font_catalog = cx.spawn(async move |view, cx| {
+            let names = cx
+                .background_executor()
+                .spawn(async move { text_system.all_font_names() })
+                .await;
+            let _ = view.update(cx, |view, cx| {
+                view.font_choices = names
+                    .into_iter()
+                    .filter(|name| !name.starts_with('.'))
+                    .map(|name| ely_core::forms::Choice::new(name.clone(), name))
+                    .collect();
+                if matches!(view.form, Some((_, Form::Settings))) {
+                    cx.notify();
+                }
+            });
+        });
         let theme_directory = config_dir.clone();
         let theme_watch = cx.spawn(async move |view, cx| {
             loop {
@@ -282,12 +349,19 @@ impl Workspace {
             }
         });
 
+        let workspace = cx.entity();
+        let manuscript_surfaces = std::array::from_fn(|slot| {
+            cx.new(|cx| documents::ManuscriptSurface::new(&workspace, slot, cx))
+        });
+        let panel_frames = std::array::from_fn(|_| cx.new(|_| manuscript_panel::PanelFrame));
         Self {
             config_dir,
             appearance,
             theme_error,
             vault,
             session,
+            manuscript_surfaces,
+            panel_frames,
             panes: std::array::from_fn(|_| Pane::default()),
             active: 0,
             split: false,
@@ -297,12 +371,18 @@ impl Workspace {
             form_error: None,
             autosave: None,
             _theme_watch: theme_watch,
+            _font_catalog: font_catalog,
+            font_choices: Vec::new(),
             focus,
             form_input,
             form_subscription: None,
+            creation_fields: CreationFields::default(),
             command_panel,
+            file_browser: files::FileBrowser::default(),
             wiki_search,
             form: None,
+            form_opened_at: cx.background_executor().now(),
+            closing_form: None,
             pending_document: None,
             _subscriptions: subscriptions,
         }
@@ -439,6 +519,7 @@ impl Workspace {
     }
 
     fn reset_vault_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.file_browser = files::FileBrowser::default();
         self.active = 0;
         self.split = false;
         self.split_fraction = 0.5;
@@ -551,7 +632,7 @@ impl Workspace {
         }
         for slot in 0..2 {
             self.clear_hover(slot);
-            self.panes[slot].chapter_marker_hover = None;
+            self.panes[slot].manuscript_panel = Default::default();
             self.panes[slot].wiki_resize = None;
         }
         self.split_resize = None;
@@ -730,7 +811,7 @@ impl Workspace {
         };
         let pane = &mut self.panes[slot];
         pane.page = page;
-        pane.chapter_marker_hover = None;
+        pane.manuscript_panel = Default::default();
         pane.close_editor();
         pane.links = false;
         pane.relation_open = [false; 3];
@@ -739,6 +820,7 @@ impl Workspace {
         pane.outline_closed.clear();
         pane.outline_hover = None;
         pane.scroll = ScrollHandle::new();
+        pane.smooth_scroll = Default::default();
         pane.writing_padding = Rc::default();
         if let Some(path) = &document {
             for ancestor in path.ancestors() {
@@ -748,6 +830,9 @@ impl Workspace {
         self.active = slot;
         self.close_form(window, cx);
         if let Some(path) = document {
+            if let Err(error) = self.vault.as_mut().unwrap().materialize_chapters(&path) {
+                self.set_status(error, cx);
+            }
             self.remember(Some(path.clone()));
             self.resume_document(slot, &path, window, cx);
         } else if cursor_changed {
@@ -797,10 +882,15 @@ impl Workspace {
         }
         self.active = slot;
         self.form = Some((slot, form));
+        self.form_opened_at = cx.background_executor().now();
+        self.closing_form = None;
         self.form_error = None;
         self.panes[slot].enter = None;
         let placeholder = match form {
             Form::Folder | Form::NewVault => "/path/to/folder",
+            Form::NewFolder => "Folder path inside the vault",
+            Form::MoveFiles => "Destination folder path",
+            Form::DuplicateManuscript => "New manuscript name",
             Form::New(Kind::Wiki) => "Entry name",
             Form::New(_) => "Document name",
             Form::NewWiki => "Wiki name",
@@ -811,14 +901,18 @@ impl Workspace {
                 self.command_panel.reset();
                 "Search files and commands"
             }
-            Form::Attach(_) | Form::LinkOutline | Form::InsertLink => "Filter by title or path",
+            Form::Attach(_) | Form::LinkOutline | Form::InsertLink | Form::RelinkChapter(_) => {
+                "Filter by title or path"
+            }
             Form::OutlineAdd(_) | Form::OutlineAfter(_) | Form::OutlineTitle(_) => "Section title",
             Form::Settings
             | Form::ConvertExport
             | Form::OutlineDelete(_)
             | Form::PlaceDocument
             | Form::ChapterBreak
-            | Form::Contents => "",
+            | Form::Contents
+            | Form::Files
+            | Form::AssignOutlineRow(_) => "",
             Form::WikiTags => "Comma-separated tags",
             Form::WikiAlias(_) => "Alias",
             Form::WikiFact(None) => "Name: value",
@@ -828,6 +922,23 @@ impl Workspace {
             Form::OutlineNote(_) => "A short note about this section",
         };
         let initial = match form {
+            Form::NewFolder
+                if self.file_browser.return_to_files
+                    && !self.file_browser.folder.as_os_str().is_empty() =>
+            {
+                format!("{}/", self.file_browser.folder.display())
+            }
+            Form::MoveFiles => {
+                if self.file_browser.folder.as_os_str().is_empty() {
+                    ".".to_owned()
+                } else {
+                    self.file_browser.folder.to_string_lossy().into_owned()
+                }
+            }
+            Form::DuplicateManuscript => self.panes[slot]
+                .document()
+                .map(|path| format!("{} - Copy", crate::vault::file_title(path)))
+                .unwrap_or_default(),
             Form::CategoryDescription => self
                 .wiki_context(slot)
                 .and_then(|(folder, _)| self.vault.as_ref()?.wiki_category(folder))
@@ -885,7 +996,10 @@ impl Workspace {
             let len = initial.len();
             input.set_text(initial, cx);
             input.select(
-                if matches!(form, Form::OutlineTitle(_) | Form::CategoryDescription) {
+                if matches!(
+                    form,
+                    Form::OutlineTitle(_) | Form::CategoryDescription | Form::NewFolder
+                ) {
                     len..len
                 } else {
                     0..len
@@ -894,6 +1008,7 @@ impl Workspace {
             );
             input
         });
+        self.creation_fields = self.creation_fields(slot, form, window, cx);
         self.form_subscription = Some(cx.subscribe_in(
             &self.form_input,
             window,
@@ -923,6 +1038,8 @@ impl Workspace {
                 | Form::PlaceDocument
                 | Form::ChapterBreak
                 | Form::Contents
+                | Form::Files
+                | Form::AssignOutlineRow(_)
         );
         let handle = if focus {
             self.focus.clone()
@@ -933,9 +1050,104 @@ impl Workspace {
         cx.notify();
     }
 
+    fn creation_fields(
+        &self,
+        slot: usize,
+        form: Form,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CreationFields {
+        let folder = match form {
+            Form::New(kind) => Some(self.document_folder(slot, kind)),
+            Form::NewChapter => self.panes[slot].document().map(Vault::chapter_folder),
+            _ => None,
+        };
+        let description = matches!(form, Form::NewWiki | Form::NewCategory);
+        if folder.is_none() && !description {
+            return CreationFields::default();
+        }
+        let destination = folder.map(|folder| {
+            cx.new(|cx| {
+                let mut field = TextInput::new(window, cx).placeholder(".");
+                field.set_text(
+                    if folder.as_os_str().is_empty() {
+                        "."
+                    } else {
+                        folder.to_str().unwrap_or(".")
+                    },
+                    cx,
+                );
+                field
+            })
+        });
+        let initial = cx.new(|cx| {
+            let field = TextInput::new(window, cx);
+            match form {
+                Form::New(Kind::Manuscript) => {
+                    field.placeholder("Outline name or vault-relative path")
+                }
+                Form::New(Kind::Outline) => field.multi_line(3, 5).placeholder("- First section"),
+                _ => field.multi_line(3, 5).placeholder("Markdown"),
+            }
+        });
+        CreationFields {
+            destination,
+            initial: Some(initial),
+        }
+    }
+
+    fn document_folder(&self, slot: usize, kind: Kind) -> &Path {
+        if kind == Kind::Wiki
+            && let Some((folder, _)) = self.wiki_context(slot)
+        {
+            folder
+        } else {
+            Path::new(kind.folder())
+        }
+    }
+
+    fn creation_options(&self, fallback: &Path, cx: &Context<Self>) -> Result<(PathBuf, String)> {
+        if self.form.is_none() {
+            return Ok((fallback.to_owned(), String::new()));
+        }
+
+        let requested = self
+            .creation_fields
+            .destination
+            .as_ref()
+            .map(|field| field.read(cx).text().trim());
+        let initial = self
+            .creation_fields
+            .initial
+            .as_ref()
+            .map_or_else(String::new, |field| field.read(cx).text().to_owned());
+        let path = match requested {
+            None | Some("") => fallback.to_owned(),
+            Some(".") => PathBuf::new(),
+            Some(path) => crate::vault::visible_path(path)?.to_owned(),
+        };
+        Ok((path, initial))
+    }
+
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_document = None;
-        self.form = None;
+        if let Some((slot, form)) = self.form.take() {
+            let started = cx.background_executor().now();
+            let from = edge_surface::slide_easing(edge_surface::slide_progress(
+                self.form_opened_at,
+                started,
+            ));
+            self.closing_form = (form.toolbar_docked() && !cx.reduce_motion() && from > 0.)
+                .then_some(ClosingForm {
+                    slot,
+                    form,
+                    started,
+                    from,
+                });
+            if self.closing_form.is_none() {
+                self.creation_fields = CreationFields::default();
+            }
+        }
         self.focus_pane(self.active, window, cx);
     }
 
@@ -946,7 +1158,15 @@ impl Workspace {
         let input = self.form_input.read(cx).text().trim().to_owned();
         match form {
             Form::Commands => self.run_selected_command(slot, false, window, cx),
-            Form::Settings | Form::PlaceDocument | Form::ChapterBreak | Form::Contents => {}
+            Form::Settings
+            | Form::PlaceDocument
+            | Form::ChapterBreak
+            | Form::Contents
+            | Form::Files
+            | Form::AssignOutlineRow(_) => {}
+            Form::NewFolder => self.submit_new_vault_folder(slot, &input, window, cx),
+            Form::MoveFiles => self.submit_move_files(slot, &input, window, cx),
+            Form::DuplicateManuscript => self.submit_duplicate_manuscript(slot, &input, window, cx),
             Form::OutlineDelete(index) => {
                 match self.update_outline(slot, |outline, source| outline.remove(source, index)) {
                     Ok(()) => self.close_form(window, cx),
@@ -996,7 +1216,7 @@ impl Workspace {
                     }
                 }
             }
-            Form::Attach(_) | Form::LinkOutline | Form::InsertLink => {
+            Form::Attach(_) | Form::LinkOutline | Form::InsertLink | Form::RelinkChapter(_) => {
                 let choices = self.link_options(slot, form, &input);
                 if choices.len() == 1 {
                     self.choose_link(slot, form, choices[0].clone(), window, cx);
@@ -1146,7 +1366,7 @@ impl Workspace {
                     ..Default::default()
                 })
         {
-            self.open_command_panel(window, cx);
+            self.toggle_command_panel(window, cx);
             return true;
         }
         if let Some((slot, Form::Commands)) = self.form {
@@ -1290,14 +1510,19 @@ impl Workspace {
         if !self.save_pane(slot, cx) {
             return;
         }
+        let description = self
+            .creation_fields
+            .initial
+            .as_ref()
+            .map_or_else(String::new, |field| field.read(cx).text().to_owned());
         let parent = self.wiki_context(slot).map(|(path, _)| path.to_owned());
         let Some(vault) = &mut self.vault else { return };
         let result = if form == Form::NewCategory {
             parent
                 .context("Open a wiki first")
-                .and_then(|parent| vault.create_wiki_category(&parent, title))
+                .and_then(|parent| vault.create_wiki_category(&parent, title, &description))
         } else {
-            vault.create_wiki(title)
+            vault.create_wiki(title, &description)
         };
         match result {
             Ok(path) => {
@@ -1319,12 +1544,10 @@ impl Workspace {
         if !self.save_pane(slot, cx) {
             return;
         }
-        let wiki_directory = self.wiki_context(slot).map(|(path, _)| path.to_owned());
+        let options = self.creation_options(self.document_folder(slot, kind), cx);
         let Some(vault) = &mut self.vault else { return };
-        let result = match (kind, wiki_directory) {
-            (Kind::Wiki, Some(directory)) => vault.create_in(Kind::Wiki, &directory, name),
-            _ => vault.create(kind, name),
-        };
+        let result = options
+            .and_then(|(folder, initial)| vault.create_initialized(kind, &folder, name, &initial));
         match result {
             Ok(path) => {
                 let caret = vault.entries[&path].text.len();
@@ -1348,10 +1571,14 @@ impl Workspace {
         if !self.save_pane(slot, cx) || !self.save_linked_outline(slot, cx) {
             return;
         }
-        let (Some(vault), Some(manuscript)) = (&mut self.vault, self.panes[slot].document()) else {
+        let Some(manuscript) = self.panes[slot].document() else {
             return;
         };
-        match vault.create_chapter(manuscript, title) {
+        let options = self.creation_options(Vault::chapter_folder(manuscript), cx);
+        let Some(vault) = &mut self.vault else { return };
+        match options.and_then(|(folder, initial)| {
+            vault.create_chapter(manuscript, &folder, title, &initial)
+        }) {
             Ok(chapter) => {
                 let caret = vault.entries[&chapter].text.len();
                 self.status = None;
@@ -1370,7 +1597,7 @@ impl Workspace {
         let current = self.panes[slot].document();
         let editor = self.panes[slot].editor();
         let mut excluded = HashSet::new();
-        if let (Form::Attach(_), Some(path)) = (form, current) {
+        if let (Form::Attach(_) | Form::RelinkChapter(_), Some(path)) = (form, current) {
             match vault.entries[path].kind {
                 Kind::Manuscript => excluded.extend(
                     vault
@@ -1387,6 +1614,7 @@ impl Workspace {
             .iter()
             .filter(|(path, entry)| {
                 let allowed = match form {
+                    Form::RelinkChapter(_) => entry.kind == Kind::Text,
                     Form::InsertLink => editor.is_some_and(|editor| editor.path != **path),
                     Form::Attach(_) => current.is_some_and(|parent| {
                         parent != *path
@@ -1404,6 +1632,7 @@ impl Workspace {
                     _ => false,
                 };
                 allowed
+                    && !vault.exported_copies.contains(*path)
                     && !excluded.contains(*path)
                     && (entry.title.to_lowercase().contains(&query)
                         || path.to_string_lossy().to_lowercase().contains(&query))
@@ -1448,6 +1677,15 @@ impl Workspace {
                     result
                 }
             }
+            Form::RelinkChapter(index) => {
+                if !self.flush(cx) {
+                    return;
+                }
+                self.vault
+                    .as_mut()
+                    .unwrap()
+                    .relink_chapter(&current, index, &path)
+            }
             Form::LinkOutline => {
                 if !self.save_pane(slot, cx) || !self.save_pane(1 - slot, cx) {
                     return;
@@ -1475,6 +1713,11 @@ impl Workspace {
             Ok(()) => {
                 self.status = None;
                 self.close_form(window, cx);
+                if matches!(form, Form::RelinkChapter(_)) {
+                    self.sync_index_editor(slot, cx);
+                    self.sync_manuscript_editors(slot, window, cx);
+                    self.show_form(slot, Form::Contents, window, cx);
+                }
                 if matches!(form, Form::Attach(_)) && self.panes[slot].editor().is_none() {
                     self.begin_writing(slot, window, cx);
                 }

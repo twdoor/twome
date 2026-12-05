@@ -20,9 +20,7 @@ use super::{
     Form, WikiHover, Workspace,
     editor::Editor,
     live, references,
-    view::{
-        button, column, icon_button, preview_block, preview_card, preview_excerpt, row, small_label,
-    },
+    view::{button, column, icon_button, row, small_label},
 };
 use crate::vault::{Chapter, Kind, Vault, file_title, text_title_end, wiki_title, word_count};
 
@@ -100,31 +98,19 @@ pub(super) fn reveal_caret(
     true
 }
 
-struct ChapterPreview {
-    title: SharedString,
-    excerpt: Option<MarkdownBlock>,
-}
-
-impl Render for ChapterPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div().pt(cx.theme().cursor_offset()).child(
-            preview_card(cx)
-                .child(
-                    small_label(self.title.clone(), cx.theme().colors.accent)
-                        .debug_selector(|| "chapter-preview-title".into())
-                        .truncate(),
-                )
-                .when_some(self.excerpt.clone(), |card, excerpt| {
-                    card.child(
-                        div()
-                            .max_h(px(48.))
-                            .overflow_hidden()
-                            .debug_selector(|| "chapter-preview-excerpt".into())
-                            .child(preview_excerpt("chapter-preview-markdown", excerpt)),
-                    )
-                }),
-        )
-    }
+fn visible_text_range(
+    input: &TextInput,
+    field: Bounds<Pixels>,
+    viewport: Bounds<Pixels>,
+) -> Range<usize> {
+    let at = |y| input.offset_for_point(point(field.left(), y));
+    let start = at(viewport.top().max(field.top()));
+    let end = at(viewport.bottom().min(field.bottom()));
+    let text = input.text();
+    let end = text[end..]
+        .find('\n')
+        .map_or(text.len(), |length| end + length);
+    start..end
 }
 
 // Ely sizes Markdown in rems. Scope the rem size to the rendered Markdown so that
@@ -190,6 +176,123 @@ impl Element for ScaledMarkdown {
         cx: &mut App,
     ) {
         window.with_rem_size(Some(self.rem), |window| self.child.paint(window, cx));
+    }
+}
+
+// Keep the full chapter height for scrolling, but only prepare text and input
+// geometry near the viewport. The selected editor can reveal an offscreen caret.
+struct VisibleChapter {
+    child: AnyElement,
+    selected: bool,
+}
+
+impl IntoElement for VisibleChapter {
+    type Element = Self;
+
+    fn into_element(self) -> Self {
+        self
+    }
+}
+
+impl Element for VisibleChapter {
+    type RequestLayoutState = ();
+    type PrepaintState = bool;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, ()) {
+        (self.child.request_layout(window, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _: &mut (),
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let visible = bounds.intersects(&window.content_mask().bounds);
+        if visible || self.selected {
+            self.child.prepaint(window, cx);
+        }
+        visible
+    }
+
+    fn paint(
+        &mut self,
+        _: Option<&GlobalElementId>,
+        _: Option<&InspectorElementId>,
+        _: Bounds<Pixels>,
+        _: &mut (),
+        visible: &mut bool,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        // A selected field still registers its input handlers when clipped.
+        if *visible || self.selected {
+            self.child.paint(window, cx);
+        }
+    }
+}
+
+pub(super) struct ManuscriptSurface {
+    workspace: gpui::WeakEntity<Workspace>,
+    slot: usize,
+    _updates: gpui::Subscription,
+    #[cfg(test)]
+    pub(super) renders: usize,
+}
+
+impl ManuscriptSurface {
+    pub(super) fn new(
+        workspace: &gpui::Entity<Workspace>,
+        slot: usize,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self {
+            workspace: workspace.downgrade(),
+            slot,
+            _updates: cx.observe(workspace, |_, _, cx| cx.notify()),
+            #[cfg(test)]
+            renders: 0,
+        }
+    }
+}
+
+impl Render for ManuscriptSurface {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.renders += 1;
+        }
+        self.workspace
+            .update(cx, |view, cx| {
+                let vault = view.vault.as_ref().unwrap();
+                let book = view.panes[self.slot].document().unwrap();
+                let chapters = vault.chapters(book);
+                view.writing_surface(
+                    self.slot,
+                    book,
+                    vault,
+                    view.manuscript(self.slot, chapters, vault, cx),
+                    cx,
+                )
+            })
+            .unwrap_or_else(|_| div().into_any_element())
     }
 }
 
@@ -259,15 +362,14 @@ impl Workspace {
     ) -> AnyElement {
         let entry = &vault.entries[path];
         let pane = &self.panes[slot];
-        let (top, bottom) = pane.writing_padding.get();
         let colors = &cx.theme().colors;
         let editor = pane.editor().or_else(|| self.other_editor(slot, path));
         let chapter = pane.editor().filter(|editor| editor.path != path);
         let raw = pane.editors.contains_key(path);
         let chapters = (entry.kind == Kind::Manuscript && !raw).then(|| vault.chapters(path));
-        let chapter_markers = chapters
+        let manuscript_panel = chapters
             .as_ref()
-            .map(|chapters| self.chapter_markers(slot, chapters, cx));
+            .map(|chapters| self.manuscript_panel(slot, path, chapters, vault, cx));
         let chapter_title = chapter.map(|editor| {
             chapters
                 .as_ref()
@@ -284,9 +386,13 @@ impl Workspace {
         let text = editor.map_or(entry.text.as_str(), |editor| editor.input.read(cx).text());
         let words = (entry.kind != Kind::Manuscript || editor.is_some()).then(|| word_count(text));
         let body = match (entry.kind, raw) {
-            (Kind::Manuscript, false) => self
-                .manuscript(slot, path, chapters.unwrap(), vault, cx)
-                .into_any_element(),
+            (Kind::Manuscript, false) => {
+                let mut bounds = div().size_full();
+                self.manuscript_surfaces[slot]
+                    .clone()
+                    .cached(bounds.style().clone())
+                    .into_any_element()
+            }
             (Kind::Outline, false) => self
                 .structured_outline(slot, path, vault, cx)
                 .into_any_element(),
@@ -321,31 +427,13 @@ impl Workspace {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .child(
-                        ScrollArea::new(("writing", slot))
-                            .vertical()
-                            .track_scroll(&pane.scroll)
-                            .flex_1()
-                            .min_h_0()
-                            .child(
-                                column()
-                                    .max_w(px(self.appearance.layout.writing_width))
-                                    .w_full()
-                                    .mx_auto()
-                                    .px_6()
-                                    .pt(px(22.) + top)
-                                    .pb(px(76.) + bottom)
-                                    .gap_5()
-                                    .when(entry.kind == Kind::Wiki, |body| {
-                                        body.child(self.wiki_metadata(slot, path, vault, cx))
-                                    })
-                                    .child(body)
-                                    .when(entry.kind == Kind::Wiki && !pane.links, |body| {
-                                        body.child(self.wiki_relations(slot, path, vault, cx))
-                                    }),
-                            ),
-                    )
-                    .children(chapter_markers),
+                    .child(if entry.kind == Kind::Manuscript && !raw {
+                        div().absolute().inset_0().child(body).into_any_element()
+                    } else {
+                        self.writing_surface(slot, path, vault, body, cx)
+                            .into_any_element()
+                    })
+                    .children(manuscript_panel),
             )
             .child(
                 row()
@@ -365,212 +453,61 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn chapter_markers(&self, slot: usize, chapters: &[Chapter], cx: &Context<Self>) -> Div {
+    fn writing_surface(
+        &self,
+        slot: usize,
+        path: &Path,
+        vault: &Vault,
+        body: impl IntoElement,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let pane = &self.panes[slot];
-        let colors = &cx.theme().colors;
+        let (top, bottom) = pane.writing_padding.get();
+        let wiki = vault.entries[path].kind == Kind::Wiki;
         column()
-            .absolute()
-            .left_0()
-            .top_0()
-            .bottom_0()
-            .justify_center()
-            .py_2()
+            .size_full()
+            .min_h_0()
             .child(
-                column()
-                    .id(("chapter-markers", slot))
+                ScrollArea::new(("writing", slot))
+                    .vertical()
+                    .track_scroll(&pane.scroll)
+                    .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
-                    .children(
-                        chapters
-                            .iter()
-                            .filter_map(|chapter| Some((chapter, chapter.path.clone()?)))
-                            .enumerate()
-                            .map(|(index, (chapter, path))| {
-                                let title = SharedString::from(chapter.title.clone());
-                                let workspace = cx.weak_entity();
-                                let preview_path = path.clone();
-                                let selected = pane.selected_editor.as_ref() == Some(&path);
-                                let muted = colors.fg_muted;
-                                let accent = colors.accent;
-                                let width = match pane
-                                    .chapter_marker_hover
-                                    .map(|hover| hover.abs_diff(index))
-                                {
-                                    Some(0) => 20.,
-                                    Some(1) => 15.,
-                                    _ => 10.,
-                                };
-                                row()
-                                    .id(index)
-                                    .debug_selector(move || {
-                                        format!("chapter-marker-{slot}-{index}")
-                                    })
-                                    .w(px(24.))
-                                    .h(px(12.))
-                                    .flex_shrink_0()
-                                    .pl(px(3.))
-                                    .cursor_pointer()
-                                    .child(
-                                        div()
-                                            .debug_selector(move || {
-                                                format!("chapter-mark-{slot}-{index}")
-                                            })
-                                            .w(px(width))
-                                            .h(px(2.))
-                                            .rounded(px(1.))
-                                            .bg(if selected {
-                                                accent
-                                            } else {
-                                                muted.opacity(0.55)
-                                            }),
-                                    )
-                                    .on_hover(cx.listener(move |view, inside: &bool, _, cx| {
-                                        let hovered = &mut view.panes[slot].chapter_marker_hover;
-                                        let next = if *inside {
-                                            Some(index)
-                                        } else {
-                                            hovered.filter(|previous| *previous != index)
-                                        };
-                                        if *hovered != next {
-                                            *hovered = next;
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .tooltip(move |_, cx| {
-                                        let excerpt = workspace.upgrade().and_then(|workspace| {
-                                            let view = workspace.read(cx);
-                                            let vault = view.vault.as_ref()?;
-                                            let saved = vault.entries.get(&preview_path)?;
-                                            let text = view.panes[slot]
-                                                .editors
-                                                .get(&preview_path)
-                                                .or_else(|| view.other_editor(slot, &preview_path))
-                                                .map_or(saved.text.as_str(), |editor| {
-                                                    editor.input.read(cx).text()
-                                                });
-                                            let body = body_without_title(
-                                                text,
-                                                &[&title, &file_title(&preview_path)],
-                                            );
-                                            preview_block(
-                                                &vault.reading_markdown(&preview_path, body),
-                                            )
-                                        });
-                                        cx.new(|_| ChapterPreview {
-                                            title: title.clone(),
-                                            excerpt,
-                                        })
-                                        .into()
-                                    })
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.start_editor(slot, path.clone(), None, window, cx);
-                                    }))
+                    .child(
+                        column()
+                            .max_w(px(self.appearance.layout.writing_width))
+                            .w_full()
+                            .mx_auto()
+                            .px_6()
+                            .pt(px(22.) + top)
+                            .pb(px(76.) + bottom)
+                            .gap_5()
+                            .when(wiki, |body| {
+                                body.child(self.wiki_metadata(slot, path, vault, cx))
+                            })
+                            .child(body)
+                            .when(wiki && !pane.links, |body| {
+                                body.child(self.wiki_relations(slot, path, vault, cx))
                             }),
                     ),
             )
+            .child(pane.smooth_scroll.capture_wheel(&pane.scroll))
+            .relative()
+            .into_any_element()
     }
 
     fn manuscript(
         &self,
         slot: usize,
-        path: &Path,
         chapters: Vec<Chapter>,
         vault: &Vault,
         cx: &Context<Self>,
     ) -> Div {
         let colors = &cx.theme().colors;
         let pane = &self.panes[slot];
-        let path_to_edit = path.to_owned();
         let mut shown = BTreeSet::new();
         column()
             .gap_6()
-            .child(
-                row()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(button(
-                        ("chapter-contents", slot),
-                        format!(
-                            "{} {}",
-                            chapters.len(),
-                            if chapters.len() == 1 {
-                                "chapter"
-                            } else {
-                                "chapters"
-                            }
-                        ),
-                        IconName::List,
-                        cx,
-                        move |view, window, cx| view.show_form(slot, Form::Contents, window, cx),
-                    ))
-                    .child(div().flex_1())
-                    .child(icon_button(
-                        ("new-chapter", slot),
-                        "New chapter",
-                        IconName::Plus,
-                        cx,
-                        move |view, window, cx| view.show_form(slot, Form::NewChapter, window, cx),
-                    ))
-                    .child(icon_button(
-                        ("attach-book", slot),
-                        "Attach chapter",
-                        IconName::Link,
-                        cx,
-                        move |view, window, cx| {
-                            view.show_form(slot, Form::Attach(None), window, cx)
-                        },
-                    ))
-                    .when(!vault.is_export(path), |bar| {
-                        bar.child(icon_button(
-                            ("link-book-outline", slot),
-                            if vault.outline(path).is_some() {
-                                "Change outline"
-                            } else {
-                                "Link outline"
-                            },
-                            IconName::List,
-                            cx,
-                            move |view, window, cx| {
-                                view.show_form(slot, Form::LinkOutline, window, cx)
-                            },
-                        ))
-                    })
-                    .when_else(
-                        vault.is_export(path),
-                        |bar| {
-                            bar.child(icon_button(
-                                ("convert-export", slot),
-                                "Convert to links",
-                                IconName::Link,
-                                cx,
-                                move |view, window, cx| {
-                                    view.show_form(slot, Form::ConvertExport, window, cx)
-                                },
-                            ))
-                        },
-                        |bar| {
-                            bar.child(
-                                IconButton::new(("edit-book-links", slot), IconName::List)
-                                    .size(ControlSize::Sm)
-                                    .tooltip("Edit chapter and outline links")
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.start_editor(
-                                            slot,
-                                            path_to_edit.clone(),
-                                            None,
-                                            window,
-                                            cx,
-                                        )
-                                    })),
-                            )
-                        },
-                    ),
-            )
-            .children(
-                vault
-                    .outline(path)
-                    .map(|outline| self.document_row(slot, &outline, "book-outline", cx)),
-            )
             .when(chapters.is_empty(), |body| {
                 body.child(
                     div().text_color(colors.fg_muted).child(
@@ -593,7 +530,7 @@ impl Workspace {
                     .map_or(vault.entries[&path].text.as_str(), |editor| {
                         editor.input.read(cx).text()
                     });
-                column()
+                let child = column()
                     .id(("chapter", index))
                     .gap_3()
                     .pt_3()
@@ -610,7 +547,12 @@ impl Workspace {
                         );
                         self.click_to_edit(slot, &path, body, cx)
                     })
-                    .into_any_element()
+                    .into_any_element();
+                VisibleChapter {
+                    child,
+                    selected: first && pane.selected_editor.as_ref() == Some(&path),
+                }
+                .into_any_element()
             }))
     }
 
@@ -823,20 +765,9 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> gpui::Stateful<Div> {
         let text = source.read(cx).text();
-        let ranges = Rc::new(
-            self.vault
-                .as_ref()
-                .unwrap()
-                .editor_references(path, text)
-                .into_iter()
-                .map(|mut mention| {
-                    mention.span = references::label_span(text, mention.span);
-                    mention
-                })
-                .collect::<Vec<_>>(),
-        );
-        let hit_ranges = Rc::clone(&ranges);
-        let hover_ranges = Rc::clone(&ranges);
+        let ranges = self.vault.as_ref().unwrap().editor_references(path, text);
+        let hit_ranges = ranges.clone();
+        let hover_ranges = ranges.clone();
         let editor_id = source.entity_id();
         let hover_id = ElementId::View(editor_id);
         let leave_id = hover_id.clone();
@@ -906,9 +837,19 @@ impl Workspace {
                         move |_, _, window, cx| {
                             let input = entity.read(cx);
                             let viewport = scroll.bounds();
-                            for mention in ranges.iter() {
-                                let range = &mention.span;
-                                for bounds in input.bounds_for_range(range.clone()) {
+                            let Some(field) = input.bounds() else { return };
+                            if field.bottom() < viewport.top() || field.top() > viewport.bottom() {
+                                return;
+                            }
+                            let visible = (ranges.len() > 8)
+                                .then(|| visible_text_range(input, field, viewport));
+                            for mention in ranges.iter().filter(|mention| {
+                                visible.as_ref().is_none_or(|visible| {
+                                    mention.span.end >= visible.start
+                                        && mention.span.start <= visible.end
+                                })
+                            }) {
+                                for bounds in input.bounds_for_range(mention.span.clone()) {
                                     if bounds.bottom() >= viewport.top()
                                         && bounds.top() <= viewport.bottom()
                                     {
@@ -936,11 +877,12 @@ impl Workspace {
         let font_size = px(writing.writing_size);
         let line_height = px(writing.line_height);
         let scene_font = gpui::font(cx.theme().font_family.clone());
-        let breaks: Vec<_> = if prose {
-            live::scene_breaks(editor.input.read(cx).text()).collect()
-        } else {
-            Vec::new()
-        };
+        let breaks = prose.then(|| {
+            editor
+                .markdown
+                .borrow_mut()
+                .scene_breaks(editor.input.read(cx).text())
+        });
 
         self.reference_input(slot, &editor.path, &editor.input, cx)
             .w_full()
@@ -972,23 +914,29 @@ impl Workspace {
                         {
                             reveal.set(None);
                         }
-                        let break_rows = input.bounds().map(|field| {
-                            let rows: Vec<_> = breaks
-                                .into_iter()
-                                .filter_map(|range| {
-                                    input
-                                        .bounds_for_range(range)
-                                        .into_iter()
-                                        .next()
-                                        .filter(|bounds| {
-                                            bounds.bottom() >= viewport.top()
-                                                && bounds.top() <= viewport.bottom()
-                                        })
-                                        .map(|bounds| bounds.top())
-                                })
-                                .collect();
-                            (field, rows)
-                        });
+                        let break_rows = input
+                            .bounds()
+                            .filter(|field| {
+                                field.bottom() >= viewport.top() && field.top() <= viewport.bottom()
+                            })
+                            .map(|field| {
+                                let rows: Vec<_> = breaks
+                                    .iter()
+                                    .flat_map(|breaks| breaks.iter())
+                                    .filter_map(|range| {
+                                        input
+                                            .bounds_for_range(range.clone())
+                                            .into_iter()
+                                            .next()
+                                            .filter(|bounds| {
+                                                bounds.bottom() >= viewport.top()
+                                                    && bounds.top() <= viewport.bottom()
+                                            })
+                                            .map(|bounds| bounds.top())
+                                    })
+                                    .collect();
+                                (field, rows)
+                            });
                         if let Some((field, rows)) = break_rows
                             && !rows.is_empty()
                         {

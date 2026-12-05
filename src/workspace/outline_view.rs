@@ -26,7 +26,7 @@ struct OutlineDrag {
     label: String,
 }
 
-struct DragLabel(String);
+pub(super) struct DragLabel(pub(super) String);
 
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -35,7 +35,7 @@ impl Render for DragLabel {
             .font_family(cx.theme().font_family.clone())
             .px_3()
             .py_2()
-            .rounded(px(5.))
+            .rounded(cx.theme().radius(ely_core::theme::Radius::Md))
             .bg(colors.overlay)
             .text_color(colors.fg)
             .child(self.0.clone())

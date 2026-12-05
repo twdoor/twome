@@ -23,21 +23,29 @@ The library remembers opened vaults. **Continue** opens the most recent vault an
 
 **Ctrl+Z** and **Ctrl+Shift+Z** undo and redo text edits, Enter breaks, and chapter changes in the active pane. In a wiki article, you can undo prose edits after pressing Esc or moving to a different block. On macOS, use Command for undo and redo.
 
-Open the **Command panel** with **Ctrl+Space** or the toolbar search button. Search for a file by title or path, or run actions such as **New text**, **Refresh vault from disk**, and **Settings**. Click **Commands** or start the query with `>` to show only commands. Click a result or use **↑/↓** and **Enter**. Try `sttngs` for **Settings** or `nw txt` for **New text**.
+Open the **Command panel** with **Ctrl+Space** or the toolbar search button. Search for a file by title or path, or run actions such as **New text**, **Refresh vault from disk**, and **Settings**. Click the terminal icon or start the query with `>` to show only commands. Click a result or use **↑/↓** and **Enter**. Try `sttngs` for **Settings** or `nw txt` for **New text**.
 
 Use **Ctrl+Enter**, **Ctrl-click**, or a file result’s **Open beside** button to open it in the other pane. On macOS, use Command for the modified actions. When a split is already active, a regular file open lets you choose **Left** or **Right** with the mouse or arrow keys.
 
-Use **Ctrl+N** to create a text, **Ctrl+O** for a vault folder path, **Ctrl+S** to save, and **Ctrl+K** to insert a local link while editing. On macOS, use Command for those four shortcuts.
+Use **Ctrl+N** to create a text, **Ctrl+O** for a vault folder path, **Ctrl+S** to save, and **Ctrl+K** to insert a local link while editing. On macOS, use Command for those four shortcuts. Mouse-wheel steps ease through the writing pane, and trackpad gestures use their native pixel deltas. The creation panels can set a vault-relative folder and include starter Markdown for texts, chapters, outlines, and wiki entries. A new manuscript can link to an existing outline, and new wikis and categories can start with a description.
 
-Hover a mark at the left edge of a manuscript pane to preview its chapter. Click the mark to jump there, or click the chapter count to open the full contents. A manuscript can keep an ordered list of chapter links with an empty `outline` field. Use **Link outline** to match existing drafts to uniquely named outline rows and add any remaining drafts as new rows. The outline controls reading order when linked, and the manuscript keeps its own chapter links. Chapters linked only from the outline also appear in the manuscript.
+Open **Files** from the vault home or use **Browse files** in the Command panel. Browse real vault folders and switch between name and date-modified sorting. **New folder** accepts a vault-relative path such as `Books/Sangu`. Select files across folders and use **Move selected**, or use **Move file to folder** for the open document. Twome updates links that would break or change targets after the move. Convert compiled BYOK manuscripts to links before moving them.
+
+Move the pointer to either edge of a manuscript pane to slide open its chapter panel at that height. Click a chapter to jump to it, or drag its grip to change the reading order. The panel also contains the chapter, outline, and Markdown controls. If a chapter link breaks, click its missing entry to choose a replacement. Each manuscript saves its own chapter order, even with no outline. Twome saves the effective chapter list the first time you open an existing linked manuscript.
 
 ```markdown
 <!-- twome: manuscript -->
+<!-- twome: chapter list -->
 
-outline = [[Book Plan]]
+outline = [[./Sangu Outline.md]]
 
-1. [[Epilogue]]
+## Chapters
+
+- [[./Drafts/The Crossing.md]]
+- [[./Drafts/The Harbour.md]]
 ```
+
+**Link outline** associates chapters with uniquely matching outline rows. Use **Assign outline row** in **Chapters** to set or change an association. **Apply outline order** reorders matched chapters in the current manuscript. **Import chapters from outline** adds files already linked from unused outline rows. **Duplicate manuscript with chapters** creates a sibling manuscript and a folder of independent chapter copies that share the same outline. Links between copied chapters point to the copies, and links to research and other documents retain their targets.
 
 Double-click the title at the top of any open Markdown document to rename it in place. You can also double-click a chapter heading inside a manuscript. The title is saved inside the Markdown, and the filename remains a stable link target. Chapter renames also update linked outline rows and manuscript labels.
 

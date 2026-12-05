@@ -1,0 +1,445 @@
+use std::{
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+use ely_core::{
+    layout::ScrollArea,
+    primitives::IconName,
+    theme::{ActiveTheme, Radius},
+};
+use gpui::{App, Context, Div, ParentElement, Styled, div, prelude::*, px};
+
+use super::{
+    Form, Workspace,
+    edge_surface::{PanelEdge, SLIDE_DURATION, edge_surface, slide_easing},
+    outline_view::DragLabel,
+    view::{column, icon, icon_button, row},
+};
+use crate::vault::{Chapter, Vault};
+
+struct ChapterDrag {
+    slot: usize,
+    book: PathBuf,
+    index: usize,
+    title: String,
+}
+
+const PANEL_WIDTH: f32 = 272.;
+
+pub(super) struct PanelFrame;
+
+impl gpui::Render for PanelFrame {
+    fn render(&mut self, _: &mut gpui::Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity_id();
+        gpui::canvas(
+            |_, _, _| (),
+            move |_, _, window, _| window.on_next_frame(move |_, cx| cx.notify(entity)),
+        )
+        .absolute()
+        .size_0()
+    }
+}
+
+impl PanelEdge {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Left => "left",
+            Self::Right => "right",
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct PanelSlide {
+    edge: PanelEdge,
+    open: bool,
+    transition: Option<(Instant, f32)>,
+    anchor: f32,
+}
+
+impl PanelSlide {
+    fn position(&self, now: Instant) -> (f32, bool) {
+        let target = if self.open { 1. } else { 0. };
+        let Some((started, from)) = self.transition else {
+            return (target, false);
+        };
+        let progress = (now.saturating_duration_since(started).as_secs_f32()
+            / SLIDE_DURATION.as_secs_f32())
+        .min(1.);
+        let eased = slide_easing(progress);
+        (
+            from + (target - from) * eased,
+            progress < 1. && from != target,
+        )
+    }
+
+    fn enter(&mut self, edge: PanelEdge, anchor: f32, cx: &App) -> bool {
+        if self.edge != edge {
+            *self = Self {
+                edge,
+                ..Self::default()
+            };
+        }
+        let hidden = !self.open && !self.position(cx.background_executor().now()).1;
+        if hidden {
+            self.anchor = anchor;
+        }
+        self.set(true, cx)
+    }
+
+    fn set(&mut self, open: bool, cx: &App) -> bool {
+        if self.open == open {
+            return false;
+        }
+        let now = cx.background_executor().now();
+        self.transition = (!cx.reduce_motion()).then(|| (now, self.position(now).0));
+        self.open = open;
+        true
+    }
+}
+
+impl Workspace {
+    pub(super) fn manuscript_panel(
+        &self,
+        slot: usize,
+        book: &Path,
+        chapters: &[Chapter],
+        vault: &Vault,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div().absolute().inset_0().children(
+            [PanelEdge::Left, PanelEdge::Right]
+                .map(|edge| self.manuscript_panel_edge(slot, edge, book, chapters, vault, cx)),
+        )
+    }
+
+    fn manuscript_panel_edge(
+        &self,
+        slot: usize,
+        side: PanelEdge,
+        book: &Path,
+        chapters: &[Chapter],
+        vault: &Vault,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let slide = &self.panes[slot].manuscript_panel;
+        let (position, animating) = slide.position(cx.background_executor().now());
+        let visible = slide.edge == side && (slide.open || animating);
+        let editable = !vault.is_export(book);
+        let outline = vault.outline(book).is_some();
+        let viewport = f32::from(self.panes[slot].scroll.bounds().size.height);
+        let height = (120. + if outline { 38. } else { 0. } + 39. * chapters.len().max(1) as f32)
+            .min(440.)
+            .min(viewport.max(1.));
+        let top = (slide.anchor - height / 2.).clamp(0., (viewport - height).max(0.));
+        let viewport_bounds = self.panes[slot].scroll.bounds();
+        let edge_width = px(PANEL_WIDTH).min(viewport_bounds.size.width * 0.9);
+        let x = match side {
+            PanelEdge::Left => viewport_bounds.left(),
+            PanelEdge::Right => viewport_bounds.right() - edge_width,
+        };
+        let open_bounds = gpui::Bounds::new(
+            gpui::point(x, viewport_bounds.top() + px(top)),
+            gpui::size(edge_width, px(height)),
+        );
+        column()
+            .id((side.name(), slot))
+            .absolute()
+            .when_else(
+                side == PanelEdge::Left,
+                |edge| edge.left_0(),
+                |edge| edge.right_0(),
+            )
+            .when_else(
+                visible,
+                |edge| edge.top(px(top)).h(px(height)),
+                |edge| edge.top_0().bottom_0(),
+            )
+            .w(px(if visible { PANEL_WIDTH } else { 12. }))
+            .max_w(gpui::relative(0.9))
+            .overflow_hidden()
+            .debug_selector(move || format!("manuscript-panel-edge-{}-{slot}", side.name()))
+            .on_hover(cx.listener(move |view, hovered: &bool, window, cx| {
+                if cx.has_active_drag() {
+                    return;
+                }
+                let pane = &mut view.panes[slot];
+                let changed = if *hovered {
+                    let anchor = f32::from(window.mouse_position().y - pane.scroll.bounds().top());
+                    pane.manuscript_panel.enter(side, anchor, cx)
+                } else {
+                    // Moving the panel out from under its clip can emit a hover
+                    // exit while the pointer is still inside the open region.
+                    pane.manuscript_panel.edge == side
+                        && !(visible && open_bounds.contains(&window.mouse_position()))
+                        && pane.manuscript_panel.set(false, cx)
+                };
+                if changed {
+                    cx.notify();
+                }
+            }))
+            .when(visible && animating, |edge| {
+                edge.child(self.panel_frames[slot].clone())
+            })
+            .when(visible, |edge| {
+                edge.occlude()
+                    .on_mouse_exit(cx.listener(move |view, _, _, cx| {
+                        let panel = &mut view.panes[slot].manuscript_panel;
+                        if !cx.has_active_drag() && panel.edge == side && panel.set(false, cx) {
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_up_out(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |view, _, _, cx| {
+                            let panel = &mut view.panes[slot].manuscript_panel;
+                            if panel.edge == side && panel.set(false, cx) {
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .child(
+                        column()
+                            .relative()
+                            .overflow_hidden()
+                            .when_else(
+                                side == PanelEdge::Left,
+                                |panel| panel.left(gpui::relative(position - 1.)),
+                                |panel| panel.right(gpui::relative(position - 1.)),
+                            )
+                            .size_full()
+                            .px_3()
+                            .py_3()
+                            .child(edge_surface(side, cx))
+                            .debug_selector(move || format!("manuscript-panel-{slot}"))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .px_3()
+                                    .h(px(42.))
+                                    .flex_shrink_0()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            .child("Chapters"),
+                                    )
+                                    .child(icon_button(
+                                        ("chapter-details", slot),
+                                        "Open chapter details",
+                                        IconName::List,
+                                        cx,
+                                        move |view, window, cx| {
+                                            view.panes[slot].manuscript_panel.set(false, cx);
+                                            view.show_form(slot, Form::Contents, window, cx);
+                                        },
+                                    )),
+                            )
+                            .child(self.manuscript_actions(slot, book, editable, vault, cx))
+                            .child(
+                                ScrollArea::new(("manuscript-chapters", slot))
+                                    .vertical()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .child(
+                                        column()
+                                            .px_2()
+                                            .pb_2()
+                                            .gap_1()
+                                            .when(chapters.is_empty(), |list| {
+                                                list.child(
+                                                    div()
+                                                        .px_2()
+                                                        .py_2()
+                                                        .text_color(cx.theme().colors.fg_muted)
+                                                        .child("No chapters yet"),
+                                                )
+                                            })
+                                            .children(chapters.iter().enumerate().map(
+                                                |(index, chapter)| {
+                                                    self.manuscript_panel_chapter(
+                                                        slot,
+                                                        book,
+                                                        index,
+                                                        chapter,
+                                                        editable && chapters.len() > 1,
+                                                        cx,
+                                                    )
+                                                },
+                                            )),
+                                    ),
+                            ),
+                    )
+            })
+    }
+
+    fn manuscript_actions(
+        &self,
+        slot: usize,
+        book: &Path,
+        editable: bool,
+        vault: &Vault,
+        cx: &Context<Self>,
+    ) -> Div {
+        let outline = vault.outline(book);
+        let actions = if editable {
+            vec![
+                (
+                    "new-chapter",
+                    "New chapter",
+                    IconName::Plus,
+                    Form::NewChapter,
+                ),
+                (
+                    "attach-book",
+                    "Attach chapter",
+                    IconName::Link,
+                    Form::Attach(None),
+                ),
+                (
+                    "link-book-outline",
+                    if outline.is_some() {
+                        "Change outline"
+                    } else {
+                        "Link outline"
+                    },
+                    IconName::List,
+                    Form::LinkOutline,
+                ),
+            ]
+        } else {
+            vec![(
+                "convert-export",
+                "Convert to links",
+                IconName::Link,
+                Form::ConvertExport,
+            )]
+        };
+        let book = book.to_owned();
+        column()
+            .mx_2()
+            .px_1()
+            .pb_2()
+            .mb_1()
+            .flex_shrink_0()
+            .child(
+                row()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(actions.into_iter().map(|(id, title, glyph, form)| {
+                        icon_button((id, slot), title, glyph, cx, move |view, window, cx| {
+                            view.panes[slot].manuscript_panel.set(false, cx);
+                            view.show_form(slot, form, window, cx);
+                        })
+                    }))
+                    .when(editable, |bar| {
+                        bar.child(icon_button(
+                            ("edit-book-links", slot),
+                            "Edit chapter and outline links",
+                            IconName::PenLine,
+                            cx,
+                            move |view, window, cx| {
+                                view.start_editor(slot, book.clone(), None, window, cx)
+                            },
+                        ))
+                    }),
+            )
+            .children(outline.map(|outline| {
+                self.document_row(slot, &outline, "book-outline", cx)
+                    .rounded(cx.theme().radius(Radius::Md))
+            }))
+    }
+
+    fn manuscript_panel_chapter(
+        &self,
+        slot: usize,
+        book: &Path,
+        index: usize,
+        chapter: &Chapter,
+        reorderable: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let colors = &cx.theme().colors;
+        let selected = chapter
+            .path
+            .as_ref()
+            .is_some_and(|path| self.panes[slot].selected_editor.as_ref() == Some(path));
+        let missing = chapter.path.is_none();
+        let chapter_path = chapter.path.clone();
+        let book = book.to_owned();
+        let drop_book = book.clone();
+        let drag = ChapterDrag {
+            slot,
+            book,
+            index,
+            title: chapter.title.clone(),
+        };
+        row()
+            .id(("manuscript-panel-chapter", index))
+            .debug_selector(move || format!("manuscript-panel-chapter-{slot}-{index}"))
+            .gap_1()
+            .rounded(cx.theme().radius(Radius::Md))
+            .hover(|style| style.bg(colors.hover))
+            .when(selected, |row| row.bg(colors.accent.opacity(0.13)))
+            .when(reorderable, |row| {
+                row.drag_over::<ChapterDrag>(move |style, drag, _, cx| {
+                    if drag.slot != slot || drag.book != drop_book || drag.index == index {
+                        return style;
+                    }
+                    let accent = cx.theme().colors.accent;
+                    style.bg(accent.opacity(0.24))
+                })
+                .on_drop(cx.listener(move |view, drag: &ChapterDrag, window, cx| {
+                    if drag.slot == slot
+                        && drag.index != index
+                        && view.panes[slot].document() == Some(drag.book.as_path())
+                    {
+                        view.reorder_chapter(slot, drag.index, index, window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .id(("manuscript-chapter-grip", index))
+                        .debug_selector(move || format!("manuscript-chapter-grip-{slot}-{index}"))
+                        .p_1()
+                        .cursor(gpui::CursorStyle::OpenHand)
+                        .on_drag(drag, |drag, _, _, cx| {
+                            cx.new(|_| DragLabel(drag.title.clone()))
+                        })
+                        .child(icon(IconName::GripVertical, colors.fg_muted)),
+                )
+            })
+            .child(
+                row()
+                    .id(("jump-to-manuscript-chapter", index))
+                    .debug_selector(move || format!("jump-to-manuscript-chapter-{slot}-{index}"))
+                    .flex_1()
+                    .min_w_0()
+                    .gap_2()
+                    .px_2()
+                    .py_2()
+                    .cursor_pointer()
+                    .child(
+                        div()
+                            .text_color(colors.fg_muted)
+                            .child(format!("{}", index + 1)),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if missing { colors.danger } else { colors.fg })
+                            .child(chapter.title.clone()),
+                    )
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.panes[slot].manuscript_panel.set(false, cx);
+                        if let Some(path) = &chapter_path {
+                            view.start_editor(slot, path.clone(), None, window, cx);
+                        } else {
+                            view.show_form(slot, Form::RelinkChapter(index), window, cx);
+                        }
+                    })),
+            )
+    }
+}

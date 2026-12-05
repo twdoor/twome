@@ -7,7 +7,7 @@ use ely_core::{
     forms::{History, Input, InputEvent, TextInput},
     layout::ScrollArea,
     primitives::IconName,
-    theme::{ActiveTheme, ControlSize},
+    theme::{ActiveTheme, ControlSize, Radius},
 };
 use gpui::{
     AnyElement, Context, IntoElement, MouseButton, ParentElement, SharedString, Styled, Window,
@@ -16,6 +16,7 @@ use gpui::{
 
 use super::{
     Form, Page, Workspace,
+    edge_surface::{PanelEdge, full_height_edge_surface},
     search::match_rank,
     view::{button, column, display_name, icon, icon_button, row, small_label},
 };
@@ -141,10 +142,21 @@ impl Workspace {
                         .w(px(width))
                         .flex_shrink_0()
                         .min_h_0()
-                        .when(sidebar_right, |sidebar| sidebar.border_l_1())
-                        .when(!sidebar_right, |sidebar| sidebar.border_r_1())
-                        .border_color(colors.border)
-                        .bg(colors.surface)
+                        .relative()
+                        .py_2()
+                        .when_else(
+                            sidebar_right,
+                            |sidebar| sidebar.pl(px(18.)),
+                            |sidebar| sidebar.pr(px(18.)),
+                        )
+                        .child(full_height_edge_surface(
+                            if sidebar_right {
+                                PanelEdge::Right
+                            } else {
+                                PanelEdge::Left
+                            },
+                            cx,
+                        ))
                         .child(
                             div().p_3().child(
                                 Input::new(&self.wiki_search[slot])
@@ -159,7 +171,7 @@ impl Workspace {
                                 .vertical()
                                 .child(
                                     column()
-                                        .px_2()
+                                        .px_3()
                                         .pb_3()
                                         .gap_1()
                                         .child(button(
@@ -187,9 +199,8 @@ impl Workspace {
                         .child(
                             row()
                                 .gap_1()
-                                .p_2()
-                                .border_t_1()
-                                .border_color(colors.border)
+                                .px_3()
+                                .py_2()
                                 .child(icon_button(
                                     ("sidebar-entry", slot),
                                     "New entry",
@@ -208,22 +219,38 @@ impl Workspace {
                                         view.show_form(slot, Form::NewCategory, window, cx)
                                     },
                                 )),
-                        ),
-                )
-                .child(
-                    div()
-                        .id(("wiki-resize", slot))
-                        .debug_selector(|| "wiki-sidebar-divider".to_owned())
-                        .w(px(6.))
-                        .flex_shrink_0()
-                        .cursor(gpui::CursorStyle::ResizeLeftRight)
-                        .hover(|style| style.bg(colors.accent.opacity(0.35)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |view, event: &gpui::MouseDownEvent, _, cx| {
-                                view.panes[slot].wiki_resize = Some((event.position.x, width));
-                                cx.stop_propagation();
-                            }),
+                        )
+                        .child(
+                            div()
+                                .id(("wiki-resize", slot))
+                                .debug_selector(|| "wiki-sidebar-divider".to_owned())
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .w(gpui::rems(0.75))
+                                .when_else(
+                                    sidebar_right,
+                                    |handle| {
+                                        handle
+                                            .left(cx.theme().radius(Radius::Md) - gpui::rems(0.375))
+                                    },
+                                    |handle| {
+                                        handle.right(
+                                            cx.theme().radius(Radius::Md) - gpui::rems(0.375),
+                                        )
+                                    },
+                                )
+                                .cursor(gpui::CursorStyle::ResizeLeftRight)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(
+                                        move |view, event: &gpui::MouseDownEvent, _, cx| {
+                                            view.panes[slot].wiki_resize =
+                                                Some((event.position.x, width));
+                                            cx.stop_propagation();
+                                        },
+                                    ),
+                                ),
                         ),
                 )
             })
@@ -232,6 +259,7 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
+                    .child(self.pane_header(slot, vault, cx))
                     .child(breadcrumb)
                     .child(if let Some(path) = entry {
                         self.document(slot, path, vault, cx)
