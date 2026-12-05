@@ -15,7 +15,7 @@ use gpui::{
 };
 
 use super::{
-    Form, Page, Workspace,
+    Form, HoverTarget, Page, Workspace, references,
     documents::body_without_title,
     edge_surface::{slide_easing, slide_progress, top_edge_surface},
 };
@@ -259,10 +259,20 @@ pub(super) fn wiki_preview_paragraph(markdown: &str) -> Option<MarkdownBlock> {
 pub(super) fn preview_excerpt(
     id: impl Into<gpui::ElementId>,
     excerpt: MarkdownBlock,
+    cx: &App,
 ) -> MarkdownRenderer {
-    MarkdownRenderer::blocks(id, Rc::from([excerpt]))
-        .text_size(TextSize::Sm)
-        .on_link(|_, _, _| {})
+    references::render_blocks(
+        id,
+        vec![excerpt],
+        references::ReferenceHandlers {
+            follow: Rc::new(|_, _, _| {}),
+            hover: Rc::new(|_, _, _| {}),
+            point: None,
+            visual: None,
+        },
+        cx,
+    )
+    .text_size(TextSize::Sm)
 }
 
 pub(super) fn display_name(path: &Path) -> String {
@@ -427,6 +437,7 @@ impl Render for Workspace {
                     }),
             )
             .children(self.hover_preview(window, cx))
+            .children(self.link_completion_view(window, cx))
             .children(
                 self.form
                     .or_else(|| self.closing_form.map(|exit| (exit.slot, exit.form)))
@@ -480,9 +491,6 @@ impl Workspace {
             cx.notify();
         } else if key == "escape" && !modifiers.modified() && self.form.is_some() {
             self.dismiss_popup(window, cx);
-        } else if key == "escape" && !modifiers.modified() && self.close_wiki_block(self.active, cx)
-        {
-            self.focus_pane(self.active, window, cx);
         } else if !modifiers.secondary(cx) || modifiers.alt || modifiers.shift || event.is_held {
             return;
         } else {
@@ -770,7 +778,7 @@ impl Workspace {
                     .w_full()
                     .pl_6()
                     .text_color(cx.theme().colors.fg_muted)
-                    .child(preview_excerpt("entry-excerpt", excerpt))
+                    .child(preview_excerpt("entry-excerpt", excerpt, cx))
             }))
         })
         .on_mouse_down(
@@ -830,20 +838,26 @@ impl Workspace {
             .panes
             .iter()
             .enumerate()
-            .find_map(|(slot, pane)| pane.wiki_hover.as_ref().map(|hover| (slot, hover)))?;
+            .find_map(|(slot, pane)| pane.link_hover.as_ref().map(|hover| (slot, hover)))?;
         let vault = self.vault.as_ref()?;
-        let entry = vault.entries.get(&hover.path)?;
-        let path = hover.path.clone();
+        let target = hover.target.clone();
         let location = hover.location;
         let colors = &cx.theme().colors;
-        let body = if entry.kind == Kind::Wiki {
-            Cow::Owned(wiki_body(&entry.text))
-        } else {
-            Cow::Borrowed(entry.text.as_str())
+        let (title, excerpt) = match &target {
+            HoverTarget::Document(path) => {
+                let entry = vault.entries.get(path)?;
+                let body = if entry.kind == Kind::Wiki {
+                    Cow::Owned(wiki_body(&entry.text))
+                } else {
+                    Cow::Borrowed(entry.text.as_str())
+                };
+                let title = wiki_title(&body).unwrap_or_else(|| file_title(path));
+                let body = body_without_title(&body, &[&entry.title, &title]);
+                let excerpt = wiki_preview_paragraph(&vault.reading_markdown(path, body));
+                (entry.title.clone(), excerpt)
+            }
+            HoverTarget::External(url) => (url.clone(), None),
         };
-        let title = wiki_title(&body).unwrap_or_else(|| file_title(&path));
-        let body = body_without_title(&body, &[&entry.title, &title]);
-        let excerpt = wiki_preview_paragraph(&vault.reading_markdown(&path, body));
         let viewport = window.viewport_size();
         let card = preview_card(cx)
             .id(("wiki-preview", slot))
@@ -853,7 +867,7 @@ impl Workspace {
             .occlude()
             .hover(|style| style.bg(colors.surface))
             .on_hover(cx.listener(move |view, inside: &bool, _, cx| {
-                if let Some(hover) = &mut view.panes[slot].wiki_hover {
+                if let Some(hover) = &mut view.panes[slot].link_hover {
                     hover.on_card = *inside;
                 }
                 if *inside {
@@ -864,23 +878,22 @@ impl Workspace {
             }))
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.clear_hover(slot);
-                view.open_link(
-                    slot,
-                    path.clone(),
-                    window.modifiers().secondary(cx),
-                    window,
-                    cx,
-                );
+                match &target {
+                    HoverTarget::Document(path) => view.open_link(
+                        slot,
+                        path.clone(),
+                        window.modifiers().secondary(cx),
+                        window,
+                        cx,
+                    ),
+                    HoverTarget::External(url) => cx.open_url(url),
+                }
                 cx.notify();
             }))
             .child(
                 row()
                     .justify_between()
-                    .child(
-                        small_label(entry.title.clone(), colors.accent)
-                            .min_w_0()
-                            .truncate(),
-                    )
+                    .child(small_label(title, colors.accent).min_w_0().truncate())
                     .child(icon(IconName::ArrowUpRight, colors.fg_muted)),
             )
             .when_some(excerpt, |card, excerpt| {
@@ -890,7 +903,7 @@ impl Workspace {
                         .debug_selector(|| "wiki-preview-excerpt".into())
                         .max_h((viewport.height - px(64.)).max(px(1.)))
                         .overflow_y_scroll()
-                        .child(preview_excerpt(("wiki-preview-markdown", slot), excerpt)),
+                        .child(preview_excerpt(("wiki-preview-markdown", slot), excerpt, cx)),
                 )
             });
         Some(
@@ -1075,7 +1088,9 @@ impl Workspace {
                 .child(row().gap_2().children(
                     ["Next chapter", "New chapter"].into_iter().enumerate().map(|(index, label)| {
                         let create = index == 1;
-                        div().flex_1().child(Button::new(("chapter-break", index), label)
+                        div().flex_1().debug_selector(move || format!("chapter-break-option-{index}"))
+                            .child(Button::new(("chapter-break", index), label)
+                            .variant(if create { ButtonVariant::Primary } else { ButtonVariant::Ghost })
                             .full_width()
                             .disabled(!create && next.is_none())
                             .on_click(cx.listener(move |view, _, window, cx| {
@@ -1148,6 +1163,9 @@ impl Workspace {
                 .w_full()
                 .when(form == Form::Files, |panel| {
                     panel.debug_selector(|| "vault-files-panel".into())
+                })
+                .when(form == Form::ChapterBreak, |panel| {
+                    panel.debug_selector(|| "chapter-break-panel".into())
                 })
                 .max_w(px(match form {
                     Form::Settings => 530.,

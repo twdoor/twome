@@ -7,9 +7,7 @@ use ely_core::{
     primitives::IconName,
     theme::{ActiveTheme, ControlSize, TextSize},
 };
-use ely_documents::{
-    MarkdownBlock, MarkdownReader, MarkdownRenderer, alert, is_toc, markdown_tree, mdast,
-};
+use ely_documents::{MarkdownBlock, MarkdownRenderer};
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, Context, Div, Element, ElementId, GlobalElementId,
     InspectorElementId, IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels,
@@ -19,12 +17,12 @@ use gpui::{
 use crate::config::corner_radius;
 
 use super::{
-    Form, WikiHover, Workspace,
+    Form, HoverTarget, LinkHover, Workspace, external_link,
     editor::Editor,
     references,
     view::{button, column, icon_button, row, small_label},
 };
-use crate::vault::{Chapter, Kind, Vault, file_title, text_title_end, wiki_title, word_count};
+use crate::vault::{Chapter, Kind, Vault, file_title, text_title_end, word_count};
 
 pub(super) const READING_TEXT_SIZE: TextSize = TextSize::Lg;
 // MarkdownRenderer uses this leading for its body.
@@ -32,8 +30,17 @@ pub(super) const READING_LINE_SPACING: f32 = 1.6;
 
 pub(super) enum ReadingMode {
     Plain,
-    Chapter,
-    WikiBlock(Range<usize>),
+    Chapter {
+        start: usize,
+    },
+    Wiki,
+    Editing {
+        start: usize,
+        chapter: bool,
+        cursor: usize,
+        visual: Rc<super::visual_text::VisualText>,
+        selection: Range<usize>,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -55,6 +62,16 @@ pub(super) fn reveal_caret(
     let Some(caret) = input.caret_bounds() else {
         return false;
     };
+    reveal_visual_caret(caret, scroll, padding, mode, window)
+}
+
+fn reveal_visual_caret(
+    caret: Bounds<Pixels>,
+    scroll: &ScrollHandle,
+    padding: &Rc<Cell<(Pixels, Pixels)>>,
+    mode: CaretReveal,
+    window: &mut Window,
+) -> bool {
     let viewport = scroll.bounds();
     let offset = scroll.offset();
     let (mut top, mut bottom) = padding.get();
@@ -405,23 +422,29 @@ impl Workspace {
             (Kind::Outline, false) => self
                 .structured_outline(slot, path, vault, cx)
                 .into_any_element(),
-            (Kind::Wiki, true) => self.wiki_body_editor(slot, path, text, cx),
+            (Kind::Text | Kind::Wiki, true) => {
+                let editor = &pane.editors[path];
+                let start = if entry.kind == Kind::Text {
+                    text.len() - body_without_title(text, &[&entry.title, &file_title(path)]).len()
+                } else {
+                    0
+                };
+                self.live_editor(slot, editor, start, false, cx)
+            }
             (_, true) => self.editor_view(slot, &pane.editors[path], cx),
             _ => {
-                let wiki_body = (entry.kind == Kind::Wiki).then(|| crate::vault::wiki_body(text));
-                let text = wiki_body.as_deref().unwrap_or(text);
-                let source_title = if entry.kind == Kind::Wiki {
-                    wiki_title(text).unwrap_or_else(|| file_title(path))
+                let wiki_text = (entry.kind == Kind::Wiki && editor.is_none())
+                    .then(|| vault.editor_text(path, text));
+                let text = wiki_text.as_deref().unwrap_or(text);
+                let (body, mode) = if entry.kind == Kind::Wiki {
+                    (text, ReadingMode::Wiki)
                 } else {
-                    file_title(path)
+                    (
+                        body_without_title(text, &[&entry.title, &file_title(path)]),
+                        ReadingMode::Plain,
+                    )
                 };
-                let body = self.reading_view(
-                    slot,
-                    path,
-                    body_without_title(text, &[&entry.title, &source_title]),
-                    ReadingMode::Plain,
-                    cx,
-                );
+                let body = self.reading_view(slot, path, body, mode, cx);
                 self.click_to_edit(slot, path, body, cx)
             }
         };
@@ -440,7 +463,6 @@ impl Workspace {
                         div().absolute().inset_0().child(body).into_any_element()
                     } else {
                         self.writing_surface(slot, path, vault, body, cx)
-                            .into_any_element()
                     })
                     .children(manuscript_panel),
             )
@@ -540,6 +562,8 @@ impl Workspace {
                     .map_or(vault.entries[&path].text.as_str(), |editor| {
                         editor.input.read(cx).text()
                     });
+                let body = body_without_title(text, &[&chapter.title, &file_title(&path)]);
+                let start = text.len() - body.len();
                 let child = column()
                     .id(("chapter", index))
                     .gap_3()
@@ -549,13 +573,13 @@ impl Workspace {
                         if let Some(editor) = editor.filter(|editor| {
                             first && editor.input.read(cx).focus().is_focused(window)
                         }) {
-                            self.editor_view(slot, editor, cx)
+                            self.live_editor(slot, editor, start, true, cx)
                         } else {
                             let body = self.reading_view(
                                 slot,
                                 &path,
-                                body_without_title(text, &[&chapter.title, &file_title(&path)]),
-                                ReadingMode::Chapter,
+                                body,
+                                ReadingMode::Chapter { start },
                                 cx,
                             );
                             self.click_to_edit(slot, &path, body, cx)
@@ -789,7 +813,9 @@ impl Workspace {
         let hover_geometry = source.clone();
         let entity = source.clone();
         let scroll = self.panes[slot].scroll.clone();
-        let rule = cx.theme().colors.fg_muted;
+        let reference_color = cx.theme().colors.fg_muted;
+        let link_color = cx.theme().colors.link.opacity(0.4);
+        let rule = cx.theme().underline_thickness();
 
         div()
             .id(("editor-input", editor_id))
@@ -804,11 +830,11 @@ impl Workspace {
                             .any(|bounds| bounds.contains(&event.position))
                     });
                     if let Some(mention) = target {
-                        view.show_reference_hover(
+                        view.show_link_hover(
                             slot,
-                            WikiHover {
+                            LinkHover {
                                 source: hover_id.clone(),
-                                path: mention.target.clone(),
+                                target: HoverTarget::Document(mention.target.clone()),
                                 range: mention.span.clone(),
                                 location: event.position,
                                 on_card: false,
@@ -816,13 +842,13 @@ impl Workspace {
                             cx,
                         );
                     } else {
-                        view.leave_reference_hover(slot, &hover_id, cx);
+                        view.leave_link_hover(slot, &hover_id, cx);
                     }
                 }),
             )
             .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
                 if !hovered {
-                    view.leave_reference_hover(slot, &leave_id, cx);
+                    view.leave_link_hover(slot, &leave_id, cx);
                 }
             }))
             .on_mouse_down(
@@ -867,7 +893,23 @@ impl Workspace {
                                     if bounds.bottom() >= viewport.top()
                                         && bounds.top() <= viewport.bottom()
                                     {
-                                        references::paint_reference(bounds, rule, window);
+                                        if mention.automatic {
+                                            references::paint_reference(
+                                                bounds,
+                                                reference_color,
+                                                window,
+                                            );
+                                        } else {
+                                            let origin = gpui::point(
+                                                bounds.left(),
+                                                (bounds.bottom() - px(4.)).round(),
+                                            );
+                                            let line = Bounds::new(
+                                                origin,
+                                                gpui::size(bounds.size.width, rule),
+                                            );
+                                            window.paint_quad(gpui::fill(line, link_color));
+                                        }
                                     }
                                 }
                             }
@@ -879,106 +921,166 @@ impl Workspace {
             })
     }
 
-    fn editor_view(&self, slot: usize, editor: &Editor, cx: &Context<Self>) -> AnyElement {
-        let prose = self.is_prose(editor);
-        let highlight_selection = editor.highlight_selection.clone();
-        let entity = editor.input.clone();
+    fn live_editor(
+        &self,
+        slot: usize,
+        editor: &Editor,
+        start: usize,
+        chapter: bool,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let field = editor.input.read(cx);
+        let visual = editor.visual.clone();
+        let painted = self.reading_view(
+            slot,
+            &editor.path,
+            &field.text()[start..],
+            ReadingMode::Editing {
+                start,
+                chapter,
+                cursor: field.text().floor_char_boundary(
+                    visual
+                        .editing_offset(field.cursor(), &field.selection())
+                        .min(field.text().len()),
+                ),
+                visual: visual.clone(),
+                selection: field.selection(),
+            },
+            cx,
+        );
+        let input = editor.input.clone();
+        let drag_input = input.clone();
+        let paint_input = input.clone();
+        let down = visual.clone();
+        let drag = visual.clone();
+        let clear = visual.clone();
         let scroll = self.panes[slot].scroll.clone();
         let padding = self.panes[slot].writing_padding.clone();
         let reveal = editor.reveal.clone();
-        let writing = &self.appearance.typography;
-        let break_color = cx.theme().colors.fg_muted;
-        let font_size = px(writing.writing_size);
-        let line_height = px(writing.line_height);
-        let scene_font = gpui::font(cx.theme().font_family.clone());
-        let breaks = prose.then(|| {
-            editor
-                .markdown
-                .borrow_mut()
-                .scene_breaks(editor.input.read(cx).text())
-        });
-
-        self.reference_input(slot, &editor.path, &editor.input, cx)
-            .w_full()
-            .text_size(font_size)
-            .line_height(line_height)
-            .when(prose, |element| {
-                element
+        let color = cx.theme().colors.focus;
+        div()
+            .id(("visual-editor", input.entity_id()))
+            .debug_selector(|| "visual-markdown-editor".into())
+            .relative()
+            .min_h(px(self.appearance.typography.line_height))
+            .cursor_text()
+            .when(chapter || editor.wiki_saved_source.is_none(), |surface| {
+                surface
                     .key_context("TwomeProse")
                     .capture_key_down(cx.listener(move |view, event, window, cx| {
                         view.handle_editor_key(slot, event, window, cx)
                     }))
             })
+            // Keep the text field's input handler, history and clipboard on the same focus handle.
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .opacity(0.)
+                    .child(input.clone()),
+            )
+            .child(
+                div()
+                    .id("rendered-input")
+                    .occlude()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |_, event: &MouseDownEvent, window, cx| {
+                            if event.modifiers.secondary(cx) {
+                                return;
+                            }
+                            down.reset_navigation();
+                            let field = input.read(cx);
+                            let offset = down
+                                .offset(event.position)
+                                .unwrap_or(start)
+                                .min(field.text().len());
+                            let original = field.cursor();
+                            let anchor = if event.modifiers.shift {
+                                original
+                            } else {
+                                offset
+                            };
+                            down.anchor.set(Some(anchor));
+                            window.focus(&field.focus().clone(), cx);
+                            input.update(cx, |input, cx| {
+                                input.select(anchor.min(offset)..anchor.max(offset), cx)
+                            });
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_move(cx.listener(move |_, event: &gpui::MouseMoveEvent, _, cx| {
+                        if event.pressed_button == Some(MouseButton::Left)
+                            && let Some(anchor) = drag.anchor.get()
+                            && let Some(offset) = drag.offset(event.position)
+                        {
+                            let offset = offset.min(drag_input.read(cx).text().len());
+                            drag_input.update(cx, |input, cx| {
+                                input.select(anchor.min(offset)..anchor.max(offset), cx)
+                            });
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        canvas(move |_, _, _| clear.clear(), |_, _, _, _| {})
+                            .absolute()
+                            .inset_0(),
+                    )
+                    .child(painted),
+            )
+            .child(
+                canvas(
+                    |_, _, _| (),
+                    move |bounds, (), window, cx| {
+                        let input = paint_input.read(cx);
+                        if !input.focus().is_focused(window) {
+                            return;
+                        }
+                        let caret = visual.caret(input.cursor()).or_else(|| {
+                            input.text().trim().is_empty().then(|| {
+                                Bounds::new(
+                                    bounds.origin,
+                                    gpui::size(px(1.5), window.line_height()),
+                                )
+                            })
+                        });
+                        if let Some(caret) = caret {
+                            if input.selection().is_empty() {
+                                window.paint_quad(gpui::fill(caret, color));
+                            }
+                            if let Some(mode) = reveal.get()
+                                && reveal_visual_caret(caret, &scroll, &padding, mode, window)
+                            {
+                                reveal.set(None);
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .into_any_element()
+    }
+
+    fn editor_view(&self, slot: usize, editor: &Editor, cx: &Context<Self>) -> AnyElement {
+        let input = editor.input.clone();
+        let scroll = self.panes[slot].scroll.clone();
+        let padding = self.panes[slot].writing_padding.clone();
+        let reveal = editor.reveal.clone();
+        let writing = &self.appearance.typography;
+        self.reference_input(slot, &editor.path, &editor.input, cx)
+            .w_full()
+            .text_size(px(writing.writing_size))
+            .line_height(px(writing.line_height))
             .child(
                 canvas(
                     |_, _, _| (),
                     move |_, _, window, cx| {
-                        let input = entity.read(cx);
-                        let viewport = scroll.bounds();
-                        let selection = input.selection();
-                        let focus_line = input
-                            .focus()
-                            .is_focused(window)
-                            .then_some((selection.start, selection.end));
-                        if highlight_selection.replace(focus_line) != focus_line {
-                            window.on_next_frame(|window, _| window.refresh());
-                        }
                         if let Some(mode) = reveal.get()
-                            && reveal_caret(input, &scroll, &padding, mode, window)
+                            && reveal_caret(input.read(cx), &scroll, &padding, mode, window)
                         {
                             reveal.set(None);
-                        }
-                        let break_rows = input
-                            .bounds()
-                            .filter(|field| {
-                                field.bottom() >= viewport.top() && field.top() <= viewport.bottom()
-                            })
-                            .map(|field| {
-                                let rows: Vec<_> = breaks
-                                    .iter()
-                                    .flat_map(|breaks| breaks.iter())
-                                    .filter_map(|range| {
-                                        input
-                                            .bounds_for_range(range.clone())
-                                            .into_iter()
-                                            .next()
-                                            .filter(|bounds| {
-                                                bounds.bottom() >= viewport.top()
-                                                    && bounds.top() <= viewport.bottom()
-                                            })
-                                            .map(|bounds| bounds.top())
-                                    })
-                                    .collect();
-                                (field, rows)
-                            });
-                        if let Some((field, rows)) = break_rows
-                            && !rows.is_empty()
-                        {
-                            let marks = "*  *  *";
-                            let line = window.text_system().shape_line(
-                                marks.into(),
-                                font_size,
-                                &[gpui::TextRun {
-                                    len: marks.len(),
-                                    font: scene_font,
-                                    color: break_color,
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                }],
-                                None,
-                            );
-                            let x = field.origin.x + (field.size.width - line.width) / 2.;
-                            for y in rows {
-                                let _ = line.paint(
-                                    point(x, y),
-                                    line_height,
-                                    gpui::TextAlign::Left,
-                                    None,
-                                    window,
-                                    cx,
-                                );
-                            }
                         }
                     },
                 )
@@ -1001,42 +1103,78 @@ impl Workspace {
         cx: &Context<Self>,
     ) -> AnyElement {
         let colors = cx.theme().colors.clone();
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && !matches!(mode, ReadingMode::Editing { .. }) {
             return div()
                 .text_color(colors.fg_muted)
-                .child("This document is empty.")
+                .child(if matches!(mode, ReadingMode::Editing { .. }) {
+                    "Start writing…"
+                } else {
+                    "This document is empty."
+                })
                 .into_any_element();
         }
         let vault = self.vault.as_ref().unwrap();
-        let drop_cap = matches!(mode, ReadingMode::Chapter);
-        let block_start = match &mode {
-            ReadingMode::WikiBlock(range) => range.start,
-            _ => 0,
+        let drop_cap = matches!(
+            mode,
+            ReadingMode::Chapter { .. } | ReadingMode::Editing { chapter: true, .. }
+        );
+        let scene_breaks = drop_cap
+            || vault
+                .entries
+                .get(path)
+                .is_some_and(|entry| entry.kind == Kind::Text);
+        let document = match &mode {
+            ReadingMode::Editing { visual, .. } => visual.document(vault, path, text),
+            _ => Rc::new(super::live::Document::read(vault, path, text)),
         };
-        let (markdown, point) = if let ReadingMode::WikiBlock(range) = mode {
-            let (markdown, source_offset) = vault.reading_markdown_with_offsets(path, text);
-            let workspace = cx.weak_entity();
-            let page = path.to_owned();
-            let source = Rc::<str>::from(markdown.as_str());
-            let click: Rc<dyn Fn(usize, &mut Window, &mut App)> =
-                Rc::new(move |offset, window, cx| {
-                    let _ = workspace.update(cx, |view, cx| {
-                        if view.panes[slot].document() == Some(page.as_path()) {
-                            let caret = source_offset(offset).min(range.len());
-                            view.edit_wiki_block(
-                                slot,
-                                range.clone(),
-                                false,
-                                Some(caret),
-                                window,
-                                cx,
-                            );
-                        }
+        let (point, visual, active) = match mode {
+            ReadingMode::Wiki | ReadingMode::Chapter { .. } => {
+                let start = match mode {
+                    ReadingMode::Chapter { start } => start,
+                    _ => 0,
+                };
+                let chapter = matches!(mode, ReadingMode::Chapter { .. });
+                let source_offset = document.source_offset.clone();
+                let workspace = cx.weak_entity();
+                let page = path.to_owned();
+                let click: Rc<dyn Fn(usize, &mut Window, &mut App)> =
+                    Rc::new(move |offset, window, cx| {
+                        let _ = workspace.update(cx, |view, cx| {
+                            if chapter || view.panes[slot].document() == Some(page.as_path()) {
+                                view.start_editor(
+                                    slot,
+                                    page.clone(),
+                                    Some(start + source_offset(offset)),
+                                    window,
+                                    cx,
+                                );
+                            }
+                        });
                     });
-                });
-            (markdown, Some((source, click)))
-        } else {
-            (vault.reading_markdown(path, text), None)
+                (Some((document.markdown.clone(), click)), None, None)
+            }
+            ReadingMode::Editing {
+                start,
+                cursor,
+                visual,
+                selection,
+                ..
+            } => {
+                let source_offset = document.source_offset.clone();
+                let visual = references::VisualSelection {
+                    geometry: visual,
+                    source: document.markdown.clone(),
+                    source_offset: Rc::new(move |offset| start + source_offset(offset)),
+                    selection,
+                    literal: None,
+                };
+                (
+                    None,
+                    Some(visual),
+                    Some((start, cursor.saturating_sub(start).min(text.len()))),
+                )
+            }
+            _ => (None, None, None),
         };
         let base = vault.root.join(path.parent().unwrap_or(Path::new("")));
         let from = path.to_owned();
@@ -1048,19 +1186,24 @@ impl Workspace {
             let _ = workspace.update(cx, |view, cx| view.follow(slot, &from, url, window, cx));
         });
         let hover_workspace = cx.weak_entity();
+        let hover_from = path.to_owned();
         let handlers = references::ReferenceHandlers {
             follow,
             point,
+            visual,
             hover: Rc::new(move |source, target, cx| {
                 let _ = hover_workspace.update(cx, |view, cx| {
                     if let Some((range, url, location)) = target
-                        && let Some(path) = crate::vault::internal_path(url)
+                        && let Some(target) = crate::vault::internal_path(url)
+                            .or_else(|| view.vault.as_ref()?.resolve(&hover_from, url, false))
+                            .map(HoverTarget::Document)
+                            .or_else(|| external_link(url).then(|| HoverTarget::External(url.to_owned())))
                     {
-                        view.show_reference_hover(
+                        view.show_link_hover(
                             slot,
-                            WikiHover {
+                            LinkHover {
                                 source,
-                                path,
+                                target,
                                 range,
                                 location,
                                 on_card: false,
@@ -1068,7 +1211,7 @@ impl Workspace {
                             cx,
                         );
                     } else {
-                        view.leave_reference_hover(slot, &source, cx);
+                        view.leave_link_hover(slot, &source, cx);
                     }
                 });
             }),
@@ -1080,92 +1223,190 @@ impl Workspace {
                 .into_any_element();
             ScaledMarkdown { child, rem }
         };
-        let mut content = column()
-            .min_w_0()
-            .gap_3()
-            .text_size(px(writing.writing_size))
-            .line_height(px(writing.writing_size * READING_LINE_SPACING));
-        let tree = markdown_tree(&markdown);
-        let reader = MarkdownReader::joined(&markdown, &tree);
-        let mut blocks = Vec::new();
-        for node in tree.children().into_iter().flatten() {
-            if let mdast::Node::Blockquote(quote) = node
-                && let Some((kind, parts)) = alert(quote)
-            {
-                let mut body = Vec::new();
-                for part in &parts {
-                    reader.block(part, &mut body);
-                }
-                blocks.push(MarkdownBlock::Alert { kind, body });
-                continue;
-            }
-            if is_toc(node, &markdown) {
-                blocks.push(MarkdownBlock::Toc(reader.headings.clone()));
-                continue;
-            }
-            reader.block(node, &mut blocks);
-        }
-        let decorated = if drop_cap {
-            blocks
-                .iter_mut()
-                .enumerate()
-                .find(|(_, block)| matches!(block, MarkdownBlock::Paragraph(_)))
-                .and_then(|(index, block)| take_drop_cap(block).map(|initial| (index, initial)))
-        } else {
-            None
-        };
+        let font_size = px(writing.writing_size);
+        let leading = (font_size * READING_LINE_SPACING).round();
+        let gap = rem * 0.75;
+        let mut content = column().min_w_0().text_size(font_size).line_height(leading);
         let render_blocks = |index: usize, blocks: &[MarkdownBlock]| {
             renderer(references::render_blocks(
-                SharedString::from(format!("{block_start}/{index}/{}", path.display())),
+                SharedString::from(format!("{index}/{}", path.display())),
                 blocks.to_vec(),
                 handlers.clone(),
                 cx,
             ))
         };
-        let mut cursor = 0;
-        for end in 0..=blocks.len() {
-            let is_break = matches!(blocks.get(end), Some(MarkdownBlock::Rule));
-            let drop_cap = decorated.as_ref().filter(|(index, _)| *index == end);
-            if !is_break && drop_cap.is_none() && end < blocks.len() {
+        let active_block = active.and_then(|(_, caret)| document.active_block(caret));
+        let geometry = handlers
+            .visual
+            .as_ref()
+            .map(|visual| visual.geometry.clone());
+        let start = active.map_or(0, |(start, _)| start);
+        let blank = |span: Range<usize>| {
+            let raw = text[span.clone()].to_owned();
+            let geometry = geometry.clone();
+            div()
+                .debug_selector(|| "markdown-blank-line".into())
+                .w_full()
+                .h(leading)
+                .children(geometry.map(|geometry| {
+                    canvas(
+                        move |bounds, window, _| {
+                            let mut positions = vec![(px(0.), start + span.start)];
+                            if !raw.is_empty() {
+                                let runs = [window.text_style().to_run(raw.len())];
+                                let line = window.text_system().shape_line(
+                                    raw.clone().into(),
+                                    font_size,
+                                    &runs,
+                                    None,
+                                );
+                                positions.extend(raw.char_indices().skip(1).map(|(index, _)| {
+                                    (line.x_for_index(index), start + span.start + index)
+                                }));
+                                positions.push((line.width, start + span.end));
+                            }
+                            geometry.add_blank(bounds, positions);
+                        },
+                        |_, _, _, _| {},
+                    )
+                    .size_full()
+                }))
+        };
+
+        let mut previous = None;
+        let mut opening_seen = false;
+        for (index, block) in document.blocks.iter().enumerate() {
+            let literal = active_block == Some(index) && block.shows_literal(text);
+            if block.nodes.is_empty() && !literal {
                 continue;
             }
-            if cursor < end {
-                content = content.child(render_blocks(cursor, &blocks[cursor..end]));
+            let lines = super::live::blank_lines(
+                text,
+                previous.unwrap_or(0),
+                block.span.start,
+                previous.is_some(),
+                false,
+            );
+            if previous.is_some() && lines.is_empty() {
+                content = content.child(div().h(gap));
             }
-            if is_break {
-                content = content.child(
-                    div()
-                        .py_2()
-                        .text_center()
-                        .text_color(colors.fg_muted)
-                        .child("*  *  *"),
-                );
-            } else if let Some((_, initial)) = drop_cap {
-                let size = writing.writing_size * 3.;
-                content = content.child(
-                    row()
-                        .items_start()
-                        .gap_2()
-                        .child(
-                            div()
-                                .debug_selector(|| "chapter-drop-cap".into())
-                                .flex_shrink_0()
-                                .text_size(px(size))
-                                .line_height(px(size))
-                                .text_color(colors.accent)
-                                .child(initial.clone()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(render_blocks(end, &blocks[end..=end])),
-                        ),
-                );
-            }
-            cursor = end + 1;
+            content = content.children(lines.into_iter().map(&blank));
+
+            let opening = block.nodes.iter().find_map(|node| match node {
+                MarkdownBlock::Paragraph(paragraph) => Some(paragraph),
+                _ => None,
+            });
+            let decorate = drop_cap && !opening_seen && opening.is_some();
+            opening_seen |= opening.is_some();
+            let id = SharedString::from(format!("{index}/{}/{}", slot, path.display()));
+            let child = if literal {
+                let mut raw = text[block.span.clone()].to_owned();
+                if raw.is_empty() || raw.ends_with('\n') {
+                    raw.push('\u{200b}');
+                }
+                let mut literal_handlers = handlers.clone();
+                literal_handlers.visual.as_mut().unwrap().literal =
+                    Some(start + block.span.start..start + block.span.end);
+                let mut styles = super::live::source_highlights(&raw, cx);
+                let mut links: Vec<_> = vault
+                    .editor_references(path, text)
+                    .iter()
+                    .filter_map(|mention| {
+                        let from = mention.span.start.max(block.span.start);
+                        let to = mention.span.end.min(block.span.end);
+                        (from < to).then(|| {
+                            let range = from - block.span.start..to - block.span.start;
+                            if !mention.automatic {
+                                styles.push((range.clone(), ely_documents::Style::Link));
+                            }
+                            (range, mention.url())
+                        })
+                    })
+                    .collect();
+                for link in crate::vault::written_links(&raw)
+                    .into_iter()
+                    .filter(|link| !link.wiki && !link.label_span.is_empty() && external_link(&link.target))
+                {
+                    styles.push((link.label_span.clone(), ely_documents::Style::Link));
+                    links.push((link.label_span, link.target));
+                }
+                let inline = ely_documents::Inline {
+                    text: raw,
+                    styles,
+                    links,
+                    sources: Vec::new(),
+                };
+                if let Some(initial) = decorate.then(|| drop_cap_initial(&inline)).flatten() {
+                    super::drop_cap::DropCap {
+                        paragraph: Rc::new(inline),
+                        initial,
+                        handlers: literal_handlers,
+                        id: id.into(),
+                    }
+                    .into_any_element()
+                } else {
+                    let role = block.heading.map_or(
+                        references::InlineRole::Paragraph,
+                        references::InlineRole::Heading,
+                    );
+                    let child = references::formatted_fragment(
+                        id.into(),
+                        &inline,
+                        role,
+                        &literal_handlers,
+                        &colors,
+                        cx.theme().text_size(READING_TEXT_SIZE),
+                        cx.theme().underline_thickness(),
+                        None,
+                    );
+                    ScaledMarkdown { child, rem }.into_any_element()
+                }
+            } else if scene_breaks && matches!(block.nodes.as_slice(), [MarkdownBlock::Rule]) {
+                div()
+                    .py_2()
+                    .text_center()
+                    .text_color(colors.fg_muted)
+                    .child("*  *  *")
+                    .into_any_element()
+            } else if decorate
+                && let Some(paragraph) = opening
+                && let Some(initial) = drop_cap_initial(paragraph)
+                && let Some(at) = block
+                    .nodes
+                    .iter()
+                    .position(|node| matches!(node, MarkdownBlock::Paragraph(_)))
+            {
+                let cap = super::drop_cap::DropCap {
+                    paragraph: Rc::new(paragraph.clone()),
+                    initial,
+                    handlers: handlers.clone(),
+                    id: id.into(),
+                };
+                column()
+                    .gap(gap)
+                    .children((at > 0).then(|| render_blocks(index, &block.nodes[..at])))
+                    .child(cap)
+                    .children(
+                        (at + 1 < block.nodes.len())
+                            .then(|| render_blocks(index, &block.nodes[at + 1..])),
+                    )
+                    .into_any_element()
+            } else {
+                render_blocks(index, &block.nodes).into_any_element()
+            };
+            content = content.child(child);
+            previous = Some(block.span.end);
         }
-        content.into_any_element()
+        let lines = super::live::blank_lines(
+            text,
+            previous.unwrap_or(0),
+            text.len(),
+            previous.is_some(),
+            true,
+        );
+        content
+            .children(lines.into_iter().map(blank))
+            .into_any_element()
     }
 }
 
@@ -1186,16 +1427,13 @@ pub(super) fn body_without_title<'a>(text: &'a str, titles: &[&str]) -> &'a str 
     text
 }
 
-fn take_drop_cap(block: &mut MarkdownBlock) -> Option<String> {
+fn drop_cap_initial(paragraph: &ely_documents::Inline) -> Option<usize> {
     static INITIAL: std::sync::LazyLock<regex::Regex> =
         std::sync::LazyLock::new(|| regex::Regex::new(r#"^[“‘"«‹']*\p{L}\p{M}*"#).unwrap());
-    let MarkdownBlock::Paragraph(paragraph) = block else {
-        return None;
-    };
     let end = INITIAL.find(&paragraph.text)?.end();
-    if end == paragraph.text.len()
-        || paragraph.links.iter().any(|(range, _)| range.start < end)
-        || paragraph.styles.iter().any(|(range, style)| {
+    (end < paragraph.text.len()
+        && !paragraph.links.iter().any(|(range, _)| range.start < end)
+        && !paragraph.styles.iter().any(|(range, style)| {
             range.start < end
                 && matches!(
                     style,
@@ -1203,46 +1441,20 @@ fn take_drop_cap(block: &mut MarkdownBlock) -> Option<String> {
                         | ely_documents::Style::Math
                         | ely_documents::Style::Footnote
                 )
-        })
-    {
-        return None;
-    }
-    let initial = paragraph.text.drain(..end).collect();
-    paragraph.styles.retain_mut(|(range, _)| {
-        *range = range.start.saturating_sub(end)..range.end.saturating_sub(end);
-        range.start < range.end
-    });
-    for (range, _) in &mut paragraph.links {
-        *range = range.start - end..range.end - end;
-    }
-    paragraph.sources.clear();
-    Some(initial)
+        }))
+    .then_some(end)
 }
 
-#[cfg(test)]
 #[test]
-fn drop_caps_preserve_unicode_and_later_inline_ranges() {
-    use ely_documents::{Inline, Style};
+fn drop_caps_keep_the_full_unicode_initial_and_skip_linked_openings() {
     let lead = "“E\u{301}";
-    let start = lead.len();
-    let mut block = MarkdownBlock::Paragraph(Inline {
+    let mut paragraph = ely_documents::Inline {
         text: format!("{lead}lan” and more"),
-        styles: vec![(0..start + 4, Style::Emphasis)],
-        links: vec![(start + 8..start + 12, "https://example.com".into())],
-        ..Inline::default()
-    });
-    assert_eq!(take_drop_cap(&mut block).as_deref(), Some(lead));
-    let MarkdownBlock::Paragraph(paragraph) = &block else {
-        unreachable!()
+        ..Default::default()
     };
-    assert_eq!(paragraph.text, "lan” and more");
-    assert_eq!(paragraph.styles, [(0..4, Style::Emphasis)]);
-    assert_eq!(paragraph.links[0].0, 8..12);
-
-    let mut linked = MarkdownBlock::Paragraph(Inline {
-        text: "Linked opening".into(),
-        links: vec![(0..6, "https://example.com".into())],
-        ..Inline::default()
-    });
-    assert!(take_drop_cap(&mut linked).is_none());
+    assert_eq!(drop_cap_initial(&paragraph), Some(lead.len()));
+    paragraph
+        .links
+        .push((0..lead.len(), "https://example.com".into()));
+    assert_eq!(drop_cap_initial(&paragraph), None);
 }

@@ -1,17 +1,17 @@
-use std::{ops::Range, path::Path};
+use std::path::Path;
 
 use anyhow::{Context as _, Result, ensure};
 
 use ely_core::{
     buttons::{Button, IconButton},
-    forms::{History, InputEvent, TextInput},
+    forms::TextInput,
     layout::ScrollArea,
     primitives::IconName,
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    AnyElement, Context, IntoElement, MouseButton, ParentElement, SharedString, Styled, Window,
-    div, prelude::*, px,
+    AnyElement, Context, IntoElement, MouseButton, ParentElement, SharedString, Styled, div,
+    prelude::*, px,
 };
 
 use crate::config::corner_radius;
@@ -584,6 +584,7 @@ impl Workspace {
                                                                     super::view::preview_excerpt(
                                                                         "category-excerpt",
                                                                         excerpt,
+                                                                        cx,
                                                                     ),
                                                                 )
                                                         })
@@ -1027,459 +1028,34 @@ impl Workspace {
     }
 }
 
-pub(super) struct WikiDraft {
-    pub(super) saved_source: String,
-    pub(super) history: History<WikiRevision>,
-}
-
-impl WikiDraft {
-    pub(super) fn new(saved_source: String) -> Self {
-        Self {
-            saved_source,
-            history: History::default(),
-        }
-    }
-}
-
-pub(super) struct WikiRevision {
-    source: String,
-    selection: Range<usize>,
-}
-
-pub(super) struct WikiBlock {
-    pub(super) input: gpui::Entity<TextInput>,
-    range: Range<usize>,
-    written: String,
-    separator: &'static str,
-    _changes: gpui::Subscription,
-}
-
-impl WikiBlock {
-    pub(super) fn cursor(&self, cx: &gpui::App) -> usize {
-        let offset = self.input.read(cx).cursor();
-        self.document_selection(offset..offset).start
-    }
-
-    pub(super) fn matches(&self, source: &str) -> bool {
-        source.get(self.range.clone()) == Some(self.written.as_str())
-    }
-
-    fn document_selection(&self, selection: Range<usize>) -> Range<usize> {
-        let start = self.range.start + self.written.len().min(self.separator.len());
-        start + selection.start..start + selection.end
-    }
-
-    fn restore(&mut self, source: &str, revision: &WikiRevision) -> Option<(String, Range<usize>)> {
-        // Keep the field open only when the change belongs to this block.
-        if !self.matches(source) {
-            return None;
-        }
-        let replacement = revision
-            .source
-            .strip_prefix(&source[..self.range.start])?
-            .strip_suffix(&source[self.range.end..])?;
-        let text = if replacement.is_empty() {
-            ""
-        } else {
-            replacement.strip_prefix(self.separator)?
-        };
-        let start = self.range.start + replacement.len().min(self.separator.len());
-        let selection = revision.selection.start.checked_sub(start)?
-            ..revision.selection.end.checked_sub(start)?;
-        if selection.end > text.len() {
-            return None;
-        }
-        self.range.end = self.range.start + replacement.len();
-        self.written = replacement.to_owned();
-        Some((text.to_owned(), selection))
-    }
-}
-
 impl Workspace {
-    pub(super) fn close_wiki_block(&mut self, slot: usize, cx: &mut Context<Self>) -> bool {
-        let pane = &mut self.panes[slot];
-        if let Some(block) = pane.wiki_block.take() {
-            pane.wiki_caret = Some(block.cursor(cx));
-            self.clear_hover(slot);
-            cx.notify();
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn resume_wiki_block(
-        &mut self,
-        slot: usize,
-        offset: usize,
-        window: &mut Window,
+    pub(super) fn tab_wiki_block(
+        input: &gpui::Entity<TextInput>,
+        backwards: bool,
         cx: &mut Context<Self>,
     ) {
-        use super::documents::body_without_title;
         use ely_documents::{markdown_tree, mdast::Node};
 
-        let Some(editor) = self.panes[slot].editor() else {
-            return;
-        };
-        let source = editor.input.read(cx).text();
-        let offset = source.floor_char_boundary(offset.min(source.len()));
-        let title = &self.vault.as_ref().unwrap().entries[&editor.path].title;
-        let heading = crate::vault::wiki_title(source).unwrap_or_else(|| title.clone());
-        let start = source.len() - body_without_title(source, &[title, &heading]).len();
-        let tree = markdown_tree(&source[start..]);
-        let mut blocks = tree
+        let field = input.read(cx);
+        let cursor = field.cursor();
+        let tree = markdown_tree(field.text());
+        let mut starts = tree
             .children()
             .into_iter()
             .flatten()
-            .filter(|node| !matches!(node, Node::Definition(_)));
-        let range = blocks
-            .find(|node| start + node.position().end >= offset)
-            .map(|node| start + node.position().start..start + node.position().end);
-        if let Some(range) = range {
-            let caret = offset.saturating_sub(range.start);
-            self.edit_wiki_block(slot, range, false, Some(caret), window, cx);
+            .filter(|node| !matches!(node, Node::Definition(_) | Node::Html(_)))
+            .map(|node| node.position().start);
+        let next = if backwards {
+            starts
+                .rev()
+                .filter(|start| *start <= cursor)
+                .nth(1)
+                .unwrap_or(0)
         } else {
-            let end = source.len();
-            self.edit_wiki_block(slot, end..end, true, None, window, cx);
-        }
-    }
-
-    pub(super) fn wiki_body_editor(
-        &self,
-        slot: usize,
-        path: &Path,
-        source: &str,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        use super::documents::{
-            READING_LINE_SPACING, ReadingMode, body_without_title, reveal_caret,
+            starts
+                .find(|start| *start > cursor)
+                .unwrap_or(field.text().len())
         };
-        use ely_documents::{markdown_tree, mdast::Node};
-
-        let entry = &self.vault.as_ref().unwrap().entries[path];
-        let heading = crate::vault::wiki_title(source).unwrap_or_else(|| entry.title.clone());
-        let start = source.len() - body_without_title(source, &[&entry.title, &heading]).len();
-        let tree = markdown_tree(&source[start..]);
-        let definitions: String = tree
-            .children()
-            .into_iter()
-            .flatten()
-            .filter(|node| matches!(node, Node::Definition(_)))
-            .map(|node| {
-                format!(
-                    "\n\n{}",
-                    &source[start + node.position().start..start + node.position().end]
-                )
-            })
-            .collect();
-        let active = self.panes[slot]
-            .wiki_block
-            .as_ref()
-            .filter(|block| block.matches(source));
-        let writing = &self.appearance.typography;
-        let body_size = px(writing.writing_size);
-        let mut layout = column()
-            .min_w_0()
-            .gap_3()
-            .text_size(body_size)
-            .line_height(body_size * READING_LINE_SPACING);
-        let render_range = |range: std::ops::Range<usize>| {
-            let raw = &source[range.clone()];
-            let tree = markdown_tree(raw);
-            tree.children()
-                .into_iter()
-                .flatten()
-                .filter(|node| !matches!(node, Node::Definition(_)))
-                .map(|node| {
-                    let span =
-                        (range.start + node.position().start)..(range.start + node.position().end);
-                    let rendered = format!("{}{}", &source[span.clone()], definitions);
-                    let page = path.to_owned();
-                    let mode = ReadingMode::WikiBlock(span.clone());
-                    div()
-                        .id(("wiki-body-block", span.start))
-                        .debug_selector(|| "wiki-rendered-block".to_owned())
-                        .cursor_text()
-                        .on_click(
-                            cx.listener(move |view, event: &gpui::ClickEvent, window, cx| {
-                                if !event.modifiers().modified()
-                                    && view.panes[slot].document() == Some(page.as_path())
-                                {
-                                    view.edit_wiki_block(
-                                        slot,
-                                        span.clone(),
-                                        false,
-                                        Some(0),
-                                        window,
-                                        cx,
-                                    );
-                                    if let Some(block) = &view.panes[slot].wiki_block {
-                                        let input = block.input.downgrade();
-                                        let position = event.position();
-                                        window.on_next_frame(move |window, cx| {
-                                            if let Some(input) = input.upgrade() {
-                                                input.update(cx, |input, cx| {
-                                                    if input.focus().is_focused(window) {
-                                                        let caret =
-                                                            input.offset_for_point(position);
-                                                        input.select(caret..caret, cx);
-                                                    }
-                                                });
-                                            }
-                                        });
-                                    }
-                                }
-                            }),
-                        )
-                        .child(self.reading_view(slot, path, &rendered, mode, cx))
-                })
-                .collect::<Vec<_>>()
-        };
-        if let Some(block) = active {
-            let scroll = self.panes[slot].scroll.clone();
-            let padding = self.panes[slot].writing_padding.clone();
-            let input = block.input.clone();
-            let tree = markdown_tree(input.read(cx).text());
-            let heading = match tree.children().map(Vec::as_slice) {
-                Some([Node::Heading(heading)]) => Some(heading.depth),
-                _ => None,
-            };
-            let reveal = self.panes[slot].editor().unwrap().reveal.clone();
-            layout = layout.children(render_range(
-                start.min(block.range.start)..block.range.start,
-            ));
-            layout = layout.child(
-                div()
-                    .debug_selector(|| "wiki-source-block".to_owned())
-                    .when_some(heading, |field, level| {
-                        // Keep the source block aligned with the rendered heading.
-                        let scale = super::references::heading_scale(level);
-                        field
-                            .pt(self.reading_rem(cx) * 0.5)
-                            .text_size(body_size * scale)
-                            .line_height(gpui::relative(1.3))
-                            .font_weight(gpui::FontWeight::BOLD)
-                    })
-                    .relative()
-                    .child(self.reference_input(slot, path, &block.input, cx))
-                    .child(
-                        gpui::canvas(
-                            |_, _, _| (),
-                            move |_, _, window, cx| {
-                                if let Some(mode) = reveal.get()
-                                    && reveal_caret(input.read(cx), &scroll, &padding, mode, window)
-                                {
-                                    reveal.set(None);
-                                }
-                            },
-                        )
-                        .absolute()
-                        .inset_0(),
-                    ),
-            );
-            layout = layout.children(render_range(block.range.end..source.len()));
-        } else {
-            layout = layout.children(render_range(start..source.len()));
-        }
-
-        if active.is_none_or(|block| block.range.end < source.len()) {
-            let end = source.len();
-            layout = layout.child(
-                div()
-                    .id("append-wiki-block")
-                    .cursor_text()
-                    .min_h(px(24.))
-                    .child(if source[start..].trim().is_empty() {
-                        "Start writing…"
-                    } else {
-                        ""
-                    })
-                    .text_color(cx.theme().colors.fg_muted)
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.edit_wiki_block(slot, end..end, true, None, window, cx);
-                    })),
-            );
-        }
-        layout.into_any_element()
-    }
-
-    pub(super) fn edit_wiki_block(
-        &mut self,
-        slot: usize,
-        range: Range<usize>,
-        append: bool,
-        caret: Option<usize>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(editor) = self.panes[slot].editor() else {
-            return;
-        };
-        let source = editor.input.read(cx).text();
-        let Some(written) = source.get(range.clone()).map(str::to_owned) else {
-            return;
-        };
-        let separator = if !append || source.is_empty() || source.ends_with("\n\n") {
-            ""
-        } else if source.ends_with('\n') {
-            "\n"
-        } else {
-            "\n\n"
-        };
-        let input = cx.new(|cx| {
-            let mut field = TextInput::new(window, cx)
-                .label("Wiki Markdown block")
-                .multi_line(1, usize::MAX)
-                .highlighter(super::live::source_highlights);
-            field.set_text(&written, cx);
-            if let Some(caret) = caret {
-                let caret = written.floor_char_boundary(caret.min(written.len()));
-                field.select(caret..caret, cx);
-            }
-            field
-        });
-        let changes = cx.subscribe(&input, move |view, input, event, cx| {
-            let Some(slot) = view.panes.iter().position(|pane| {
-                pane.wiki_block
-                    .as_ref()
-                    .is_some_and(|block| block.input == input)
-            }) else {
-                return;
-            };
-            match event {
-                InputEvent::Changed => view.write_wiki_block(slot, cx),
-                InputEvent::Blur if view.form.is_none_or(|(owner, _)| owner != slot) => {
-                    view.close_wiki_block(slot, cx);
-                }
-                InputEvent::Focus => view.active = slot,
-                _ => {}
-            }
-        });
-        window.focus(&input.read(cx).focus().clone(), cx);
-        self.clear_hover(slot);
-        self.panes[slot].wiki_block = Some(WikiBlock {
-            input,
-            range,
-            written,
-            separator,
-            _changes: changes,
-        });
-        self.active = slot;
-        cx.notify();
-    }
-
-    fn write_wiki_block(&mut self, slot: usize, cx: &mut Context<Self>) {
-        let pane = &mut self.panes[slot];
-        let Some(editor) = pane
-            .selected_editor
-            .as_ref()
-            .and_then(|path| pane.editors.get_mut(path))
-        else {
-            return;
-        };
-        let Some(wiki) = &mut editor.wiki else { return };
-        let document = editor.input.clone();
-        let Some(block) = &mut pane.wiki_block else {
-            return;
-        };
-        if !block.matches(document.read(cx).text()) {
-            self.set_status(
-                anyhow::anyhow!("The wiki text changed while this block was open"),
-                cx,
-            );
-            return;
-        }
-        let field = block.input.read(cx);
-        let text = field.text();
-        let written = if text.is_empty() {
-            String::new()
-        } else {
-            format!("{}{text}", block.separator)
-        };
-        if written == block.written {
-            return;
-        }
-        let mut source = document.read(cx).text().to_owned();
-        let selection = block.document_selection(field.edited_from());
-        let after = field.selection();
-        let end = block.range.start + written.len();
-        let previous = WikiRevision {
-            source: source.clone(),
-            selection,
-        };
-        source.replace_range(block.range.clone(), &written);
-        // Keep history at the article level so changing blocks does not lose it.
-        // Each committed input change becomes one step, including paste and IME commits.
-        wiki.history.record(previous, false);
-        block.range.end = end;
-        block.written = written;
-        let selection = block.document_selection(after);
-        document.update(cx, |input, cx| {
-            input.set_text(source, cx);
-            input.select(selection, cx);
-        });
-        self.clear_hover(slot);
-        cx.notify();
-    }
-
-    pub(super) fn step_wiki_history(
-        &mut self,
-        slot: usize,
-        redo: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let pane = &mut self.panes[slot];
-        let Some(editor) = pane
-            .selected_editor
-            .as_ref()
-            .and_then(|path| pane.editors.get_mut(path))
-        else {
-            return false;
-        };
-        let Some(wiki) = &mut editor.wiki else {
-            return false;
-        };
-        let document = editor.input.clone();
-        let field = document.read(cx);
-        let current = WikiRevision {
-            source: field.text().to_owned(),
-            selection: pane.wiki_block.as_ref().map_or_else(
-                || field.selection(),
-                |block| block.document_selection(block.input.read(cx).selection()),
-            ),
-        };
-        let old_source = field.text();
-        let revision = if redo {
-            wiki.history.redo(current)
-        } else {
-            wiki.history.undo(current)
-        };
-        let Some(revision) = revision else {
-            return true;
-        };
-        let active = pane.wiki_block.take().and_then(|mut block| {
-            let (text, selection) = block.restore(old_source, &revision)?;
-            Some((block, text, selection))
-        });
-        if let Some((block, text, selection)) = active {
-            block.input.update(cx, |input, cx| {
-                input.set_text(text, cx);
-                input.select(selection, cx);
-            });
-            pane.wiki_block = Some(block);
-        }
-        pane.wiki_caret = Some(revision.selection.end);
-        document.update(cx, |input, cx| {
-            input.set_text(revision.source, cx);
-            input.select(revision.selection, cx);
-        });
-        let focus_document = pane.wiki_block.is_none();
-        self.clear_hover(slot);
-        if focus_document {
-            self.focus_pane(slot, window, cx);
-        }
-        cx.notify();
-        true
+        input.update(cx, |input, cx| input.select(next..next, cx));
     }
 }

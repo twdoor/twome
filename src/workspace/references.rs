@@ -5,14 +5,12 @@ use ely_documents::{Inline, MarkdownBlock, MarkdownRenderer, Style};
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, Bounds, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla,
-    InteractiveText, IntoElement, ParentElement, Pixels, Rems, SharedString, StrikethroughStyle,
+    InteractiveText, IntoElement, ParentElement, Pixels, Rems, StrikethroughStyle,
     Styled, StyledText, TextLayout, UnderlineStyle, Window, canvas, combine_highlights, div, fill,
     point, px, relative, size,
 };
 
-use crate::vault::internal_path;
-
-pub(super) use crate::vault::reference_label_span as label_span;
+use crate::vault::is_automatic_mention;
 
 pub(super) fn paint_reference(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
     let y = (bounds.bottom() - px(4.)).round();
@@ -30,27 +28,37 @@ type HoverReference =
 type PointSource = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 #[derive(Clone)]
+pub(super) struct VisualSelection {
+    pub(super) geometry: Rc<super::visual_text::VisualText>,
+    pub(super) source: Rc<str>,
+    pub(super) source_offset: Rc<dyn Fn(usize) -> usize>,
+    pub(super) selection: Range<usize>,
+    pub(super) literal: Option<Range<usize>>,
+}
+
+#[derive(Clone)]
 pub(super) struct ReferenceHandlers {
     pub(super) follow: FollowLink,
     pub(super) hover: HoverReference,
     pub(super) point: Option<(Rc<str>, PointSource)>,
+    pub(super) visual: Option<VisualSelection>,
 }
 const REFERENCE_BLOCK: &str = "twome-reference-block";
-
-fn wiki_link(url: &str) -> bool {
-    internal_path(url).is_some()
-}
 
 /// Use Ely's custom block hook for headings and interactive text runs.
 /// Surrounding structures, including lists, quotes, and tables, use Ely's layout.
 pub(super) fn render_blocks(
-    id: SharedString,
+    id: impl Into<ElementId>,
     mut blocks: Vec<MarkdownBlock>,
     handlers: ReferenceHandlers,
     cx: &App,
 ) -> MarkdownRenderer {
     let mut replacements = Vec::new();
-    substitute(&mut blocks, &mut replacements, handlers.point.is_some());
+    substitute(
+        &mut blocks,
+        &mut replacements,
+        handlers.point.is_some() || handlers.visual.is_some(),
+    );
     let fallback = handlers.follow.clone();
     let renderer = MarkdownRenderer::blocks(id, Rc::from(blocks))
         .on_link(move |url, window, cx| fallback(url, window, cx));
@@ -113,7 +121,7 @@ fn substitute(
             MarkdownBlock::Heading(_, inline) | MarkdownBlock::Paragraph(inline)
                 if is_heading
                     || pointable
-                    || inline.links.iter().any(|(_, url)| wiki_link(url)) =>
+                    || !inline.links.is_empty() =>
             {
                 if inline.styles.iter().any(|(_, style)| *style == Style::Math) {
                     // Keep Ely's formula layout for inline math.
@@ -122,7 +130,7 @@ fn substitute(
                             && inline
                                 .links
                                 .iter()
-                                .any(|(link, url)| link == range && wiki_link(url))
+                                .any(|(link, url)| link == range && is_automatic_mention(url))
                         {
                             *style = Style::Underline;
                         }
@@ -164,6 +172,13 @@ fn substitute(
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum InlineRole {
+    Paragraph,
+    Heading(u8),
+    DropCap(Pixels),
+}
+
 fn formatted_inline(
     id: ElementId,
     inline: &Inline,
@@ -173,76 +188,158 @@ fn formatted_inline(
     body_size: Rems,
     rule: Pixels,
 ) -> AnyElement {
+    let role = heading.map_or(InlineRole::Paragraph, InlineRole::Heading);
+    formatted_fragment(id, inline, role, handlers, colors, body_size, rule, None)
+}
+
+pub(super) fn inline_highlights(
+    inline: &Inline,
+    colors: &Palette,
+    rule: Pixels,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    inline
+        .styles
+        .iter()
+        .filter_map(|(range, style)| {
+            let highlight = match style {
+                Style::Strong => HighlightStyle {
+                    font_weight: Some(FontWeight::BOLD),
+                    ..Default::default()
+                },
+                Style::Emphasis => HighlightStyle {
+                    font_style: Some(FontStyle::Italic),
+                    ..Default::default()
+                },
+                Style::Strike => HighlightStyle {
+                    strikethrough: Some(StrikethroughStyle {
+                        thickness: rule,
+                        color: Some(colors.fg_muted),
+                    }),
+                    ..Default::default()
+                },
+                Style::Code | Style::Math => HighlightStyle {
+                    background_color: Some(colors.sunken),
+                    color: Some(colors.fg),
+                    ..Default::default()
+                },
+                Style::Link
+                    if inline
+                        .links
+                        .iter()
+                        .any(|(link, url)| link == range && is_automatic_mention(url)) =>
+                {
+                    return None;
+                }
+                Style::Link => HighlightStyle {
+                    underline: Some(UnderlineStyle {
+                        thickness: rule,
+                        color: Some(colors.link.opacity(0.4)),
+                        wavy: false,
+                    }),
+                    color: Some(colors.link),
+                    ..Default::default()
+                },
+                Style::Footnote => HighlightStyle {
+                    color: Some(colors.fg_subtle),
+                    ..Default::default()
+                },
+                Style::Underline => HighlightStyle {
+                    underline: Some(UnderlineStyle {
+                        thickness: rule,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                Style::Mark => HighlightStyle {
+                    background_color: Some(colors.warning_subtle),
+                    ..Default::default()
+                },
+            };
+            Some((range.clone(), highlight))
+        })
+        .collect()
+}
+
+pub(super) fn inline_runs(
+    highlights: &[(Range<usize>, HighlightStyle)],
+    span: Range<usize>,
+    style: &gpui::TextStyle,
+) -> Vec<gpui::TextRun> {
+    let highlights = highlights.iter().filter_map(|(range, highlight)| {
+        let start = span.start.max(range.start);
+        let end = span.end.min(range.end);
+        (start < end).then_some((start..end, *highlight))
+    });
+    let mut at = span.start;
+    let mut runs = Vec::new();
+    for (range, highlight) in combine_highlights(highlights, []) {
+        if at < range.start {
+            runs.push(style.to_run(range.start - at));
+        }
+        let length = range.len();
+        at = range.end;
+        runs.push(style.clone().highlight(highlight).to_run(length));
+    }
+    if at < span.end {
+        runs.push(style.to_run(span.end - at));
+    }
+    runs
+}
+
+pub(super) fn formatted_fragment(
+    id: ElementId,
+    inline: &Inline,
+    role: InlineRole,
+    handlers: &ReferenceHandlers,
+    colors: &Palette,
+    body_size: Rems,
+    rule: Pixels,
+    original: Option<(&Inline, usize)>,
+) -> AnyElement {
+    let heading = match role {
+        InlineRole::Heading(level) => Some(level),
+        _ => None,
+    };
     let references: Vec<_> = inline
         .links
         .iter()
-        .filter(|(_, url)| wiki_link(url))
+        .filter(|(_, url)| is_automatic_mention(url))
         .map(|(range, _)| range.clone())
         .collect();
-    let highlights = inline.styles.iter().filter_map(|(range, style)| {
-        let highlight = match style {
-            Style::Strong => HighlightStyle {
-                font_weight: Some(FontWeight::BOLD),
-                ..Default::default()
-            },
-            Style::Emphasis => HighlightStyle {
-                font_style: Some(FontStyle::Italic),
-                ..Default::default()
-            },
-            Style::Strike => HighlightStyle {
-                strikethrough: Some(StrikethroughStyle {
-                    thickness: rule,
-                    color: Some(colors.fg_muted),
-                }),
-                ..Default::default()
-            },
-            Style::Code | Style::Math => HighlightStyle {
-                background_color: Some(colors.sunken),
-                color: Some(colors.fg),
-                ..Default::default()
-            },
-            Style::Link if references.contains(range) => return None,
-            Style::Link => HighlightStyle {
-                underline: Some(UnderlineStyle {
-                    thickness: rule,
-                    color: Some(colors.link.opacity(0.4)),
-                    wavy: false,
-                }),
-                color: Some(colors.link),
-                ..Default::default()
-            },
-            Style::Footnote => HighlightStyle {
-                color: Some(colors.fg_subtle),
-                ..Default::default()
-            },
-            Style::Underline => HighlightStyle {
-                underline: Some(UnderlineStyle {
-                    thickness: rule,
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-            Style::Mark => HighlightStyle {
-                background_color: Some(colors.warning_subtle),
-                ..Default::default()
-            },
-        };
-        Some((range.clone(), highlight))
+    let highlights = inline_highlights(inline, colors, rule);
+    let offsets = handlers.visual.as_ref().map(|visual| {
+        let (original, start) = original.unwrap_or((inline, 0));
+        let end = start + inline.text.len();
+        if let Some(literal) = &visual.literal {
+            return inline
+                .text
+                .char_indices()
+                .map(|(index, _)| index)
+                .chain(std::iter::once(inline.text.len()))
+                .map(|index| (index, (literal.start + start + index).min(literal.end)))
+                .collect();
+        }
+        source_offsets(original, &visual.source, start..end)
+            .into_iter()
+            .map(|(index, source)| (index - start, (visual.source_offset)(source)))
+            .collect::<Vec<_>>()
     });
+    let selection = handlers
+        .visual
+        .as_ref()
+        .zip(offsets.as_deref())
+        .filter(|(visual, offsets)| !visual.selection.is_empty() && !offsets.is_empty())
+        .map(|(visual, offsets)| super::visual_text::display_range(offsets, &visual.selection));
     let text =
         StyledText::new(inline.text.clone()).with_highlights(combine_highlights(highlights, []));
     let layout = text.layout().clone();
     let (ranges, urls): (Vec<_>, Vec<_>) = inline.links.iter().cloned().unzip();
     let follow = handlers.follow.clone();
+    let editing = handlers.visual.is_some();
     let hover = handlers.hover.clone();
     let leave = hover.clone();
     let hover_layout = layout.clone();
-    let hover_links: Vec<_> = inline
-        .links
-        .iter()
-        .filter(|(_, url)| wiki_link(url))
-        .cloned()
-        .collect();
+    let hover_links = inline.links.clone();
     let hover_id = id.clone();
     let leave_id = hover_id.clone();
     let color = colors.fg_muted;
@@ -260,6 +357,8 @@ fn formatted_inline(
         })
         .when_some(handlers.point.clone(), |block, (source, point)| {
             let layout = layout.clone();
+            let (original, start) = original.unwrap_or((inline, 0));
+            let original = original.clone();
             let inline = inline.clone();
             block.on_click(move |event, window, cx| {
                 if event.modifiers().modified() {
@@ -271,7 +370,7 @@ fn formatted_inline(
                 if inline.links.iter().any(|(range, _)| range.contains(&at)) {
                     return;
                 }
-                if let Some(offset) = source_offset(&inline, &source, at) {
+                if let Some(offset) = source_offset(&original, &source, start + at) {
                     cx.stop_propagation();
                     point(offset, window, cx);
                 }
@@ -291,7 +390,18 @@ fn formatted_inline(
             }
         })
         .relative()
-        .text_color(if heading == Some(6) { color } else { colors.fg })
+        .text_color(match role {
+            InlineRole::DropCap(_) => colors.accent,
+            InlineRole::Heading(6) => color,
+            _ => colors.fg,
+        })
+        .map(|field| match role {
+            InlineRole::DropCap(size) => field
+                .debug_selector(|| "chapter-drop-cap".into())
+                .text_size(size)
+                .line_height(size),
+            _ => field,
+        })
         .when_some(heading, |field, level| {
             field
                 .pt_2()
@@ -299,9 +409,45 @@ fn formatted_inline(
                 .line_height(relative(1.3))
                 .font_weight(FontWeight::BOLD)
         })
+        .when_some(selection, |block, selection| {
+            let layout = layout.clone();
+            let color = colors.selection;
+            block.child(
+                canvas(
+                    |_, _, _| (),
+                    move |_, _, window, _| {
+                        inline_range_bounds(&layout, std::slice::from_ref(&selection), |bounds| {
+                            window.paint_quad(fill(bounds, color));
+                        });
+                    },
+                )
+                .absolute()
+                .inset_0(),
+            )
+        })
         .child(
-            InteractiveText::new(id, text)
-                .on_click(ranges, move |ix, window, cx| follow(&urls[ix], window, cx)),
+            InteractiveText::new(id, text).on_click(ranges, move |ix, window, cx| {
+                if !editing || window.modifiers().secondary(cx) {
+                    follow(&urls[ix], window, cx);
+                }
+            }),
+        )
+        .when_some(
+            handlers
+                .visual
+                .as_ref()
+                .zip(offsets)
+                .map(|(visual, offsets)| (visual.geometry.clone(), offsets, layout.clone())),
+            |block, (geometry, offsets, layout)| {
+                block.child(
+                    canvas(
+                        move |_, _, _| geometry.add(layout, offsets),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .inset_0(),
+                )
+            },
         )
         .child(
             canvas(
@@ -316,7 +462,61 @@ fn formatted_inline(
         .into_any_element()
 }
 
-fn source_offset(inline: &Inline, source: &str, at: usize) -> Option<usize> {
+fn source_offsets(inline: &Inline, source: &str, range: Range<usize>) -> Vec<(usize, usize)> {
+    let mut offsets = Vec::new();
+    for (index, (start, span, _)) in inline.sources.iter().enumerate() {
+        let end = inline
+            .sources
+            .get(index + 1)
+            .map_or(inline.text.len(), |(next, ..)| *next);
+        if end < range.start || *start > range.end {
+            continue;
+        }
+        let Some(drawn) = inline.text.get(*start..end) else {
+            continue;
+        };
+        let Some(mut raw) = source.get(span.clone()) else {
+            continue;
+        };
+        if raw == drawn {
+            offsets.extend(
+                drawn
+                    .char_indices()
+                    .map(|(at, _)| (start + at, span.start + at))
+                    .filter(|(at, _)| range.contains(at)),
+            );
+        } else {
+            for (at, ch) in drawn.char_indices() {
+                let (written, count) = written_character(raw, ch);
+                raw = written;
+                if range.contains(&(start + at)) {
+                    offsets.push((start + at, span.end - raw.len()));
+                }
+                raw = &raw[count..];
+            }
+        }
+    }
+    if let Some(end) = source_offset(inline, source, range.end) {
+        offsets.push((range.end, end));
+    }
+    offsets
+}
+
+fn written_character(mut written: &str, ch: char) -> (&str, usize) {
+    if written.starts_with('\\') && written[1..].starts_with(ch) && ch.is_ascii_punctuation() {
+        written = &written[1..];
+    }
+    let count = match written.chars().next() {
+        Some('&') if ch != '&' || written.starts_with("&amp;") => {
+            written.find(';').map_or(1, |end| end + 1)
+        }
+        Some('\r') if written.starts_with("\r\n") => 2,
+        _ => written.chars().next().map_or(0, char::len_utf8),
+    };
+    (written, count)
+}
+
+pub(super) fn source_offset(inline: &Inline, source: &str, at: usize) -> Option<usize> {
     let next = inline.sources.partition_point(|(start, ..)| *start <= at);
     let (start, span, _) = inline.sources.get(next.checked_sub(1)?)?;
     let end = inline
@@ -330,21 +530,11 @@ fn source_offset(inline: &Inline, source: &str, at: usize) -> Option<usize> {
         return Some(span.start + target.min(written.len()));
     }
     for (index, ch) in drawn.char_indices() {
-        let lead = written.chars().next();
-        if lead == Some('\\') && written[1..].starts_with(ch) && ch.is_ascii_punctuation() {
-            written = &written[1..];
-        }
-        let at = span.end - written.len();
+        let (raw, count) = written_character(written, ch);
+        written = raw;
         if index >= target {
-            return Some(at);
+            return Some(span.end - written.len());
         }
-        let count = match lead {
-            Some('&') if ch != '&' || written.starts_with("&amp;") => {
-                written.find(';').map_or(1, |end| end + 1)
-            }
-            Some('\r') if written.starts_with("\r\n") => 2,
-            _ => written.chars().next().map_or(0, char::len_utf8),
-        };
         written = &written[count..];
     }
     Some(span.end - written.len())
@@ -367,6 +557,16 @@ fn paint_formatted_references(
     color: Hsla,
     window: &mut Window,
 ) {
+    inline_range_bounds(layout, ranges, |bounds| {
+        paint_reference(bounds, color, window)
+    });
+}
+
+fn inline_range_bounds(
+    layout: &TextLayout,
+    ranges: &[Range<usize>],
+    mut visit: impl FnMut(Bounds<Pixels>),
+) {
     let height = layout.line_height();
     let mut origin = layout.bounds().origin;
     let mut offset = 0;
@@ -386,11 +586,10 @@ fn paint_formatted_references(
                 if from < to {
                     let x1 = shaped.x_for_index(from - offset);
                     let x2 = shaped.x_for_index(to - offset);
-                    paint_reference(
-                        Bounds::new(origin + point(x1 - left, px(0.)), size(x2 - x1, height)),
-                        color,
-                        window,
-                    );
+                    visit(Bounds::new(
+                        origin + point(x1 - left, px(0.)),
+                        size(x2 - x1, height),
+                    ));
                 }
             }
             origin.y += height;

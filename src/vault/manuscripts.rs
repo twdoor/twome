@@ -558,18 +558,18 @@ impl Vault {
             let plan = Outline::read(self, &path);
             let source = &self.entries[book].text;
             let row_number = |chapter| {
-                let id = chapter_row_id(source, chapter)?;
-                plan.rows
-                    .iter()
-                    .position(|row| row.id.as_deref() == Some(id))
+                chapter_row_id(source, chapter)
+                    .and_then(|id| {
+                        plan.rows
+                            .iter()
+                            .position(|row| row.id.as_deref() == Some(id))
+                    })
+                    .or_else(|| plan.chapter_row(chapter.path.as_deref()?))
             };
             if let Some(current) = row_number(&chapters[index]) {
                 let end = following.map_or(Some(plan.rows.len()), row_number);
                 if let Some(end) = end {
-                    let occupied: HashSet<_> = chapters
-                        .iter()
-                        .filter_map(|chapter| chapter_row_id(source, chapter))
-                        .collect();
+                    let occupied: HashSet<_> = chapters.iter().filter_map(row_number).collect();
                     for row in current + 1..end {
                         let candidate = &plan.rows[row];
                         let has_children = plan
@@ -578,17 +578,32 @@ impl Vault {
                             .is_some_and(|child| child.parent == Some(row));
                         if candidate.depth == plan.rows[current].depth
                             && !has_children
-                            && candidate
-                                .id
-                                .as_deref()
-                                .is_none_or(|id| !occupied.contains(id))
+                            && !occupied.contains(&row)
                         {
-                            let title = plan.title(row, &self.entries[&path].text);
+                            let attachment = candidate
+                                .chapters
+                                .iter()
+                                .find(|path| {
+                                    !chapters
+                                        .iter()
+                                        .any(|chapter| chapter.path.as_ref() == Some(*path))
+                                })
+                                .cloned();
+                            if attachment.is_none() && !candidate.chapters.is_empty() {
+                                continue;
+                            }
+                            let mut title = plan.title(row, &self.entries[&path].text);
+                            if title.is_empty()
+                                && let Some(chapter) = &attachment
+                            {
+                                title.clone_from(&self.entries[chapter].title);
+                            }
                             if !title.is_empty() {
                                 return Some(NextChapter::Planned {
                                     outline: path,
                                     row,
                                     title,
+                                    attachment,
                                 });
                             }
                         }

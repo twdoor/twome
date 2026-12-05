@@ -2,11 +2,13 @@ mod activity;
 mod commands;
 mod context_menu;
 mod documents;
+mod drop_cap;
 mod edge_surface;
 mod editor;
 mod files;
 mod home;
 mod library;
+mod link_completion;
 mod live;
 mod manuscript_panel;
 mod outline_view;
@@ -16,6 +18,7 @@ mod smooth_scroll;
 #[cfg(target_os = "linux")]
 mod update_settings;
 mod view;
+mod visual_text;
 mod wiki;
 
 #[cfg(test)]
@@ -113,6 +116,7 @@ impl Form {
                 | Self::MoveFiles
                 | Self::DeleteVaultItem { .. }
                 | Self::DailyGoal
+                | Self::ChapterBreak
         ) || self.creation()
     }
 
@@ -168,12 +172,24 @@ enum Page {
     Wiki(PathBuf),
 }
 
-struct WikiHover {
+struct LinkHover {
     source: gpui::ElementId,
-    path: PathBuf,
+    target: HoverTarget,
     range: Range<usize>,
     location: gpui::Point<gpui::Pixels>,
     on_card: bool,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum HoverTarget {
+    Document(PathBuf),
+    External(String),
+}
+
+fn external_link(url: &str) -> bool {
+    ["https://", "http://", "mailto:"]
+        .into_iter()
+        .any(|prefix| url.starts_with(prefix))
 }
 
 #[derive(Default)]
@@ -194,13 +210,11 @@ struct Pane {
     outline_hover: Option<usize>,
     wiki_closed: HashSet<PathBuf>,
     wiki_hidden: Option<bool>,
-    wiki_block: Option<wiki::WikiBlock>,
-    wiki_caret: Option<usize>,
     wiki_width: Option<f32>,
     wiki_resize: Option<(gpui::Pixels, f32)>,
     links: bool,
     relation_open: [bool; 3],
-    wiki_hover: Option<WikiHover>,
+    link_hover: Option<LinkHover>,
     hover_close: Option<Task<()>>,
 }
 
@@ -217,18 +231,11 @@ impl Pane {
     }
 
     fn writing_input(&self) -> Option<&Entity<TextInput>> {
-        let editor = self.editor()?;
-        if editor.wiki.is_some() {
-            self.wiki_block.as_ref().map(|block| &block.input)
-        } else {
-            Some(&editor.input)
-        }
+        self.editor().map(|editor| &editor.input)
     }
 
     fn close_editor(&mut self) {
         self.editors.clear();
-        self.wiki_block = None;
-        self.wiki_caret = None;
         self.selected_editor = None;
         self.enter = None;
         self.chapter_history = ChapterHistory::default();
@@ -356,6 +363,7 @@ impl Workspace {
         let mut subscriptions = vec![cx.intercept_keystrokes(move |event, window, cx| {
             let _ = weak_keys.update(cx, |view, cx| {
                 if view.intercept_workspace_key(&event.keystroke, window, cx)
+                    || view.link_completion_key(&event.keystroke, window, cx)
                     || view.editor_keystroke(&event.keystroke, window, cx)
                 {
                     cx.stop_propagation();
@@ -536,17 +544,12 @@ impl Workspace {
         else {
             return false;
         };
-        let offset = if editor.wiki.is_some() {
-            if let Some(block) = &pane.wiki_block {
-                block.cursor(cx)
-            } else if let Some(caret) = pane.wiki_caret {
-                caret
-            } else {
-                return false;
-            }
+        let prefix = if editor.wiki_saved_source.is_some() {
+            vault.wiki_editor_prefix_len(&editor.path)
         } else {
-            editor.input.read(cx).cursor()
+            0
         };
+        let offset = editor.input.read(cx).cursor() + prefix;
         let Some(history) = self
             .session
             .vaults
@@ -801,25 +804,25 @@ impl Workspace {
 
     fn clear_hover(&mut self, slot: usize) {
         self.panes[slot].hover_close = None;
-        self.panes[slot].wiki_hover = None;
+        self.panes[slot].link_hover = None;
     }
 
-    fn show_reference_hover(&mut self, slot: usize, hover: WikiHover, cx: &mut Context<Self>) {
+    fn show_link_hover(&mut self, slot: usize, hover: LinkHover, cx: &mut Context<Self>) {
         let pane = &mut self.panes[slot];
         pane.hover_close = None;
-        if pane.wiki_hover.as_ref().is_none_or(|current| {
+        if pane.link_hover.as_ref().is_none_or(|current| {
             current.source != hover.source
                 || current.range != hover.range
-                || current.path != hover.path
+                || current.target != hover.target
         }) {
-            pane.wiki_hover = Some(hover);
+            pane.link_hover = Some(hover);
             cx.notify();
         }
     }
 
-    fn leave_reference_hover(&mut self, slot: usize, source: &gpui::ElementId, cx: &Context<Self>) {
+    fn leave_link_hover(&mut self, slot: usize, source: &gpui::ElementId, cx: &Context<Self>) {
         if self.panes[slot]
-            .wiki_hover
+            .link_hover
             .as_ref()
             .is_some_and(|hover| &hover.source == source)
         {
@@ -829,7 +832,7 @@ impl Workspace {
 
     fn delay_hover_close(&mut self, slot: usize, cx: &Context<Self>) {
         if self.panes[slot]
-            .wiki_hover
+            .link_hover
             .as_ref()
             .is_none_or(|hover| hover.on_card)
             || self.panes[slot].hover_close.is_some()
@@ -925,7 +928,7 @@ impl Workspace {
         pane.close_editor();
         pane.links = false;
         pane.relation_open = [false; 3];
-        pane.wiki_hover = None;
+        pane.link_hover = None;
         pane.hover_close = None;
         pane.outline_closed.clear();
         pane.outline_hover = None;
@@ -1492,15 +1495,6 @@ impl Workspace {
         }
         if history_key && self.form.is_none() {
             let slot = self.active;
-            let wiki_focused = self.panes[slot]
-                .wiki_block
-                .as_ref()
-                .is_some_and(|block| block.input.read(cx).focus().is_focused(window));
-            if (wiki_focused || self.focus.is_focused(window))
-                && self.step_wiki_history(slot, modifiers.shift, window, cx)
-            {
-                return true;
-            }
             if self.focus.is_focused(window)
                 && self.step_chapter_history(slot, modifiers.shift, window, cx)
             {
@@ -1944,10 +1938,7 @@ impl Workspace {
         let path = internal_path(url).or_else(|| self.vault.as_ref()?.resolve(from, url, false));
         if let Some(path) = path {
             self.open_link(slot, path, window.modifiers().secondary(cx), window, cx);
-        } else if ["https://", "http://", "mailto:"]
-            .into_iter()
-            .any(|prefix| url.starts_with(prefix))
-        {
+        } else if external_link(url) {
             cx.open_url(url);
         } else if !url.starts_with('#') {
             self.set_status(anyhow::anyhow!("Link could not be opened: {url}"), cx);

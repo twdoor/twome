@@ -561,6 +561,97 @@ fn enter_splits_chapters_and_standalone_texts(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn manuscript_deletion_and_next_chapter_preserve_the_editor_and_existing_file(
+    cx: &mut TestAppContext,
+) {
+    let vault_dir = tempfile::tempdir().unwrap();
+    let config_dir = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(vault_dir.path()).unwrap();
+    let book = vault.create(Kind::Manuscript, "Book").unwrap();
+    let plan = vault.create(Kind::Outline, "Plan").unwrap();
+    vault.create(Kind::Text, "First").unwrap();
+    let previous = vault.create(Kind::Text, "Previous").unwrap();
+    let removed = vault.create(Kind::Text, "Existing").unwrap();
+    vault.create(Kind::Text, "Last").unwrap();
+    let prose = "A paragraph.\n\nLast line.";
+    vault.save(&previous, format!("{prose}\n\n")).unwrap();
+    vault
+        .save(
+            &plan,
+            "- [[First]]\n- [[Previous]]\n- [[Existing]]\n- [[Last]]\n".into(),
+        )
+        .unwrap();
+    vault.attach(&book, &plan).unwrap();
+    let outline = vault.entries[&plan].text.clone();
+    let files = vault.entries.len();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(vault_dir.path().to_owned()),
+            config_dir.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, book.clone(), window, cx);
+            view.start_editor(0, removed.clone(), None, window, cx);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "backspace");
+    handle
+        .update(cx, |view, _, cx| {
+            let editor = view.panes[0].editor().unwrap();
+            assert_eq!(editor.path, previous);
+            assert_eq!(editor.input.read(cx).cursor(), prose.len());
+            let vault = view.vault.as_mut().unwrap();
+            assert!(
+                !vault
+                    .chapters(&book)
+                    .iter()
+                    .any(|chapter| chapter.path.as_ref() == Some(&removed))
+            );
+            vault.save(&removed, "Existing draft.".into()).unwrap();
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(handle.into(), "enter enter enter");
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    cx.dispatcher.advance_clock(Duration::from_millis(220));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let panel = app.debug_bounds("chapter-break-panel").unwrap();
+    assert_eq!(panel.top(), px(super::view::TOOLBAR_HEIGHT));
+    let next = app.debug_bounds("chapter-break-option-0").unwrap().center();
+    app.simulate_click(next, gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, cx| {
+            let editor = view.panes[0].editor().unwrap();
+            assert_eq!(editor.path, removed);
+            assert_eq!(editor.input.read(cx).text(), "Existing draft.");
+            let vault = view.vault.as_ref().unwrap();
+            assert_eq!(vault.entries.len(), files);
+            assert_eq!(vault.entries[&plan].text, outline);
+            assert_eq!(vault.chapters(&book)[2].path.as_ref(), Some(&removed));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "ctrl-z");
+    let saved = Vault::open(vault_dir.path()).unwrap();
+    assert!(
+        !saved
+            .chapters(&book)
+            .iter()
+            .any(|chapter| chapter.path.as_ref() == Some(&removed))
+    );
+    assert_eq!(saved.entries[&removed].text, "Existing draft.");
+    cx.simulate_keystrokes(handle.into(), "ctrl-shift-z");
+    let saved = Vault::open(vault_dir.path()).unwrap();
+    assert_eq!(saved.chapters(&book)[2].path.as_ref(), Some(&removed));
+    assert_eq!(saved.entries[&removed].text, "Existing draft.");
+}
+
+#[gpui::test]
 fn manuscript_chapter_break_uses_outline_rows_instead_of_their_attachments(
     cx: &mut TestAppContext,
 ) {
@@ -925,11 +1016,14 @@ fn manuscript_chapters_keep_their_edits_when_focus_and_panes_change(cx: &mut Tes
         handle
             .update(cx, |view, _, cx| {
                 let chapter = view.panes[0].editors[&first].input.read(cx);
-                assert!(chapter.highlights(cx).iter().any(|(range, style)| {
-                    &chapter.text()[range.clone()] == "draft"
-                        && style.weight == Some(gpui::FontWeight::BOLD)
-                        && style.color.a > 0.
-                }));
+                assert!(
+                    super::live::source_highlights(chapter.text(), cx)
+                        .iter()
+                        .any(|(range, style)| {
+                            &chapter.text()[range.clone()] == "draft"
+                                && *style == ely_documents::Style::Strong
+                        })
+                );
             })
             .unwrap();
     };
@@ -1169,39 +1263,6 @@ fn outline_drag_moves_a_branch_with_its_notes_and_children() {
 }
 
 #[gpui::test]
-fn live_markdown_hides_delimiters_outside_the_active_line(cx: &mut TestAppContext) {
-    cx.update(ely_core::init_for_tests);
-    cx.read(|cx| {
-        let source = "# Heading\nA **bold** word\nÉcrit";
-        let last_line = source.find("Écrit").unwrap();
-        let hidden = |selection| {
-            super::live::EditorMarkdown::default()
-                .highlights(source, selection, true, cx)
-                .into_iter()
-                .filter(|(_, highlight)| highlight.color.a == 0.0)
-                .map(|(range, _)| &source[range])
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            hidden(Some((last_line + 1, last_line + 1))),
-            ["#", "**", "**"]
-        );
-        let bold_line = source.find("bold").unwrap();
-        assert_eq!(hidden(Some((bold_line, bold_line))), ["#"]);
-        let text = "**bold** and [[Copper|coins]]";
-        let styles = super::live::source_highlights(text, cx);
-        assert!(styles.iter().any(|(range, style)| {
-            &text[range.clone()] == "bold" && style.weight == Some(gpui::FontWeight::BOLD)
-        }));
-        assert!(
-            !styles
-                .iter()
-                .any(|(range, _)| &text[range.clone()] == "coins")
-        );
-    });
-}
-
-#[gpui::test]
 fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
@@ -1228,9 +1289,9 @@ fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
         .unwrap();
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     let link = handle
-        .update(cx, |view, _, cx| {
-            let input = view.panes[0].editor().unwrap().input.read(cx);
-            input.bounds_for_range(0..label.len())[0].center()
+        .update(cx, |view, _, _| {
+            let editor = view.panes[0].editor().unwrap();
+            editor.visual.caret(label.len() / 2).unwrap().center()
         })
         .unwrap();
     app.simulate_click(
@@ -1600,11 +1661,12 @@ fn wiki_hover_card_stays_open_under_the_pointer_and_follows_the_link(cx: &mut Te
     let mut vault = Vault::open(directory.path()).unwrap();
     let draft = vault.create(Kind::Text, "Draft").unwrap();
     let wiki = vault.create(Kind::Wiki, "Town").unwrap();
+    vault.create(Kind::Wiki, "Oak").unwrap();
     vault
         .save(
             &wiki,
             format!(
-                "# Town\n\n## Overview\n\n> An old saying.\n\n**A town** on the river. {}\n\nThe second paragraph.\n",
+                "# Town\n\n## Overview\n\n> An old saying.\n\n**A town** with Oak and [[Draft|the draft]] on the river. {}\n\nThe second paragraph.\n",
                 "A town on the river. ".repeat(18)
             ),
         )
@@ -1625,9 +1687,9 @@ fn wiki_hover_card_stays_open_under_the_pointer_and_follows_the_link(cx: &mut Te
             assert_eq!(colors.tooltip_bg, gpui::rgb(0x292138).into());
             assert_eq!(colors.tooltip_fg, gpui::rgb(0xf5e7ff).into());
             view.open_document(0, draft.clone(), window, cx);
-            view.panes[0].wiki_hover = Some(WikiHover {
+            view.panes[0].link_hover = Some(LinkHover {
                 source: gpui::ElementId::View(view.panes[0].editor().unwrap().input.entity_id()),
-                path: wiki.clone(),
+                target: HoverTarget::Document(wiki.clone()),
                 range: 0..4,
                 location: gpui::point(px(950.), px(620.)),
                 on_card: false,
@@ -1639,13 +1701,15 @@ fn wiki_hover_card_stays_open_under_the_pointer_and_follows_the_link(cx: &mut Te
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     let excerpt = app.debug_bounds("wiki-preview-excerpt").unwrap();
     let card = app.debug_bounds("wiki-preview-card").unwrap();
+    let reference_block = app.debug_bounds("formatted-reference-block").unwrap();
+    assert!(excerpt.contains(&reference_block.origin));
     assert!(excerpt.size.height > px(96.));
     assert!(card.right() <= px(1000.) && card.bottom() <= px(680.));
     let position = excerpt.center();
     app.simulate_mouse_move(position, None, gpui::Modifiers::default());
     handle
         .update(cx, |view, _, _| {
-            assert!(view.panes[0].wiki_hover.as_ref().unwrap().on_card);
+            assert!(view.panes[0].link_hover.as_ref().unwrap().on_card);
             assert!(view.panes[0].hover_close.is_none());
         })
         .unwrap();
@@ -2117,12 +2181,12 @@ fn history_and_continue_restore_a_manuscript_chapter_and_caret(cx: &mut TestAppC
         resumed
             .update(cx, |view, _, cx| {
                 let pane = &view.panes[0];
-                let caret = pane
-                    .editor()
-                    .unwrap()
-                    .input
-                    .read(cx)
-                    .caret_bounds()
+                let editor = pane.editor().unwrap();
+                let input = editor.input.read(cx);
+                let caret = editor
+                    .visual
+                    .caret(input.cursor())
+                    .or_else(|| input.caret_bounds())
                     .unwrap();
                 let center = pane.scroll.bounds().center().y;
                 assert!(
@@ -2144,28 +2208,14 @@ fn history_and_continue_restore_a_manuscript_chapter_and_caret(cx: &mut TestAppC
 }
 
 #[gpui::test]
-fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppContext) {
+fn wiki_entries_edit_and_select_across_paragraphs(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(directory.path()).unwrap();
     let page = vault.create(Kind::Wiki, "Copper").unwrap();
     let target = vault.create(Kind::Wiki, "Currency").unwrap();
-    let paragraph = "**Copper**\nis used in [[Currency|coins]].";
-    vault.save(&page, format!("# Copper\n\n## Minting\n\n{paragraph}\n\nSecond paragraph.")).unwrap();
-    let rendered = vault.reading_markdown(&page, "**Copper** is used in [[Currency|coins]].");
-    assert!(rendered.contains("**Copper**"));
-    let url = rendered
-        .split_once("[coins](")
-        .unwrap()
-        .1
-        .split_once(')')
-        .unwrap()
-        .0;
-    assert_eq!(
-        crate::vault::internal_path(url).as_deref(),
-        Some(target.as_path())
-    );
-
+    let original = "# Copper\n\n<!-- twome: wiki -->\n\n*Also known as: Coppers*\n\n## Minting\n\nFirst [[Currency|coins]].\n\nSecond paragraph.\n\nThird paragraph.";
+    vault.save(&page, original.into()).unwrap();
     cx.update(ely_core::init_for_tests);
     let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
         Workspace::with_config_dir(
@@ -2177,218 +2227,207 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
     });
     handle
         .update(cx, |view, window, cx| {
-            view.open_document(0, page.clone(), window, cx)
+            view.open_document(0, page.clone(), window, cx);
         })
         .unwrap();
+
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    let original_heading = app.debug_bounds("markdown-heading-level-2").unwrap();
-    config::write_preference(config.path(), Preference::Leading, "43").unwrap();
-    config::write_preference(config.path(), Preference::Size, "25").unwrap();
-    handle
+    let input = handle
         .update(cx, |view, _, cx| {
-            view.update_theme(Appearance::load(config.path()), cx);
+            let input = view.panes[0].writing_input().unwrap().clone();
+            let first = input.read(cx).text().find("First").unwrap();
+            input.update(cx, |input, cx| input.select(first..first, cx));
+            input
         })
         .unwrap();
-    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    let formatted_reference = app.debug_bounds("formatted-reference-block").unwrap();
-    let reference_dots = |cx: &mut TestAppContext, area: gpui::Bounds<gpui::Pixels>| {
-        use ely_core::theme::ActiveTheme;
+    assert!(app.debug_bounds("visual-markdown-editor").is_some());
+    assert!(app.debug_bounds("markdown-heading-level-2").is_some());
+    let cursor = |cx: &mut TestAppContext| {
         handle
-            .update(cx, |_, window, cx| {
-                let color = gpui::Background::from(cx.theme().colors.fg_muted);
-                let scale = window.scale_factor();
-                let area = area.scale(scale);
-                window
-                    .painted_quads()
-                    .into_iter()
-                    .filter(|quad| {
-                        quad.background == color
-                            && quad.bounds.size.height == px(1.).scale(scale)
-                            && quad.bounds.size.width == px(1.).scale(scale)
-                            && area.contains(&quad.bounds.origin)
-                    })
-                    .map(|quad| {
-                        gpui::point(
-                            px(quad.bounds.origin.x.0 / scale),
-                            px(quad.bounds.origin.y.0 / scale),
-                        )
-                    })
-                    .collect::<Vec<_>>()
-            })
+            .update(cx, |_, _, cx| input.read(cx).cursor())
             .unwrap()
     };
-    let preview_dots = reference_dots(cx, formatted_reference);
-    assert!(preview_dots.len() > 3);
-    assert!(
-        preview_dots
-            .windows(2)
-            .any(|dots| dots[1].x - dots[0].x == px(3.))
-    );
-    app.simulate_click(
-        gpui::point(
-            formatted_reference.left() + px(1.),
-            formatted_reference.center().y,
-        ),
-        gpui::Modifiers::default(),
-    );
-    handle
-        .update(cx, |view, window, cx| {
-            assert_eq!(view.panes[0].writing_input().unwrap().read(cx).cursor(), 2);
-            view.open_document(0, target.clone(), window, cx);
-            view.travel(0, false, window, cx);
-            assert_eq!(view.panes[0].writing_input().unwrap().read(cx).cursor(), 2);
+    let (first, second, third) = handle
+        .update(cx, |_, _, cx| {
+            let text = input.read(cx).text();
+            assert!(text.starts_with("## Minting"));
+            assert!(!text.contains("<!-- twome: wiki -->"));
+            assert!(!text.contains("Also known as"));
+            (
+                text.find("First").unwrap(),
+                text.find("Second").unwrap(),
+                text.find("Third").unwrap(),
+            )
         })
         .unwrap();
-    cx.simulate_keystrokes(handle.into(), "escape");
-    let heading = app.debug_bounds("markdown-heading-level-2").unwrap();
-    assert!(heading.size.height > original_heading.size.height);
-    app.simulate_click(heading.center(), gpui::Modifiers::default());
-    let editing_heading = app.debug_bounds("wiki-source-block").unwrap();
-    assert!((heading.size.height - editing_heading.size.height).abs() <= px(1.));
+    assert_eq!(cursor(cx), first);
+    cx.simulate_keystrokes(handle.into(), "tab");
+    assert_eq!(cursor(cx), second);
+    cx.simulate_keystrokes(handle.into(), "tab");
+    assert_eq!(cursor(cx), third);
+    cx.simulate_keystrokes(handle.into(), "shift-tab");
+    assert_eq!(cursor(cx), second);
+
+    let (drag_start, drag_end, second_bounds) = handle
+        .update(cx, |view, _, _| {
+            let visual = &view.panes[0].editor().unwrap().visual;
+            (
+                visual.caret(first).unwrap().center(),
+                visual.caret(third).unwrap().center(),
+                visual.caret(second).unwrap(),
+            )
+        })
+        .unwrap();
+    let modifiers = gpui::Modifiers::default();
+    app.simulate_mouse_down(drag_start, gpui::MouseButton::Left, modifiers);
+    app.simulate_mouse_move(drag_end, gpui::MouseButton::Left, modifiers);
+    app.simulate_mouse_up(drag_end, gpui::MouseButton::Left, modifiers);
     handle
         .update(cx, |view, _, cx| {
-            view.panes[0].writing_input().unwrap().update(cx, |input, cx| {
-                input.select(0..0, cx);
-                input.insert("#", cx);
+            assert_eq!(
+                view.panes[0].editor().unwrap().visual.caret(second),
+                Some(second_bounds)
+            );
+            let selection = input.read(cx).selection();
+            assert!(selection.start < second && selection.end >= third);
+            input.update(cx, |input, cx| input.select(second..second, cx));
+        })
+        .unwrap();
+
+    cx.simulate_keystrokes(handle.into(), "up up");
+    assert_eq!(cursor(cx), first);
+    cx.simulate_keystrokes(handle.into(), "shift-down shift-down");
+    handle
+        .update(cx, |_, _, cx| {
+            assert_eq!(input.read(cx).selection(), first..second);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "backspace");
+    handle
+        .update(cx, |_, _, cx| {
+            assert!(!input.read(cx).text().contains("First"));
+            assert!(input.read(cx).text().contains("Second paragraph."));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "ctrl-z");
+    assert!(
+        handle
+            .update(cx, |_, _, cx| input.read(cx).text().contains("First"))
+            .unwrap()
+    );
+
+    handle
+        .update(cx, |_, _, cx| {
+            input.update(cx, |input, cx| input.select(second..second, cx))
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "backspace backspace");
+    assert!(
+        handle
+            .update(cx, |_, _, cx| input
+                .read(cx)
+                .text()
+                .contains("coins]].Second"))
+            .unwrap()
+    );
+    cx.simulate_keystrokes(handle.into(), "ctrl-z");
+    handle
+        .update(cx, |_, _, cx| {
+            input.update(cx, |input, cx| {
+                let paragraph_end =
+                    input.text().find("Second paragraph.").unwrap() + "Second paragraph.".len();
+                input.select(paragraph_end..paragraph_end, cx);
             });
         })
         .unwrap();
-    let smaller_heading = app.debug_bounds("wiki-source-block").unwrap();
-    assert!(smaller_heading.size.height < editing_heading.size.height);
+    cx.simulate_keystrokes(handle.into(), "delete delete");
+    assert!(
+        handle
+            .update(cx, |_, _, cx| input
+                .read(cx)
+                .text()
+                .contains("Second paragraph.Third"))
+            .unwrap()
+    );
     cx.simulate_keystrokes(handle.into(), "ctrl-z");
-    cx.simulate_keystrokes(handle.into(), "escape");
-    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    let block = app.debug_bounds("wiki-rendered-block").unwrap();
-    assert_eq!(block.size.height, px(40.));
-    assert!(app.debug_bounds("wiki-source-block").is_none());
-    app.simulate_click(block.center(), gpui::Modifiers::default());
-    let editing_block = app.debug_bounds("wiki-source-block").unwrap();
-    assert!((block.size.height - editing_block.size.height).abs() <= px(1.));
-    assert!(app.debug_bounds("wiki-rendered-block").is_some());
+    let caret = |cx: &mut TestAppContext, offset| {
+        handle
+            .update(cx, |view, _, _| {
+                view.panes[0]
+                    .editor()
+                    .unwrap()
+                    .visual
+                    .caret(offset)
+                    .unwrap()
+            })
+            .unwrap()
+    };
+    assert_eq!(
+        caret(cx, second - 1).size.height,
+        caret(cx, second).size.height
+    );
+    let third_before = caret(cx, third).top();
+    handle
+        .update(cx, |_, _, cx| {
+            input.update(cx, |input, cx| input.select(third - 2..third - 2, cx));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "enter");
+    assert_eq!(cursor(cx), third);
+    assert!(caret(cx, third + 2).top() > third_before);
+    cx.simulate_keystrokes(handle.into(), "backspace backspace");
+    assert_eq!(caret(cx, third).top(), third_before);
 
     handle
-        .update(cx, |view, _, cx| {
-            view.panes[0]
-                .wiki_block
-                .as_ref()
-                .unwrap()
-                .input
-                .update(cx, |input, cx| {
-                    input.insert(" **Edited**", cx);
-                });
-        })
-        .unwrap();
-    let assert_body = |cx: &mut TestAppContext, edited, open| {
-        handle
-            .update(cx, |view, _, cx| {
-                let pane = &view.panes[0];
-                assert_eq!(
-                    pane.editor()
-                        .unwrap()
-                        .input
-                        .read(cx)
-                        .text()
-                        .contains("**Edited**"),
-                    edited
-                );
-                assert_eq!(pane.wiki_block.is_some(), open);
-                if open {
-                    assert_eq!(
-                        pane.wiki_block
-                            .as_ref()
-                            .unwrap()
-                            .input
-                            .read(cx)
-                            .text()
-                            .contains("**Edited**"),
-                        edited
-                    );
-                }
-            })
-            .unwrap();
-    };
-    assert_body(cx, true, true);
-    cx.simulate_keystrokes(handle.into(), "ctrl-z");
-    assert_body(cx, false, true);
-    cx.simulate_keystrokes(handle.into(), "ctrl-shift-z");
-    assert_body(cx, true, true);
-    cx.simulate_keystrokes(handle.into(), "ctrl-s escape ctrl-z ctrl-s");
-    assert_body(cx, false, false);
-    assert!(
-        !fs::read_to_string(directory.path().join(&page))
-            .unwrap()
-            .contains("**Edited**")
-    );
-    let mention_location = handle
-        .update(cx, |view, window, cx| {
-            let source = view.panes[0].editor().unwrap().input.read(cx).text();
-            let start = source.find(paragraph).unwrap();
-            view.edit_wiki_block(0, start..start + paragraph.len(), false, None, window, cx);
-            let field = &view.panes[0].wiki_block.as_ref().unwrap().input;
-            field.clone()
-        })
-        .unwrap();
-    let position = handle
         .update(cx, |_, _, cx| {
-            let field = mention_location.read(cx);
-            let start = field.text().find("coins").unwrap();
-            field.bounds_for_range(start..start + "coins".len())[0].center()
+            let field = input.read(cx);
+            let end = field.text().len();
+            input.update(cx, |input, cx| input.select(end..end, cx));
         })
         .unwrap();
-    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    let source_block = app.debug_bounds("wiki-source-block").unwrap();
-    let editor_dots = reference_dots(cx, source_block);
-    assert!(editor_dots.len() > 3);
-    assert!(
-        editor_dots
-            .windows(2)
-            .any(|dots| dots[1].x - dots[0].x == px(3.))
+    let old_end = cursor(cx);
+    cx.simulate_keystrokes(handle.into(), "enter");
+    assert_eq!(cursor(cx), old_end + 2);
+    assert!(caret(cx, old_end + 2).top() > caret(cx, old_end).bottom());
+    assert_eq!(
+        caret(cx, old_end + 1).size.height,
+        caret(cx, old_end).size.height
     );
-    app.simulate_mouse_move(position, None, gpui::Modifiers::default());
+    assert!(app.debug_bounds("markdown-blank-line").is_some());
+    cx.simulate_input(handle.into(), "  Saved edit.");
     handle
-        .update(cx, |view, _, _| {
-            assert_eq!(view.panes[0].wiki_hover.as_ref().unwrap().path, target);
+        .update(cx, |_, _, cx| {
+            assert!(
+                input
+                    .read(cx)
+                    .text()
+                    .ends_with("Third paragraph.\n\n  Saved edit.")
+            );
         })
         .unwrap();
-    cx.simulate_keystrokes(handle.into(), "ctrl-shift-z");
-    assert_body(cx, true, false);
     handle
         .update(cx, |view, _, cx| {
-            assert!(view.panes[0].wiki_block.is_none());
-            assert!(view.save_pane(0, cx));
+            let editor = view.panes[0].editor().unwrap();
+            let text = editor.input.read(cx).text();
+            let start = text.find("  Saved edit.").unwrap();
+            let before = editor.visual.caret(start).unwrap();
+            let after = editor.visual.caret(start + 2).unwrap();
+            assert!(after.left() > before.left());
         })
         .unwrap();
+    cx.simulate_keystrokes(handle.into(), "ctrl-s");
     let saved = fs::read_to_string(directory.path().join(&page)).unwrap();
-    assert!(saved.contains(paragraph));
-    assert!(saved.contains("Second paragraph. **Edited**"));
-    let link_position = preview_dots[0] - gpui::point(px(0.), px(6.));
-    app.simulate_mouse_move(link_position, None, gpui::Modifiers::default());
-    handle
-        .update(cx, |view, _, _| {
-            assert!(view.panes[0].wiki_block.is_none());
-            assert_eq!(view.panes[0].wiki_hover.as_ref().unwrap().path, target);
-        })
-        .unwrap();
-    app.simulate_click(
-        link_position,
-        gpui::Modifiers {
-            control: true,
-            ..Default::default()
-        },
+    assert!(saved.ends_with("\n\n  Saved edit."));
+    assert!(saved.starts_with("# Copper\n"));
+    assert!(saved.contains("<!-- twome: wiki -->"));
+    assert!(saved.contains("*Also known as: Coppers*"));
+    assert!(saved.contains("[[Currency|coins]]."));
+    assert_eq!(
+        Vault::open(directory.path())
+            .unwrap()
+            .resolve(&page, "Currency", true),
+        Some(target)
     );
-    handle
-        .update(cx, |view, window, cx| {
-            assert_eq!(view.panes[0].document(), Some(page.as_path()));
-            assert_eq!(view.panes[1].document(), Some(target.as_path()));
-            view.close_pane(1, window, cx);
-        })
-        .unwrap();
-    app.simulate_click(link_position, gpui::Modifiers::default());
-    handle
-        .update(cx, |view, _, _| {
-            assert_eq!(view.panes[0].document(), Some(target.as_path()));
-        })
-        .unwrap();
 }
 
 #[gpui::test]
@@ -2845,7 +2884,7 @@ fn creation_panels_use_folder_and_initial_content(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut TestAppContext) {
+fn live_markdown_is_shared_across_text_wiki_and_manuscript(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(directory.path()).unwrap();
@@ -2855,13 +2894,9 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
     let book = vault.create(Kind::Manuscript, "Draft").unwrap();
     vault.attach(&book, &text).unwrap();
     let wiki = vault.create_wiki("World", source).unwrap();
+    let entry = vault.create_in(Kind::Wiki, &wiki, "Village").unwrap();
     vault
-        .create_initialized(
-            Kind::Wiki,
-            &wiki,
-            "Village",
-            "The first paragraph.\n\nLater prose.",
-        )
+        .save(&entry, format!("# Village\n\n{source}"))
         .unwrap();
 
     cx.update(ely_core::init_for_tests);
@@ -2879,7 +2914,7 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
             view.open_document(0, text, window, cx)
         })
         .unwrap();
-    let assert_heading_levels = |app: &mut gpui::VisualTestContext| {
+    let heading_heights = |app: &mut gpui::VisualTestContext| {
         let heights = [
             "markdown-heading-level-1",
             "markdown-heading-level-2",
@@ -2893,8 +2928,9 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
             heights.windows(2).all(|pair| pair[0] > pair[1]),
             "{heights:?}"
         );
+        heights
     };
-    assert_heading_levels(&mut app);
+    let text_heights = heading_heights(&mut app);
     assert!(app.debug_bounds("markdown-bullet-0").is_some());
 
     handle
@@ -2902,9 +2938,18 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
             view.navigate(0, Page::Wiki(wiki), window, cx)
         })
         .unwrap();
-    assert_heading_levels(&mut app);
+    assert_eq!(heading_heights(&mut app), text_heights);
     assert!(app.debug_bounds("markdown-bullet-0").is_some());
     assert!(app.debug_bounds("wiki-entry-excerpt").is_some());
+
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, entry, window, cx)
+        })
+        .unwrap();
+    assert!(app.debug_bounds("visual-markdown-editor").is_some());
+    assert_eq!(heading_heights(&mut app), text_heights);
+    assert!(app.debug_bounds("markdown-bullet-0").is_some());
 
     handle
         .update(cx, |view, window, cx| {
@@ -2912,6 +2957,295 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
         })
         .unwrap();
     assert!(app.debug_bounds("chapter-drop-cap").is_some());
+    let path = handle
+        .update(cx, |view, _, _| {
+            let book = view.panes[0].document().unwrap();
+            view.vault.as_ref().unwrap().chapters(book)[0]
+                .path
+                .clone()
+                .unwrap()
+        })
+        .unwrap();
+    handle
+        .update(cx, |view, window, cx| {
+            view.start_editor(0, path, Some(0), window, cx);
+        })
+        .unwrap();
+    assert!(app.debug_bounds("chapter-drop-cap").is_some());
+    assert!(app.debug_bounds("visual-markdown-editor").is_some());
+    assert_eq!(heading_heights(&mut app), text_heights);
+    assert!(app.debug_bounds("markdown-bullet-0").is_some());
+}
+
+#[gpui::test]
+fn explicit_wikilinks_use_the_link_color_and_solid_underline(cx: &mut TestAppContext) {
+    use ely_core::theme::ActiveTheme;
+    use ely_documents::MarkdownBlock;
+
+    let directory = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let note = vault.create(Kind::Text, "Note").unwrap();
+    let oak = vault.create(Kind::Wiki, "Oak").unwrap();
+    let document = live::Document::read(&vault, &note, "Oak and [[Oak|the oak]].");
+    let [MarkdownBlock::Paragraph(inline)] = document.blocks[0].nodes.as_slice() else {
+        panic!("Expected a paragraph");
+    };
+    assert_eq!(inline.text, "Oak and the oak.");
+    assert!(
+        inline
+            .links
+            .iter()
+            .all(|(_, url)| internal_path(url) == Some(oak.clone()))
+    );
+
+    cx.update(ely_core::init_for_tests);
+    cx.update(|cx| {
+        let theme = cx.theme();
+        let highlights =
+            references::inline_highlights(inline, &theme.colors, theme.underline_thickness());
+        let [(range, style)] = highlights.as_slice() else {
+            panic!("Expected only the explicit link to use the link highlight");
+        };
+        assert_eq!(&inline.text[range.clone()], "the oak");
+        assert_eq!(style.color, Some(theme.colors.link));
+        let underline = style.underline.unwrap();
+        assert_eq!(underline.color, Some(theme.colors.link.opacity(0.4)));
+        assert!(!underline.wavy);
+    });
+}
+
+#[gpui::test]
+fn markdown_link_completion_supports_text_files_and_preserves_a_display_name(
+    cx: &mut TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let note = vault.create(Kind::Text, "Note").unwrap();
+    let docks = vault.create(Kind::Text, "North Docks").unwrap();
+    let original = "[[Missing|Display name]] and ";
+    vault.save(&note, original.into()).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1000.), px(680.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let input = handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, note.clone(), window, cx);
+            view.start_editor(0, note.clone(), Some(original.len()), window, cx);
+            view.panes[0].writing_input().unwrap().clone()
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    cx.simulate_input(handle.into(), "[[North");
+    assert!(app.debug_bounds("link-completion-option-0").is_some());
+    cx.simulate_keystrokes(handle.into(), "escape");
+    assert!(app.debug_bounds("link-completion").is_none());
+    cx.simulate_input(handle.into(), " D");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    handle
+        .update(cx, |view, _, cx| {
+            let text = input.read(cx).text();
+            assert!(text.starts_with(original) && text.ends_with("]]"));
+            let vault = view.vault.as_ref().unwrap();
+            assert_eq!(vault.mentions(&note, text)[0].target, docks);
+            input.update(cx, |input, cx| input.select(2..9, cx));
+        })
+        .unwrap();
+    cx.simulate_input(handle.into(), "North");
+    let option = app
+        .debug_bounds("link-completion-option-0")
+        .unwrap()
+        .center();
+    app.simulate_click(option, gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, cx| {
+            let text = input.read(cx).text();
+            let mentions = view.vault.as_ref().unwrap().mentions(&note, text);
+            assert_eq!(mentions.len(), 2);
+            assert_eq!(mentions[0].label, "Display name");
+            assert_eq!(mentions[0].target, docks);
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn markdown_hover_opens_previews_for_links_and_wiki_mentions(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let note = vault.create(Kind::Text, "Note").unwrap();
+    let oak = vault.create(Kind::Wiki, "Oak").unwrap();
+    let source = "First paragraph.\n\nOak and [[Oak|the oak]] and [site](https://example.com).";
+    vault.save(&note, source.into()).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1000.), px(680.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, note, window, cx)
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    for (text, target) in [
+        ("Oak and", HoverTarget::Document(oak.clone())),
+        ("the oak", HoverTarget::Document(oak)),
+        ("site", HoverTarget::External("https://example.com".into())),
+    ] {
+        let offset = source.find(text).unwrap() + 1;
+        let position = handle
+            .update(&mut app, |view, _, _| {
+                view.panes[0]
+                    .editor()
+                    .unwrap()
+                    .visual
+                    .caret(offset)
+                    .unwrap()
+                    .center()
+            })
+            .unwrap();
+        app.simulate_mouse_move(position, None, gpui::Modifiers::default());
+        assert!(app.debug_bounds("wiki-preview-card").is_some(), "{text}");
+        handle
+            .update(&mut app, |view, _, _| {
+                assert!(view.panes[0].link_hover.as_ref().unwrap().target == target);
+            })
+            .unwrap();
+    }
+}
+
+#[gpui::test]
+fn wiki_heading_sizes_follow_the_markers_as_they_are_typed(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let wiki = vault.create(Kind::Wiki, "Heading test").unwrap();
+    vault
+        .save(
+            &wiki,
+            "# Heading test\n\n# Section\n\nThe paragraph.".into(),
+        )
+        .unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, wiki, window, cx)
+        })
+        .unwrap();
+    let mut height = app
+        .debug_bounds("markdown-heading-level-1")
+        .unwrap()
+        .size
+        .height;
+    for selector in [
+        "markdown-heading-level-2",
+        "markdown-heading-level-3",
+        "markdown-heading-level-4",
+        "markdown-heading-level-5",
+        "markdown-heading-level-6",
+    ] {
+        cx.simulate_input(handle.into(), "#");
+        let next = app.debug_bounds(selector).unwrap().size.height;
+        assert!(next < height);
+        height = next;
+    }
+
+    let caret = |app: &mut gpui::VisualTestContext, offset| {
+        handle
+            .update(app, |view, _, _| {
+                view.panes[0]
+                    .editor()
+                    .unwrap()
+                    .visual
+                    .caret(offset)
+                    .unwrap()
+            })
+            .unwrap()
+    };
+    let heading_text = "###### ".len();
+    let paragraph = "###### Section\n\n".len();
+    let bottom = caret(&mut app, paragraph + 4).center();
+    app.simulate_click(bottom, gpui::Modifiers::default());
+    let title = caret(&mut app, heading_text + 2).center();
+    assert_eq!(
+        caret(&mut app, 0).left(),
+        caret(&mut app, heading_text).left()
+    );
+    app.simulate_click(title, gpui::Modifiers::default());
+    assert!(caret(&mut app, 0).left() < caret(&mut app, heading_text).left());
+    assert_eq!(
+        app.debug_bounds("markdown-heading-level-6")
+            .unwrap()
+            .size
+            .height,
+        height
+    );
+}
+
+#[gpui::test]
+fn manuscript_drop_cap_wraps_two_lines_and_stays_while_editing(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let book = vault.create(Kind::Manuscript, "Draft").unwrap();
+    let chapter = vault.create(Kind::Text, "Opening").unwrap();
+    let paragraph =
+        "An opening paragraph with enough words to fill several lines of the manuscript. "
+            .repeat(5);
+    vault.save(&chapter, paragraph).unwrap();
+    vault.attach(&book, &chapter).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let cap_bounds = |app: &mut gpui::VisualTestContext| {
+        let cap = app.debug_bounds("chapter-drop-cap").unwrap();
+        let opening = app.debug_bounds("drop-cap-opening").unwrap();
+        let continuation = app.debug_bounds("drop-cap-continuation").unwrap();
+        assert_eq!(continuation.left(), cap.left());
+        assert!(opening.left() > cap.left());
+        assert!(continuation.top() >= cap.bottom());
+        (opening.size, continuation.size)
+    };
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, book, window, cx)
+        })
+        .unwrap();
+    let reading = cap_bounds(&mut app);
+    handle
+        .update(cx, |view, window, cx| {
+            view.start_editor(0, chapter, Some(0), window, cx)
+        })
+        .unwrap();
+    assert!(app.debug_bounds("visual-markdown-editor").is_some());
+    assert_eq!(cap_bounds(&mut app), reading);
 }
 
 #[gpui::test]

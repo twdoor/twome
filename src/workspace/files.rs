@@ -121,7 +121,7 @@ impl Workspace {
             pane.forward.retain(|page| !removed_page(page));
             pane.chapter_history = Default::default();
             pane.enter = None;
-            pane.wiki_hover = None;
+            pane.link_hover = None;
             pane.hover_close = None;
             if removed_page(&pane.page) {
                 pane.close_editor();
@@ -473,7 +473,7 @@ impl Workspace {
                 remap(&mut editor.path);
                 pane.editors.insert(editor.path.clone(), editor);
             }
-            pane.wiki_hover = None;
+            pane.link_hover = None;
             pane.hover_close = None;
             pane.enter = None;
             pane.chapter_history = Default::default();

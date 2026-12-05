@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::BTreeSet,
     path::{Path, PathBuf},
     rc::Rc,
@@ -10,19 +10,19 @@ use gpui::{App, AppContext, Context, Entity, KeyDownEvent, Keystroke, Subscripti
 
 use super::activity::writing_words;
 use super::documents::CaretReveal;
-use super::{AUTOSAVE, Form, Page, Workspace, live, prose_start, wiki::WikiDraft};
+use super::{AUTOSAVE, Form, Page, Workspace, prose_start};
 use crate::vault::{
-    ChapterCreation, ChapterRemoval, Kind, NextChapter, OpenedChapter, Vault, text_title_end,
+    ChapterCreation, ChapterListEdit, Kind, NextChapter, OpenedChapter, Vault, text_title_end,
 };
 
 pub(super) struct Editor {
     pub(super) path: PathBuf,
     pub(super) input: Entity<TextInput>,
     pub(super) reveal: Rc<Cell<Option<CaretReveal>>>,
-    pub(super) markdown: Rc<RefCell<live::EditorMarkdown>>,
-    pub(super) highlight_selection: Rc<Cell<Option<(usize, usize)>>>,
+    pub(super) visual: Rc<super::visual_text::VisualText>,
+    pub(super) completion: Cell<super::link_completion::Selection>,
     baseline: String,
-    pub(super) wiki: Option<WikiDraft>,
+    pub(super) wiki_saved_source: Option<String>,
     edit_count: u64,
     pub(super) _subscription: Subscription,
 }
@@ -49,7 +49,8 @@ struct ChapterStep {
 
 enum ChapterEdit {
     Create(ChapterCreation),
-    Remove(ChapterRemoval),
+    Attach(ChapterListEdit),
+    Remove(ChapterListEdit),
     Visit,
 }
 
@@ -82,7 +83,7 @@ impl ChapterEdit {
     fn touches(&self, path: &Path) -> bool {
         match self {
             Self::Create(creation) => creation.touches(path),
-            Self::Remove(removal) => removal.touches(path),
+            Self::Attach(change) | Self::Remove(change) => change.touches(path),
             Self::Visit => false,
         }
     }
@@ -98,17 +99,14 @@ impl Editor {
         if self.dirty(cx) {
             return;
         }
-        if let Some(wiki) = &mut self.wiki {
-            wiki.saved_source.clone_from(&entry.text);
+        if let Some(wiki) = &mut self.wiki_saved_source {
+            wiki.clone_from(&entry.text);
         }
         if entry.text == self.baseline {
             return;
         }
         let text = vault.editor_text(&self.path, &entry.text);
         if text != self.baseline {
-            if let Some(wiki) = &mut self.wiki {
-                wiki.history = Default::default();
-            }
             self.baseline = text.clone();
             self.input.update(cx, |input, cx| {
                 let position = input.cursor().saturating_sub(text_title_end(input.text()))
@@ -127,9 +125,9 @@ impl Editor {
             .ok_or_else(|| anyhow::anyhow!("The file is no longer indexed"))?
             .text;
         anyhow::ensure!(
-            self.wiki.as_ref().map_or_else(
+            self.wiki_saved_source.as_ref().map_or_else(
                 || saved == &self.baseline || vault.editor_text(&self.path, saved) == self.baseline,
-                |wiki| &wiki.saved_source == saved,
+                |wiki| wiki == saved,
             ),
             "{} changed while this editor was open",
             self.path.display()
@@ -140,9 +138,8 @@ impl Editor {
             writing_words(&text) - writing_words(&self.baseline)
         };
         vault.save_editor_text(&self.path, text.clone())?;
-        if let Some(wiki) = &mut self.wiki {
-            wiki.saved_source
-                .clone_from(&vault.entries[&self.path].text);
+        if let Some(wiki) = &mut self.wiki_saved_source {
+            wiki.clone_from(&vault.entries[&self.path].text);
         }
         self.baseline = text;
         Ok(words)
@@ -175,13 +172,17 @@ impl Workspace {
             })
             .cloned();
         if let Some(position) = saved {
+            let offset = if kind == Kind::Wiki {
+                position
+                    .offset
+                    .saturating_sub(vault.wiki_editor_prefix_len(path))
+            } else {
+                position.offset
+            };
             if kind == Kind::Manuscript && position.editor != path {
                 self.sync_manuscript_editors(slot, window, cx);
             }
-            self.start_editor(slot, position.editor, Some(position.offset), window, cx);
-            if kind == Kind::Wiki {
-                self.resume_wiki_block(slot, position.offset, window, cx);
-            }
+            self.start_editor(slot, position.editor, Some(offset), window, cx);
             if let Some(editor) = self.panes[slot].editor() {
                 editor.reveal.set(Some(CaretReveal::Center));
             }
@@ -210,16 +211,6 @@ impl Workspace {
                 return;
             }
             Kind::Outline => {}
-            Kind::Text
-                if !super::documents::body_without_title(
-                    &vault.entries[&path].text,
-                    &[
-                        &vault.entries[&path].title,
-                        &crate::vault::file_title(&path),
-                    ],
-                )
-                .trim()
-                .is_empty() => {}
             _ => return self.start_editor(slot, path, None, window, cx),
         }
         self.focus_pane(slot, window, cx);
@@ -304,13 +295,6 @@ impl Workspace {
         for pane in &mut self.panes {
             if let Some(editor) = pane.editors.get_mut(path) {
                 editor.reload_saved(vault, cx);
-                if pane.document() == Some(path)
-                    && pane.wiki_block.as_ref().is_some_and(|block| {
-                        !block.matches(pane.editors[path].input.read(cx).text())
-                    })
-                {
-                    pane.wiki_block = None;
-                }
             }
         }
     }
@@ -379,7 +363,8 @@ impl Workspace {
         let vault = self.vault.as_ref().unwrap();
         let entry = &vault.entries[&path];
         let text = vault.editor_text(&path, &entry.text);
-        let wiki = (entry.kind == Kind::Wiki).then(|| WikiDraft::new(entry.text.clone()));
+        let wiki = entry.kind == Kind::Wiki;
+        let wiki_saved_source = wiki.then(|| entry.text.clone());
         let baseline = text.clone();
         let caret = self
             .session
@@ -389,23 +374,30 @@ impl Workspace {
             .and_then(|history| history.cursor(&path))
             .filter(|position| position.editor == path)
             .map_or_else(
-                || prose_start(&text),
-                |position| text.floor_char_boundary(position.offset.min(text.len())),
+                || if wiki { 0 } else { prose_start(&text) },
+                |position| {
+                    let offset = if wiki {
+                        position
+                            .offset
+                            .saturating_sub(vault.wiki_editor_prefix_len(&path))
+                    } else {
+                        position.offset
+                    };
+                    text.floor_char_boundary(offset.min(text.len()))
+                },
             );
-        let live = entry.kind == Kind::Text;
-        let highlight_selection = Rc::new(Cell::new(Some((caret, caret))));
-        let selected = highlight_selection.clone();
-        let markdown = Rc::new(RefCell::new(live::EditorMarkdown::default()));
-        let highlighter = markdown.clone();
         let input = cx.new(|cx| {
             let mut input = TextInput::new(window, cx)
                 .multi_line(4, usize::MAX)
-                .label("Markdown editor")
+                .label(if wiki {
+                    "Wiki entry editor"
+                } else {
+                    "Markdown editor"
+                })
                 .placeholder("Start writing…")
-                .highlighter(move |text, cx| {
-                    highlighter
-                        .borrow_mut()
-                        .highlights(text, selected.get(), live, cx)
+                .highlighter(match entry.kind {
+                    Kind::Text | Kind::Wiki => ely_documents::markdown_highlights,
+                    _ => super::live::raw_markdown_highlights,
                 });
             input.set_text(text, cx);
             input.select(caret..caret, cx);
@@ -427,6 +419,7 @@ impl Workspace {
                 InputEvent::Changed => {
                     let pane = &mut view.panes[slot];
                     let editor = pane.editors.get_mut(&event_path).unwrap();
+                    editor.completion.set(Default::default());
                     let count = input.read(cx).edits().0;
                     if editor.edit_count != count {
                         editor.edit_count = count;
@@ -444,6 +437,7 @@ impl Workspace {
                 InputEvent::Blur
                     if view.panes[slot].selected_editor.as_ref() == Some(&event_path) =>
                 {
+                    view.panes[slot].editors[&event_path].completion.set(Default::default());
                     view.panes[slot].enter = None;
                     cx.notify();
                 }
@@ -456,10 +450,10 @@ impl Workspace {
                 path,
                 input,
                 reveal: Rc::default(),
-                markdown,
-                highlight_selection,
+                visual: Rc::default(),
+                completion: Cell::default(),
                 baseline,
-                wiki,
+                wiki_saved_source,
                 edit_count: 0,
                 _subscription: subscription,
             },
@@ -486,9 +480,90 @@ impl Workspace {
                 pane.enter = None;
             }
             editor.reveal.set(Some(CaretReveal::KeepVisible));
-            if pane.wiki_hover.take().is_some() {
+            if pane.link_hover.take().is_some() {
                 pane.hover_close = None;
                 cx.notify();
+            }
+            let visual = self.vault.as_ref().is_some_and(|vault| {
+                matches!(vault.entries[&editor.path].kind, Kind::Text | Kind::Wiki)
+            });
+            if visual {
+                let modifiers = key.modifiers;
+                if !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                    && matches!(key.key.as_str(), "up" | "down")
+                {
+                    let field = editor.input.read(cx);
+                    let selection = field.selection();
+                    let cursor = editor
+                        .visual
+                        .anchor
+                        .get()
+                        .filter(|_| modifiers.shift && !selection.is_empty())
+                        .map_or_else(
+                            || field.cursor(),
+                            |anchor| {
+                                if anchor == selection.end {
+                                    selection.start
+                                } else {
+                                    selection.end
+                                }
+                            },
+                        );
+                    let next = editor.visual.vertical(cursor, key.key == "down");
+                    if let Some(next) = next {
+                        let anchor = if modifiers.shift {
+                            editor.visual.anchor.get().unwrap_or(cursor)
+                        } else {
+                            next
+                        };
+                        editor.visual.anchor.set(modifiers.shift.then_some(anchor));
+                        editor.input.update(cx, |input, cx| {
+                            input.select(anchor.min(next)..anchor.max(next), cx)
+                        });
+                        cx.notify();
+                    }
+                    return true;
+                }
+                editor.visual.reset_navigation();
+                cx.notify();
+            }
+            if editor.wiki_saved_source.is_some() {
+                let modifiers = key.modifiers;
+                if key.key == "enter"
+                    && !modifiers.control
+                    && !modifiers.alt
+                    && !modifiers.platform
+                    && !modifiers.function
+                {
+                    let field = editor.input.read(cx);
+                    let newline = if field.text().contains("\r\n") {
+                        "\r\n"
+                    } else {
+                        "\n"
+                    };
+                    let replacement = if modifiers.shift {
+                        format!("  {newline}")
+                    } else {
+                        format!("{newline}{newline}")
+                    };
+                    editor
+                        .input
+                        .update(cx, |input, cx| input.insert(&replacement, cx));
+                    return true;
+                }
+                if key.key == "tab"
+                    && !modifiers.control
+                    && !modifiers.platform
+                    && !modifiers.alt
+                    && !modifiers.function
+                {
+                    let input = editor.input.clone();
+                    Self::tab_wiki_block(&input, modifiers.shift, cx);
+                    return true;
+                }
+                return false;
             }
             let backspace = key.key == "backspace" && !key.modifiers.modified();
             let history_key = key.key == "z" && key.modifiers.secondary(cx) && !key.modifiers.alt;
@@ -613,7 +688,9 @@ impl Workspace {
             match &step.edit {
                 ChapterEdit::Create(creation) if redo => vault.redo_chapter_creation(creation),
                 ChapterEdit::Create(creation) => vault.undo_chapter_creation(creation),
-                ChapterEdit::Remove(removal) => vault.apply_chapter_removal(removal, redo),
+                ChapterEdit::Attach(change) | ChapterEdit::Remove(change) => {
+                    vault.apply_chapter_list_edit(change, redo)
+                }
                 ChapterEdit::Visit => Ok(()),
             }
         };
@@ -782,6 +859,25 @@ impl Workspace {
         let Some(before) = ChapterPosition::capture(&self.panes[slot], cx) else {
             return;
         };
+        let chapters = self.vault.as_ref().unwrap().chapters(&before.document);
+        let neighbor = chapters
+            .iter()
+            .position(|item| item.path.as_deref() == Some(chapter))
+            .and_then(|index| {
+                chapters[..index]
+                    .iter()
+                    .rev()
+                    .filter_map(|item| item.path.as_ref())
+                    .find(|path| path.as_path() != chapter)
+                    .map(|path| (path.clone(), true))
+                    .or_else(|| {
+                        chapters[index + 1..]
+                            .iter()
+                            .filter_map(|item| item.path.as_ref())
+                            .find(|path| path.as_path() != chapter)
+                            .map(|path| (path.clone(), false))
+                    })
+            });
         match self
             .vault
             .as_mut()
@@ -790,7 +886,25 @@ impl Workspace {
         {
             Ok(removal) => {
                 self.sync_manuscript_editors(slot, window, cx);
-                self.focus_pane(slot, window, cx);
+                if let Some((path, previous)) = neighbor {
+                    let text = self.panes[slot]
+                        .editors
+                        .get(&path)
+                        .or_else(|| self.other_editor(slot, &path))
+                        .map_or_else(
+                            || self.vault.as_ref().unwrap().entries[&path].text.as_str(),
+                            |editor| editor.input.read(cx).text(),
+                        );
+                    let start = prose_start(text);
+                    let caret = if previous {
+                        text.trim_end().len().max(start)
+                    } else {
+                        start
+                    };
+                    self.start_editor(slot, path, Some(caret), window, cx);
+                } else {
+                    self.focus_pane(slot, window, cx);
+                }
                 self.record_chapter_step(slot, before, ChapterEdit::Remove(removal), cx);
             }
             Err(error) => self.set_status(error, cx),
@@ -837,13 +951,17 @@ impl Workspace {
         };
         match result {
             Ok(Some(opened)) => {
-                let (path, creation) = match opened {
-                    OpenedChapter::Linked(path) => (path, None),
-                    OpenedChapter::Created(creation) => (creation.path.clone(), Some(creation)),
+                let (path, edit) = match opened {
+                    OpenedChapter::Linked(path) => (path, ChapterEdit::Visit),
+                    OpenedChapter::Attached { path, change } => (path, ChapterEdit::Attach(change)),
+                    OpenedChapter::Created(creation) => {
+                        (creation.path.clone(), ChapterEdit::Create(creation))
+                    }
                 };
                 let words = words_before.map(|before| {
                     writing_words(&vault.entries[&current].text)
-                        + writing_words(&vault.entries[&path].text) - before
+                        + writing_words(&vault.entries[&path].text)
+                        - before
                 });
                 if create {
                     self.panes[slot].editors.remove(&current);
@@ -852,12 +970,12 @@ impl Workspace {
                 self.sync_manuscript_editors(slot, window, cx);
                 self.close_form(window, cx);
                 // The next chapter is already in the manuscript, so keep the pane and scroll to it.
-                let caret = creation.as_ref().map_or_else(
-                    || prose_start(&self.vault.as_ref().unwrap().entries[&path].text),
-                    |_| 0,
-                );
+                let caret = if matches!(edit, ChapterEdit::Create(_)) {
+                    0
+                } else {
+                    prose_start(&self.vault.as_ref().unwrap().entries[&path].text)
+                };
                 self.start_editor(slot, path, Some(caret), window, cx);
-                let edit = creation.map_or(ChapterEdit::Visit, ChapterEdit::Create);
                 self.record_chapter_step(slot, before, edit, cx);
                 if let Some(words) = words {
                     self.record_vault_work(words, cx);

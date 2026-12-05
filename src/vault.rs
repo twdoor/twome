@@ -142,6 +142,7 @@ pub struct Entry {
 #[derive(Clone, Debug)]
 pub struct Link {
     pub span: Range<usize>,
+    pub label_span: Range<usize>,
     pub target: String,
     pub label: String,
     pub wiki: bool,
@@ -152,6 +153,19 @@ pub struct Mention {
     pub span: Range<usize>,
     pub target: PathBuf,
     pub label: String,
+    pub automatic: bool,
+}
+
+impl Mention {
+    pub(crate) fn url(&self) -> String {
+        let prefix = if self.automatic {
+            AUTOMATIC_MENTION_URL
+        } else {
+            INTERNAL_URL
+        };
+        let target = self.target.to_string_lossy();
+        format!("{prefix}{}", utf8_percent_encode(&target, NON_ALPHANUMERIC))
+    }
 }
 
 #[derive(Debug)]
@@ -167,11 +181,11 @@ pub struct ChapterCreation {
     changes: Vec<ChapterChange>,
 }
 
-pub struct ChapterRemoval {
+pub struct ChapterListEdit {
     changes: Vec<ChapterChange>,
 }
 
-impl ChapterRemoval {
+impl ChapterListEdit {
     pub fn touches(&self, path: &Path) -> bool {
         self.changes.iter().any(|change| change.path == path)
     }
@@ -179,6 +193,10 @@ impl ChapterRemoval {
 
 pub enum OpenedChapter {
     Linked(PathBuf),
+    Attached {
+        path: PathBuf,
+        change: ChapterListEdit,
+    },
     Created(ChapterCreation),
 }
 
@@ -208,6 +226,7 @@ pub enum NextChapter {
         outline: PathBuf,
         row: usize,
         title: String,
+        attachment: Option<PathBuf>,
     },
 }
 
@@ -246,6 +265,43 @@ struct EditorReferences {
     mentions: Rc<[Mention]>,
 }
 
+// Edits are applied from right to left within each pass. Index their final positions
+// so rendering and hit testing can translate an offset without scanning every link.
+#[derive(Clone)]
+struct MarkdownEdit {
+    output: Range<usize>,
+    input: Range<usize>,
+    input_label: Range<usize>,
+    output_label_start: usize,
+}
+
+fn index_markdown_edits(edits: &mut [MarkdownEdit]) {
+    edits.reverse();
+    let mut input_end = 0;
+    let mut output_end = 0;
+    for edit in edits {
+        let start = output_end + (edit.input.start - input_end);
+        edit.output = start..start + edit.output.len();
+        input_end = edit.input.end;
+        output_end = edit.output.end;
+    }
+}
+
+fn markdown_input_offset(edits: &[MarkdownEdit], offset: usize) -> usize {
+    let at = edits.partition_point(|edit| edit.output.start <= offset);
+    let Some(edit) = at.checked_sub(1).map(|at| &edits[at]) else {
+        return offset;
+    };
+    if offset >= edit.output.end {
+        return edit.input.end + (offset - edit.output.end);
+    }
+    if offset == edit.output.start {
+        return edit.input.start;
+    }
+    let label = (offset - edit.output.start).saturating_sub(edit.output_label_start);
+    edit.input_label.start + label.min(edit.input_label.len())
+}
+
 #[derive(Clone)]
 pub struct Vault {
     pub root: PathBuf,
@@ -258,7 +314,9 @@ pub struct Vault {
     wiki_categories: BTreeMap<PathBuf, (WikiCategory, String)>,
     wiki_names: HashMap<String, Vec<PathBuf>>,
     wiki_pattern: Option<Regex>,
+    wiki_mentions: RefCell<HashMap<PathBuf, HashSet<PathBuf>>>,
     editor_references: RefCell<HashMap<PathBuf, EditorReferences>>,
+    pub(crate) reference_revision: Rc<()>,
 }
 
 impl Vault {
@@ -279,7 +337,9 @@ impl Vault {
             exported_copies: HashSet::new(),
             wiki_names: HashMap::new(),
             wiki_pattern: None,
+            wiki_mentions: Default::default(),
             editor_references: Default::default(),
+            reference_revision: Default::default(),
         };
         for item in WalkDir::new(&vault.root).into_iter().filter_entry(|item| {
             item.depth() == 0 || !item.file_name().to_string_lossy().starts_with('.')
@@ -496,7 +556,6 @@ impl Vault {
     }
 
     fn index_entry(&mut self, path: PathBuf, text: String) {
-        self.editor_references.get_mut().clear();
         let kind = if self.is_export(&path) {
             Kind::Manuscript
         } else {
@@ -505,6 +564,15 @@ impl Vault {
         let title = text_title(&text)
             .or_else(|| (kind == Kind::Wiki).then(|| wiki_title(&text)).flatten())
             .unwrap_or_else(|| file_title(&path));
+        if self
+            .entries
+            .get(&path)
+            .is_none_or(|old| old.title != title || old.kind != kind)
+        {
+            self.invalidate_references();
+        } else {
+            self.wiki_mentions.get_mut().remove(&path);
+        }
         let links = if kind == Kind::Outline {
             explicit_links(&text)
         } else {
@@ -526,8 +594,14 @@ impl Vault {
         );
     }
 
-    fn index_wiki(&mut self) {
+    fn invalidate_references(&mut self) {
+        self.wiki_mentions.get_mut().clear();
         self.editor_references.get_mut().clear();
+        self.reference_revision = Rc::new(());
+    }
+
+    fn index_wiki(&mut self) {
+        self.invalidate_references();
         let mut names = HashMap::<String, Vec<PathBuf>>::new();
         for (path, entry) in &self.entries {
             if entry.kind != Kind::Wiki {
@@ -658,14 +732,27 @@ impl Vault {
     }
 
     pub fn wikilink(&self, from: &Path, to: &Path) -> Result<String> {
+        self.wikilink_with_label(from, to, None)
+    }
+
+    pub(crate) fn wikilink_with_label(
+        &self,
+        from: &Path,
+        to: &Path,
+        label: Option<&str>,
+    ) -> Result<String> {
         let entry = self.entries.get(to).context("The linked file is missing")?;
         if text_title_line(&entry.text).is_none()
             && self.resolve(from, &entry.title, true).as_deref() == Some(to)
             && !entry.title.contains(['[', ']', '|', '#'])
+            && label.is_none_or(|label| !label.contains([']', '|', '[']))
         {
-            return Ok(format!("[[{}]]", entry.title));
+            return Ok(match label {
+                Some(label) => format!("[[{}|{label}]]", entry.title),
+                None => format!("[[{}]]", entry.title),
+            });
         }
-        Ok(full_wikilink(from, to, &entry.title))
+        Ok(full_wikilink(from, to, label.unwrap_or(&entry.title)))
     }
 
     pub fn rename_document(&mut self, path: &Path, title: &str) -> Result<()> {
@@ -748,6 +835,7 @@ impl Vault {
                 .filter(|target| target != path && seen.insert(target.clone()))
                 .collect();
         }
+        let mut mentions = self.wiki_mentions.borrow_mut();
         self.entries
             .iter()
             .filter(|(from, _)| {
@@ -760,10 +848,18 @@ impl Vault {
                         .iter()
                         .any(|link| self.resolve_link(from, link).as_deref() == Some(path))
                 } else {
-                    self.mentions(from, &entry.text).iter().any(|mention| {
-                        mention.target == path
-                            && !entry.text[mention.span.clone()].starts_with(['[', '→'])
-                    })
+                    mentions
+                        .entry(from.clone())
+                        .or_insert_with(|| {
+                            self.mentions(from, &entry.text)
+                                .into_iter()
+                                .filter(|mention| {
+                                    !entry.text[mention.span.clone()].starts_with(['[', '→'])
+                                })
+                                .map(|mention| mention.target)
+                                .collect()
+                        })
+                        .contains(path)
                 };
                 matches.then(|| from.clone())
             })
@@ -785,6 +881,7 @@ impl Vault {
                         label: wiki_label(&text[span.clone()]).to_owned(),
                         span,
                         target,
+                        automatic: false,
                     });
                     omitted += 1;
                 }
@@ -817,6 +914,7 @@ impl Vault {
                                 span: span.start + found.start()..span.start + found.end(),
                                 target: target.clone(),
                                 label: found.as_str().to_owned(),
+                                automatic: true,
                             });
                         }
                     }
@@ -837,6 +935,7 @@ impl Vault {
                         span: link.span,
                         target,
                         label: link.label,
+                        automatic: false,
                     });
                 }
             }
@@ -853,19 +952,20 @@ impl Vault {
             return cached.mentions.clone();
         }
         let mut references = self.mentions(from, text);
+        for mention in &mut references {
+            mention.span = reference_label_span(text, mention.span.clone());
+        }
         references.extend(written_links(text).into_iter().filter_map(|link| {
             if link.wiki {
                 return None;
             }
             Some(Mention {
                 target: self.resolve_link(from, &link)?,
-                span: link.span,
+                span: link.label_span,
                 label: link.label,
+                automatic: false,
             })
         }));
-        for mention in &mut references {
-            mention.span = reference_label_span(text, mention.span.clone());
-        }
         let mentions: Rc<[Mention]> = references.into();
         cache.insert(
             from.to_owned(),
@@ -886,17 +986,14 @@ impl Vault {
         from: &Path,
         text: &str,
     ) -> (String, impl Fn(usize) -> usize + use<>) {
-        let mut edits = Vec::new();
-        let rendered = self.render_markdown(from, text, |span, length| edits.push((span, length)));
-        (rendered, move |mut offset| {
-            for (before, length) in edits.iter().rev() {
-                if offset >= before.start + length {
-                    offset = offset - length + before.len();
-                } else if offset > before.start {
-                    offset = before.start + (offset - before.start).min(before.len());
-                }
-            }
-            offset
+        let mut edits = [Vec::new(), Vec::new()];
+        let rendered = self.render_markdown(from, text, |pass, edit| edits[pass].push(edit));
+        edits.iter_mut().for_each(|pass| index_markdown_edits(pass));
+        let original = text.to_owned();
+        (rendered, move |offset| {
+            let offset = markdown_input_offset(&edits[1], offset);
+            let offset = markdown_input_offset(&edits[0], offset);
+            original.floor_char_boundary(offset.min(original.len()))
         })
     }
 
@@ -904,17 +1001,29 @@ impl Vault {
         &self,
         from: &Path,
         text: &str,
-        mut record: impl FnMut(Range<usize>, usize),
+        mut record: impl FnMut(usize, MarkdownEdit),
     ) -> String {
         let mut rendered = text.to_owned();
+        let mut replace =
+            |pass, rendered: &mut String, input: Range<usize>, replacement: String, label_start| {
+                record(
+                    pass,
+                    MarkdownEdit {
+                        output: 0..replacement.len(),
+                        input_label: reference_label_span(rendered, input.clone()),
+                        input: input.clone(),
+                        output_label_start: label_start,
+                    },
+                );
+                rendered.replace_range(input, &replacement);
+            };
         for (span, replacement) in self.legacy_wiki_link_edits(from, text) {
-            record(span.clone(), replacement.len());
-            rendered.replace_range(span, &replacement);
+            let label_start = reference_label_span(&replacement, 0..replacement.len()).start;
+            replace(0, &mut rendered, span, replacement, label_start);
         }
         for mention in self.mentions(from, &rendered).into_iter().rev() {
-            let link = markdown_link(&mention.label, &internal_url(&mention.target));
-            record(mention.span.clone(), link.len());
-            rendered.replace_range(mention.span, &link);
+            let link = markdown_link(&mention.label, &mention.url());
+            replace(1, &mut rendered, mention.span, link, 1);
         }
         rendered
     }
@@ -1016,6 +1125,7 @@ impl Vault {
                                 outline: path,
                                 row,
                                 title,
+                                attachment: None,
                             });
                         }
                     }
@@ -1043,27 +1153,12 @@ impl Vault {
                 outline,
                 row,
                 title,
+                attachment,
             }) => {
-                let stem = title.replace(['/', '\\'], " - ");
-                let stem = visible_path(&stem)
-                    .ok()
-                    .and_then(Path::to_str)
-                    .unwrap_or("Chapter");
-                let folder = current.parent().unwrap_or(Path::new(""));
-                let candidate = folder.join(format!("{stem}.md"));
-                let folder = if Kind::detect(&candidate, "") == Kind::Text {
-                    folder
-                } else {
-                    Path::new(Kind::Text.folder())
-                };
-                let wanted = folder.join(format!("{stem}.md"));
-                let path = if self.chapter_path_available(&wanted) {
-                    wanted
-                } else {
-                    (2..)
-                        .map(|n| folder.join(format!("{stem} - {n}.md")))
-                        .find(|path| self.chapter_path_available(path))
-                        .context("No free name for the chapter")?
+                let reuse = attachment.is_some();
+                let path = match attachment {
+                    Some(path) => path,
+                    None => self.planned_chapter_path(current, &title)?,
                 };
                 let source = &self.entries[&outline].text;
                 let structure = Outline::read(self, &outline);
@@ -1086,22 +1181,32 @@ impl Vault {
                         row_marker(id)
                     );
                     insert_chapter_after_line(&mut book, previous.line, &link);
-                    vec![
-                        self.chapter_change(manuscript, book),
-                        self.chapter_change(
-                            &outline,
-                            updated_structure.attach(
-                                &updated_outline,
-                                row,
-                                &full_wikilink(&outline, &path, &title),
-                            )?,
-                        ),
-                    ]
+                    let plan = if reuse {
+                        updated_outline
+                    } else {
+                        updated_structure.attach(
+                            &updated_outline,
+                            row,
+                            &full_wikilink(&outline, &path, &title),
+                        )?
+                    };
+                    let mut changes = vec![self.chapter_change(manuscript, book)];
+                    if plan != *source {
+                        changes.push(self.chapter_change(&outline, plan));
+                    }
+                    changes
                 } else {
                     let link = full_wikilink(&outline, &path, &title);
                     let updated = structure.attach(source, row, &link)?;
                     vec![self.chapter_change(&outline, updated)]
                 };
+                if reuse {
+                    self.save_chapter_changes(&changes)?;
+                    return Ok(Some(OpenedChapter::Attached {
+                        path,
+                        change: ChapterListEdit { changes },
+                    }));
+                }
                 self.create_linked_chapter(&changes, &path, String::new())?;
                 Ok(Some(OpenedChapter::Created(ChapterCreation {
                     path,
@@ -1110,6 +1215,25 @@ impl Vault {
                 })))
             }
         }
+    }
+
+    fn planned_chapter_path(&self, current: &Path, title: &str) -> Result<PathBuf> {
+        let stem = title.replace(['/', '\\'], " - ");
+        let stem = visible_path(&stem)
+            .ok()
+            .and_then(Path::to_str)
+            .unwrap_or("Chapter");
+        let folder = current.parent().unwrap_or(Path::new(""));
+        let wanted = folder.join(format!("{stem}.md"));
+        let folder = if Kind::detect(&wanted, "") == Kind::Text {
+            folder
+        } else {
+            Path::new(Kind::Text.folder())
+        };
+        std::iter::once(folder.join(format!("{stem}.md")))
+            .chain((2..).map(|n| folder.join(format!("{stem} - {n}.md"))))
+            .find(|path| self.chapter_path_available(path))
+            .context("No free name for the chapter")
     }
 
     fn explicit_chapters(&self, path: &Path) -> Vec<Chapter> {
@@ -1477,15 +1601,28 @@ impl Vault {
 
     pub fn editor_text(&self, path: &Path, source: &str) -> String {
         if self.entries[path].kind == Kind::Wiki {
-            self.normalize_wiki_links(path, &wiki_body(source))
+            let body = wiki_body(source);
+            self.normalize_wiki_links(path, &body[wiki_editor_start(&body)..])
         } else {
             self.normalize_wiki_links(path, source)
         }
     }
 
+    pub fn wiki_editor_prefix_len(&self, path: &Path) -> usize {
+        let body = wiki_body(&self.entries[path].text);
+        self.normalize_wiki_links(path, &body[..wiki_editor_start(&body)])
+            .len()
+    }
+
     pub fn save_editor_text(&mut self, path: &Path, mut text: String) -> Result<()> {
         if self.entries[path].kind == Kind::Wiki {
             let source = &self.entries[path].text;
+            let body = wiki_body(source);
+            let header = &body[..wiki_editor_start(&body)];
+            if !header.is_empty() && !header.ends_with('\n') && !text.is_empty() {
+                text.insert_str(0, "\n\n");
+            }
+            text.insert_str(0, header);
             let entered: HashSet<_> = wiki_fields(&text)
                 .into_iter()
                 .map(|span| text[span].trim_end())
@@ -1590,11 +1727,17 @@ impl Vault {
         if old.text == text {
             return Ok(());
         }
-        let wiki = old.kind == Kind::Wiki;
+        let was_wiki = old.kind == Kind::Wiki;
+        let is_wiki = Kind::detect(path, &text) == Kind::Wiki;
+        let wiki_names_changed = was_wiki != is_wiki
+            || (is_wiki
+                && (wiki_title(&text) != wiki_title(&old.text)
+                    || text_title(&text) != text_title(&old.text)
+                    || !wiki_aliases(&text).eq(wiki_aliases(&old.text))));
         let absolute = self.safe_file(path, false)?;
         atomic_write(&absolute, &text, Some(&old.text))?;
         self.index_entry(path.to_owned(), text);
-        if wiki || self.entries[path].kind == Kind::Wiki {
+        if wiki_names_changed {
             self.index_wiki();
         }
         Ok(())
@@ -1846,7 +1989,7 @@ impl Vault {
         &mut self,
         book: &Path,
         chapter: &Path,
-    ) -> Result<ChapterRemoval> {
+    ) -> Result<ChapterListEdit> {
         ensure!(
             !self.is_export(book),
             "Convert the manuscript to chapter links first"
@@ -1868,18 +2011,18 @@ impl Vault {
             "This chapter is no longer in the manuscript"
         );
         self.save_chapter_changes(&changes)?;
-        Ok(ChapterRemoval { changes })
+        Ok(ChapterListEdit { changes })
     }
 
-    pub fn apply_chapter_removal(&mut self, removal: &ChapterRemoval, redo: bool) -> Result<()> {
+    pub fn apply_chapter_list_edit(&mut self, edit: &ChapterListEdit, redo: bool) -> Result<()> {
         if redo {
-            for change in &removal.changes {
+            for change in &edit.changes {
                 self.unchanged_file(&change.path, &change.before)?;
             }
-            self.save_chapter_changes(&removal.changes)
+            self.save_chapter_changes(&edit.changes)
         } else {
             let mut changes = Vec::new();
-            for change in &removal.changes {
+            for change in &edit.changes {
                 self.unchanged_file(&change.path, &change.after)?;
                 changes.push(self.chapter_change(&change.path, change.before.clone()));
             }
@@ -1950,7 +2093,7 @@ impl Vault {
             );
             fs::remove_file(absolute)?;
             self.entries.remove(path);
-            self.editor_references.get_mut().clear();
+            self.invalidate_references();
             Ok::<_, anyhow::Error>(())
         })();
         if let Err(cleanup) = cleanup {
@@ -2066,7 +2209,7 @@ pub(crate) fn markdown(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usi
     .into_offset_iter()
 }
 
-fn written_links(text: &str) -> Vec<Link> {
+pub(crate) fn written_links(text: &str) -> Vec<Link> {
     let mut links = Vec::new();
     let mut current: Option<Link> = None;
     for (event, span) in markdown(text) {
@@ -2077,6 +2220,7 @@ fn written_links(text: &str) -> Vec<Link> {
                 ..
             }) => {
                 current = Some(Link {
+                    label_span: span.start..span.start,
                     span,
                     target: dest_url.into_string(),
                     label: String::new(),
@@ -2085,6 +2229,10 @@ fn written_links(text: &str) -> Vec<Link> {
             }
             Event::Text(text) | Event::Code(text) => {
                 if let Some(link) = &mut current {
+                    if link.label_span.is_empty() {
+                        link.label_span.start = span.start;
+                    }
+                    link.label_span.end = span.end;
                     link.label.push_str(&text);
                 }
             }
@@ -2110,6 +2258,7 @@ fn legacy_outline_links(text: &str) -> impl Iterator<Item = Link> + '_ {
         let span = captures.get(1)?.range();
         let label = captures.get(2)?.as_str().to_owned();
         Some(Link {
+            label_span: span.clone(),
             span,
             target: label.clone(),
             label,
@@ -2324,6 +2473,38 @@ fn wiki_prefix_end(source: &str) -> usize {
     at
 }
 
+// The entry title and Twome's metadata are displayed above the body editor.
+fn wiki_editor_start(body: &str) -> usize {
+    let mut end = text_title_line(body).map_or_else(|| frontmatter_end(body), |(line, _)| line.end);
+    let mut at = end;
+    let mut title = false;
+    for line in body[at..].split_inclusive('\n') {
+        at += line.len();
+        if !title && line.starts_with("# ") {
+            title = true;
+            end = at;
+        } else if line.trim() == "<!-- twome: wiki -->" {
+            end = at;
+        } else if !line.trim_end_matches(['\r', '\n']).is_empty() {
+            break;
+        }
+    }
+    // Consume the header's one structural separator; additional lines belong to the draft.
+    end + if end > 0 {
+        blank_separator(&body[end..])
+    } else {
+        0
+    }
+}
+
+fn blank_separator(text: &str) -> usize {
+    if text.starts_with("\r\n") {
+        2
+    } else {
+        usize::from(text.starts_with('\n'))
+    }
+}
+
 fn wiki_fields(source: &str) -> Vec<Range<usize>> {
     let mut fields: Vec<_> = wiki_facts(source)
         .into_iter()
@@ -2342,8 +2523,7 @@ pub fn wiki_body(source: &str) -> String {
     let fields = wiki_fields(source);
     let mut body = source.to_owned();
     for span in fields.into_iter().rev() {
-        let end = span.end + body[span.end..].len()
-            - body[span.end..].trim_start_matches(['\r', '\n']).len();
+        let end = span.end + blank_separator(&body[span.end..]);
         body.replace_range(span.start..end, "");
     }
     body
@@ -2553,15 +2733,17 @@ fn markdown_link(label: &str, url: &str) -> String {
     format!("[{safe}]({url})")
 }
 
-fn internal_url(path: &Path) -> String {
-    format!(
-        "twome:{}",
-        utf8_percent_encode(&path.to_string_lossy(), NON_ALPHANUMERIC)
-    )
+const INTERNAL_URL: &str = "twome:";
+const AUTOMATIC_MENTION_URL: &str = "twome:mention/";
+
+pub(crate) fn is_automatic_mention(url: &str) -> bool {
+    url.starts_with(AUTOMATIC_MENTION_URL)
 }
 
 pub fn internal_path(url: &str) -> Option<PathBuf> {
-    let wrapped = url.strip_prefix("twome:")?;
+    let wrapped = url
+        .strip_prefix(AUTOMATIC_MENTION_URL)
+        .or_else(|| url.strip_prefix(INTERNAL_URL))?;
     let path = percent_decode_str(wrapped).decode_utf8().ok()?;
     Some(PathBuf::from(path.as_ref()))
 }
@@ -2577,6 +2759,49 @@ fn word_char(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiki_prose_saves_keep_the_reference_index_and_offset_map() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(directory.path()).unwrap();
+        let page = vault.create(Kind::Wiki, "Draft").unwrap();
+        let first = vault.create(Kind::Wiki, "Oak").unwrap();
+        let second = vault.create(Kind::Wiki, "Willow").unwrap();
+        let source = "\n\nRead [[Oak]] and then Willow.\n\nAnother paragraph.";
+        vault.set_metadata(&page, true, "Notes").unwrap();
+        let revision = vault.reference_revision.clone();
+        vault.save_editor_text(&page, source.into()).unwrap();
+        assert_eq!(vault.editor_text(&page, &vault.entries[&page].text), source);
+        assert!(Rc::ptr_eq(&revision, &vault.reference_revision));
+        assert_eq!(vault.resolve(&page, "Oak", true), Some(first.clone()));
+        assert_eq!(vault.resolve(&page, "Willow", true), Some(second.clone()));
+
+        let (rendered, offset) = vault.reading_markdown_with_offsets(&page, source);
+        for (markup, original) in [("[Oak]", "Oak"), ("[Willow]", "Willow")] {
+            assert_eq!(
+                offset(rendered.find(markup).unwrap() + 1),
+                source.find(original).unwrap()
+            );
+        }
+        assert_eq!(
+            offset(rendered.find("Another").unwrap()),
+            source.find("Another").unwrap()
+        );
+
+        assert!(vault.relations(&first, 1).is_empty());
+        assert_eq!(vault.relations(&second, 1), [page.clone()]);
+        assert!(vault.wiki_mentions.borrow().contains_key(&page));
+        vault
+            .save_editor_text(&page, "Read [[Oak]].".into())
+            .unwrap();
+        assert!(!vault.wiki_mentions.borrow().contains_key(&page));
+        assert!(vault.wiki_mentions.borrow().contains_key(&first));
+        assert!(vault.relations(&second, 1).is_empty());
+
+        vault.set_metadata(&second, true, "River tree").unwrap();
+        assert!(!Rc::ptr_eq(&revision, &vault.reference_revision));
+        assert_eq!(vault.resolve(&page, "River tree", true), Some(second));
+    }
 
     #[test]
     fn editor_references_reuse_ranges_until_text_or_targets_change() {
@@ -2620,8 +2845,21 @@ mod tests {
         );
         assert!(mentions.iter().all(|mention| mention.target == entry));
         let preview = vault.reading_markdown(&note, source);
-        assert!(preview.contains("**[Little Vesper](twome:"));
+        assert!(preview.contains("**[Little Vesper](twome:mention/"));
         assert!(preview.contains("[the hero](twome:"));
+        let references = vault.editor_references(&note, source);
+        let explicit = references
+            .iter()
+            .find(|reference| reference.label == "the hero")
+            .unwrap();
+        assert!(!explicit.automatic);
+        assert_eq!(&source[explicit.span.clone()], "the hero");
+        assert!(
+            references
+                .iter()
+                .filter(|reference| reference.automatic)
+                .all(|reference| { internal_path(&reference.url()).as_ref() == Some(&entry) })
+        );
         assert!(preview.contains("`Wize` and [Wize](https://example.org) and Vesperian."));
         assert_eq!(vault.backlinks(&entry), std::slice::from_ref(&note));
         assert_eq!(

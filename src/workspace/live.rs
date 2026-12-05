@@ -1,197 +1,175 @@
-use std::{ops::Range, rc::Rc};
+use std::{ops::Range, path::Path, rc::Rc};
 
 use ely_core::{forms::Highlight, theme::ActiveTheme};
-use gpui::{App, Hsla};
-use pulldown_cmark::{Event, LinkType, Tag};
+use ely_documents::{MarkdownBlock, MarkdownReader, Style, alert, is_toc, markdown_tree, mdast};
+use gpui::{App, FontWeight};
+use pulldown_cmark::Event;
 
-use crate::vault::markdown;
+use crate::vault::{Vault, markdown, reference_label_span, written_links};
 
-type Selection = Option<(usize, usize)>;
-type Marks = Vec<(Range<usize>, Highlight)>;
-
-#[derive(Default)]
-pub(super) struct EditorMarkdown {
-    source: String,
-    marks: Option<(Selection, [Hsla; 5], Marks)>,
-    breaks: Option<Rc<[Range<usize>]>>,
+pub(super) struct Document {
+    pub(super) markdown: Rc<str>,
+    pub(super) source_offset: Rc<dyn Fn(usize) -> usize>,
+    pub(super) blocks: Vec<Block>,
 }
 
-impl EditorMarkdown {
-    fn update_source(&mut self, text: &str) {
-        if self.source != text {
-            text.clone_into(&mut self.source);
-            self.marks = None;
-            self.breaks = None;
-        }
-    }
-
-    pub(super) fn highlights(
-        &mut self,
-        text: &str,
-        selection: Selection,
-        prose: bool,
-        cx: &App,
-    ) -> Marks {
-        self.update_source(text);
-        let colors = &cx.theme().colors;
-        let palette = [
-            colors.fg,
-            colors.fg_muted,
-            colors.fg_subtle,
-            colors.sunken,
-            colors.link,
-        ];
-        let selection = prose.then_some(selection).flatten();
-        if let Some((previous, previous_palette, marks)) = &self.marks
-            && *previous == selection
-            && *previous_palette == palette
-        {
-            return marks.clone();
-        }
-        let marks = if prose {
-            markdown_styles(text, selection, true, cx)
-        } else {
-            ely_documents::markdown_highlights(text, cx)
-        };
-        self.marks = Some((selection, palette, marks.clone()));
-        marks
-    }
-
-    pub(super) fn scene_breaks(&mut self, text: &str) -> Rc<[Range<usize>]> {
-        self.update_source(text);
-        self.breaks
-            .get_or_insert_with(|| scene_breaks(text).collect())
-            .clone()
-    }
+pub(super) struct Block {
+    pub(super) span: Range<usize>,
+    pub(super) heading: Option<u8>,
+    pub(super) nodes: Vec<MarkdownBlock>,
 }
 
-pub(super) fn source_highlights(text: &str, cx: &App) -> Vec<(Range<usize>, Highlight)> {
-    markdown_styles(text, None, false, cx)
-}
-
-fn markdown_styles(
-    text: &str,
-    selection: Option<(usize, usize)>,
-    hide_markers: bool,
-    cx: &App,
-) -> Vec<(Range<usize>, Highlight)> {
-    let mut styles = ely_documents::markdown_highlights(text, cx);
-    let colors = &cx.theme().colors;
-    let mut hidden = Vec::new();
-    let active = selection.map(|(start, end)| {
-        let start = text.floor_char_boundary(start.min(text.len()));
-        let end = text.floor_char_boundary(end.min(text.len()));
-        (
-            text[..start].rfind('\n').map_or(0, |offset| offset + 1),
-            text[end..]
-                .find('\n')
-                .map_or(text.len(), |offset| end + offset),
-        )
-    });
-    let mut hide = |span: Range<usize>| {
-        if hide_markers
-            && !span.is_empty()
-            && active.is_none_or(|(start, end)| span.end <= start || span.start > end)
-        {
-            hidden.push((span, Highlight::new(gpui::transparent_black())));
-        }
-    };
-
-    for (event, span) in markdown(text) {
-        let raw = &text[span.clone()];
-        match event {
-            Event::Start(Tag::Heading { .. }) => {
-                let width = raw.bytes().take_while(|byte| *byte == b'#').count();
-                if width > 0 {
-                    hide(span.start..span.start + width);
-                }
-            }
-            Event::Start(Tag::BlockQuote(_)) => {
-                let mut offset = span.start;
-                for line in raw.split_inclusive('\n') {
-                    let left = line.len() - line.trim_start_matches(' ').len();
-                    if line[left..].starts_with('>') {
-                        hide(offset + left..offset + left + 1);
-                    }
-                    offset += line.len();
-                }
-            }
-            Event::Start(Tag::CodeBlock(pulldown_cmark::CodeBlockKind::Fenced(_))) => {
-                let leading = raw.find('\n').unwrap_or(raw.len());
-                hide(span.start..span.start + leading);
-                let end = raw.trim_end_matches(['\r', '\n']).len();
-                let start = raw[..end].rfind('\n').map_or(0, |offset| offset + 1);
-                if start > leading
-                    && ["```", "~~~"]
-                        .into_iter()
-                        .any(|fence| raw[start..end].trim_start().starts_with(fence))
+impl Document {
+    pub(super) fn read(vault: &Vault, path: &Path, source: &str) -> Self {
+        let (markdown, source_offset) = vault.reading_markdown_with_offsets(path, source);
+        let ast = markdown_tree(&markdown);
+        let reader = MarkdownReader::joined(&markdown, &ast);
+        let blocks = ast
+            .children()
+            .into_iter()
+            .flatten()
+            .map(|node| {
+                let position = node.position();
+                let start = source_offset(position.start);
+                let end = source_offset(position.end);
+                let line_start = source[..start].rfind('\n').map_or(0, |before| before + 1);
+                let start = if horizontal_space(&source[line_start..start]) {
+                    line_start
+                } else {
+                    start
+                };
+                let trailing = source[end..]
+                    .bytes()
+                    .take_while(|byte| matches!(byte, b' ' | b'\t'))
+                    .count();
+                let mut nodes = Vec::new();
+                if let mdast::Node::Blockquote(quote) = node
+                    && let Some((kind, parts)) = alert(quote)
                 {
-                    hide(span.start + start..span.start + end);
+                    let mut body = Vec::new();
+                    for part in &parts {
+                        reader.block(part, &mut body);
+                    }
+                    nodes.push(MarkdownBlock::Alert { kind, body });
+                } else if is_toc(node, &markdown) {
+                    nodes.push(MarkdownBlock::Toc(reader.headings.clone()));
+                } else {
+                    reader.block(node, &mut nodes);
                 }
-            }
-            Event::Html(_) | Event::InlineHtml(_)
-                if raw.trim_start().starts_with("<!-- twome:") =>
-            {
-                hide(span.start..span.start + raw.trim_end_matches(['\r', '\n']).len());
-            }
-            Event::Start(Tag::Strong) => {
-                if raw.len() > 4 {
-                    styles.push((
-                        span.start + 2..span.end - 2,
-                        Highlight {
-                            weight: Some(gpui::FontWeight::BOLD),
-                            ..Highlight::new(colors.fg)
-                        },
-                    ));
+                let heading = match node {
+                    mdast::Node::Heading(heading) => Some(heading.depth),
+                    _ => None,
+                };
+                Block {
+                    span: start..end + trailing,
+                    heading,
+                    nodes,
                 }
-                delimiters(span, raw, 2, &mut hide);
-            }
-            Event::Start(Tag::Emphasis) => delimiters(span, raw, 1, &mut hide),
-            Event::Start(Tag::Strikethrough) => delimiters(
-                span,
-                raw,
-                raw.bytes().take_while(|b| *b == b'~').count(),
-                &mut hide,
-            ),
-            Event::Code(_) => delimiters(
-                span,
-                raw,
-                raw.bytes().take_while(|b| *b == b'`').count(),
-                &mut hide,
-            ),
-            Event::Start(Tag::Link {
-                link_type: LinkType::WikiLink { .. },
-                ..
-            }) => {
-                let label = super::references::label_span(text, span.clone());
-                hide(span.start..label.start);
-                hide(label.end..span.end);
-            }
-            Event::Start(Tag::Link { .. }) if raw.starts_with('[') => {
-                if let Some((label, _)) = raw.split_once("](").or_else(|| raw.split_once("][")) {
-                    hide(span.start..span.start + 1);
-                    hide(span.start + label.len()..span.end);
-                }
-            }
-            _ => {}
+            })
+            .collect();
+
+        Self {
+            markdown: Rc::from(markdown),
+            source_offset: Rc::new(source_offset),
+            blocks,
         }
     }
-    styles.extend(hidden);
-    if hide_markers {
-        styles.extend(
-            scene_breaks(text).map(|span| (span, Highlight::new(gpui::transparent_black()))),
-        );
+
+    pub(super) fn active_block(&self, cursor: usize) -> Option<usize> {
+        let index = self
+            .blocks
+            .partition_point(|block| block.span.start <= cursor)
+            .checked_sub(1)?;
+        (cursor <= self.blocks[index].span.end).then_some(index)
+    }
+}
+
+impl Block {
+    pub(super) fn shows_literal(&self, source: &str) -> bool {
+        let raw = &source[self.span.clone()];
+        match self.nodes.as_slice() {
+            [MarkdownBlock::Paragraph(inline)] => {
+                // A soft line ending has the same layout as a space in Markdown.
+                // Keep that layout while editing plain prose, including automatic references.
+                raw != inline.text && raw.replace("\r\n", " ").replace('\n', " ") != inline.text
+            }
+            _ => true,
+        }
+    }
+}
+
+fn horizontal_space(line: &str) -> bool {
+    line.bytes().all(|byte| matches!(byte, b' ' | b'\t'))
+}
+
+/// Source lines between blocks. A line ending the previous block is not an
+/// empty paragraph. At EOF the caret can also occupy the final, unfinished line.
+pub(super) fn blank_lines(
+    source: &str,
+    from: usize,
+    to: usize,
+    previous: bool,
+    trailing: bool,
+) -> Vec<Range<usize>> {
+    let mut lines = Vec::new();
+    let mut start = from;
+    if previous {
+        let Some(newline) = source[from..to].find('\n') else {
+            return lines;
+        };
+        start += newline + 1;
+    }
+    for line in source[start..to].split_inclusive('\n') {
+        let raw = line.trim_end_matches(['\r', '\n']);
+        if (line.ends_with('\n') || trailing) && horizontal_space(raw) {
+            lines.push(start..start + raw.len());
+        }
+        start += line.len();
+    }
+    if trailing && (source.is_empty() || source.ends_with('\n')) {
+        lines.push(to..to);
+    }
+    lines
+}
+
+pub(super) fn source_highlights(text: &str, cx: &App) -> Vec<(Range<usize>, Style)> {
+    let mut styles: Vec<_> = ely_documents::markdown_highlights(text, cx)
+        .into_iter()
+        .flat_map(|(range, highlight)| {
+            [
+                highlight
+                    .weight
+                    .filter(|weight| *weight == FontWeight::BOLD)
+                    .map(|_| Style::Strong),
+                highlight.italic.then_some(Style::Emphasis),
+                highlight.strike.then_some(Style::Strike),
+            ]
+            .into_iter()
+            .flatten()
+            .map(move |style| (range.clone(), style))
+        })
+        .collect();
+    for (event, span) in markdown(text) {
+        if matches!(event, Event::Start(pulldown_cmark::Tag::Strong)) && span.len() > 4 {
+            styles.push((span.start + 2..span.end - 2, Style::Strong));
+        }
     }
     styles
 }
 
-fn delimiters(span: Range<usize>, raw: &str, width: usize, hide: &mut impl FnMut(Range<usize>)) {
-    if width > 0 && raw.len() >= width * 2 {
-        hide(span.start..span.start + width);
-        hide(span.end - width..span.end);
-    }
+pub(super) fn raw_markdown_highlights(text: &str, cx: &App) -> Vec<(Range<usize>, Highlight)> {
+    let mut highlights = ely_documents::markdown_highlights(text, cx);
+    let link_color = Highlight::new(cx.theme().colors.link);
+    highlights.extend(
+        written_links(text)
+            .into_iter()
+            .filter(|link| link.wiki)
+            .map(|link| (reference_label_span(text, link.span), link_color)),
+    );
+    highlights
 }
 
+#[cfg(test)]
 pub(super) fn scene_breaks(text: &str) -> impl Iterator<Item = Range<usize>> + '_ {
     markdown(text).filter_map(|(event, span)| {
         matches!(event, Event::Rule).then(|| {
