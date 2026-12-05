@@ -1051,7 +1051,6 @@ pub(super) struct WikiBlock {
     range: Range<usize>,
     written: String,
     separator: &'static str,
-    heading: Option<u8>,
     _changes: gpui::Subscription,
 }
 
@@ -1240,6 +1239,11 @@ impl Workspace {
             let scroll = self.panes[slot].scroll.clone();
             let padding = self.panes[slot].writing_padding.clone();
             let input = block.input.clone();
+            let tree = markdown_tree(input.read(cx).text());
+            let heading = match tree.children().map(Vec::as_slice) {
+                Some([Node::Heading(heading)]) => Some(heading.depth),
+                _ => None,
+            };
             let reveal = self.panes[slot].editor().unwrap().reveal.clone();
             layout = layout.children(render_range(
                 start.min(block.range.start)..block.range.start,
@@ -1247,8 +1251,8 @@ impl Workspace {
             layout = layout.child(
                 div()
                     .debug_selector(|| "wiki-source-block".to_owned())
-                    .when_some(block.heading, |field, level| {
-                        // Match the heading scale and leading used by Ely's MarkdownRenderer.
+                    .when_some(heading, |field, level| {
+                        // Keep the source block aligned with the rendered heading.
                         let scale = super::references::heading_scale(level);
                         field
                             .pt(self.reading_rem(cx) * 0.5)
@@ -1315,13 +1319,6 @@ impl Workspace {
         let Some(written) = source.get(range.clone()).map(str::to_owned) else {
             return;
         };
-        let heading =
-            ely_documents::markdown_tree(&written)
-                .children()
-                .and_then(|nodes| match nodes.first() {
-                    Some(ely_documents::mdast::Node::Heading(heading)) => Some(heading.depth),
-                    _ => None,
-                });
         let separator = if !append || source.is_empty() || source.ends_with("\n\n") {
             ""
         } else if source.ends_with('\n') {
@@ -1365,7 +1362,6 @@ impl Workspace {
             range,
             written,
             separator,
-            heading,
             _changes: changes,
         });
         self.active = slot;

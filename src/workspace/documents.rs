@@ -21,7 +21,7 @@ use crate::config::corner_radius;
 use super::{
     Form, WikiHover, Workspace,
     editor::Editor,
-    live, references,
+    references,
     view::{button, column, icon_button, row, small_label},
 };
 use crate::vault::{Chapter, Kind, Vault, file_title, text_title_end, wiki_title, word_count};
@@ -1049,7 +1049,7 @@ impl Workspace {
         });
         let hover_workspace = cx.weak_entity();
         let handlers = references::ReferenceHandlers {
-            follow: follow.clone(),
+            follow,
             point,
             hover: Rc::new(move |source, target, cx| {
                 let _ = hover_workspace.update(cx, |view, cx| {
@@ -1085,24 +1085,6 @@ impl Workspace {
             .gap_3()
             .text_size(px(writing.writing_size))
             .line_height(px(writing.writing_size * READING_LINE_SPACING));
-        if !drop_cap
-            && handlers.point.is_none()
-            && !markdown.contains("](twome:")
-            && live::scene_breaks(&markdown).next().is_none()
-        {
-            return content
-                .child(renderer(
-                    MarkdownRenderer::new(
-                        SharedString::from(format!("{block_start}/{}", path.display())),
-                        markdown,
-                    )
-                    .on_link({
-                        let follow = follow.clone();
-                        move |url, window, cx| follow(url, window, cx)
-                    }),
-                ))
-                .into_any_element();
-        }
         let tree = markdown_tree(&markdown);
         let reader = MarkdownReader::joined(&markdown, &tree);
         let mut blocks = Vec::new();

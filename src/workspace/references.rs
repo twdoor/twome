@@ -41,7 +41,7 @@ fn wiki_link(url: &str) -> bool {
     internal_path(url).is_some()
 }
 
-/// Use Ely's custom block hook for formatted runs that contain a Twome reference.
+/// Use Ely's custom block hook for headings and interactive text runs.
 /// Surrounding structures, including lists, quotes, and tables, use Ely's layout.
 pub(super) fn render_blocks(
     id: SharedString,
@@ -108,9 +108,12 @@ fn substitute(
     pointable: bool,
 ) {
     for block in blocks {
+        let is_heading = matches!(block, MarkdownBlock::Heading(..));
         match block {
-            MarkdownBlock::Paragraph(inline) | MarkdownBlock::Heading(_, inline)
-                if pointable || inline.links.iter().any(|(_, url)| wiki_link(url)) =>
+            MarkdownBlock::Heading(_, inline) | MarkdownBlock::Paragraph(inline)
+                if is_heading
+                    || pointable
+                    || inline.links.iter().any(|(_, url)| wiki_link(url)) =>
             {
                 if inline.styles.iter().any(|(_, style)| *style == Style::Math) {
                     // Keep Ely's formula layout for inline math.
@@ -252,8 +255,8 @@ fn formatted_inline(
         .when(has_references, |block| {
             block.debug_selector(|| "formatted-reference-block".into())
         })
-        .when(heading.is_some() && !has_references, |block| {
-            block.debug_selector(|| "markdown-heading-0".into())
+        .when_some(heading, |block, level| {
+            block.debug_selector(move || format!("markdown-heading-level-{level}"))
         })
         .when_some(handlers.point.clone(), |block, (source, point)| {
             let layout = layout.clone();
@@ -353,6 +356,7 @@ pub(super) fn heading_scale(level: u8) -> f32 {
         2 => 1.75,
         3 => 1.5,
         4 => 1.25,
+        5 => 1.125,
         _ => 1.0,
     }
 }

@@ -2150,7 +2150,8 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
     let mut vault = Vault::open(directory.path()).unwrap();
     let page = vault.create(Kind::Wiki, "Copper").unwrap();
     let target = vault.create(Kind::Wiki, "Currency").unwrap();
-    vault.save(&page, "# Copper\n\n## Minting\n\n**Copper** is used in [[Currency|coins]].\n\nSecond paragraph.".into()).unwrap();
+    let paragraph = "**Copper**\nis used in [[Currency|coins]].";
+    vault.save(&page, format!("# Copper\n\n## Minting\n\n{paragraph}\n\nSecond paragraph.")).unwrap();
     let rendered = vault.reading_markdown(&page, "**Copper** is used in [[Currency|coins]].");
     assert!(rendered.contains("**Copper**"));
     let url = rendered
@@ -2180,7 +2181,7 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
         })
         .unwrap();
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
-    let original_heading = app.debug_bounds("markdown-heading-0").unwrap();
+    let original_heading = app.debug_bounds("markdown-heading-level-2").unwrap();
     config::write_preference(config.path(), Preference::Leading, "43").unwrap();
     config::write_preference(config.path(), Preference::Size, "25").unwrap();
     handle
@@ -2239,11 +2240,22 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
         })
         .unwrap();
     cx.simulate_keystrokes(handle.into(), "escape");
-    let heading = app.debug_bounds("markdown-heading-0").unwrap();
+    let heading = app.debug_bounds("markdown-heading-level-2").unwrap();
     assert!(heading.size.height > original_heading.size.height);
     app.simulate_click(heading.center(), gpui::Modifiers::default());
     let editing_heading = app.debug_bounds("wiki-source-block").unwrap();
     assert!((heading.size.height - editing_heading.size.height).abs() <= px(1.));
+    handle
+        .update(cx, |view, _, cx| {
+            view.panes[0].writing_input().unwrap().update(cx, |input, cx| {
+                input.select(0..0, cx);
+                input.insert("#", cx);
+            });
+        })
+        .unwrap();
+    let smaller_heading = app.debug_bounds("wiki-source-block").unwrap();
+    assert!(smaller_heading.size.height < editing_heading.size.height);
+    cx.simulate_keystrokes(handle.into(), "ctrl-z");
     cx.simulate_keystrokes(handle.into(), "escape");
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     let block = app.debug_bounds("wiki-rendered-block").unwrap();
@@ -2310,9 +2322,8 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
     let mention_location = handle
         .update(cx, |view, window, cx| {
             let source = view.panes[0].editor().unwrap().input.read(cx).text();
-            let line = "**Copper** is used in [[Currency|coins]].";
-            let start = source.find(line).unwrap();
-            view.edit_wiki_block(0, start..start + line.len(), false, None, window, cx);
+            let start = source.find(paragraph).unwrap();
+            view.edit_wiki_block(0, start..start + paragraph.len(), false, None, window, cx);
             let field = &view.panes[0].wiki_block.as_ref().unwrap().input;
             field.clone()
         })
@@ -2348,7 +2359,7 @@ fn wiki_renders_inactive_markdown_blocks_and_edits_in_place(cx: &mut TestAppCont
         })
         .unwrap();
     let saved = fs::read_to_string(directory.path().join(&page)).unwrap();
-    assert!(saved.contains("**Copper** is used in [[Currency|coins]]."));
+    assert!(saved.contains(paragraph));
     assert!(saved.contains("Second paragraph. **Edited**"));
     let link_position = preview_dots[0] - gpui::point(px(0.), px(6.));
     app.simulate_mouse_move(link_position, None, gpui::Modifiers::default());
@@ -2839,7 +2850,7 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
     let config = tempfile::tempdir().unwrap();
     let mut vault = Vault::open(directory.path()).unwrap();
     let text = vault.create(Kind::Text, "Opening").unwrap();
-    let source = "It began at dawn.\n\n## The road\n\n- First\n- Second\n\n3. Third\n";
+    let source = "It began at dawn.\n\n# Heading\n## Heading\n### Heading\n#### Heading\n##### Heading\n###### Heading\n\n- First\n- Second\n\n3. Third\n";
     vault.save(&text, source.into()).unwrap();
     let book = vault.create(Kind::Manuscript, "Draft").unwrap();
     vault.attach(&book, &text).unwrap();
@@ -2868,7 +2879,22 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
             view.open_document(0, text, window, cx)
         })
         .unwrap();
-    assert!(app.debug_bounds("markdown-heading-0").is_some());
+    let assert_heading_levels = |app: &mut gpui::VisualTestContext| {
+        let heights = [
+            "markdown-heading-level-1",
+            "markdown-heading-level-2",
+            "markdown-heading-level-3",
+            "markdown-heading-level-4",
+            "markdown-heading-level-5",
+            "markdown-heading-level-6",
+        ]
+        .map(|selector| app.debug_bounds(selector).unwrap().size.height);
+        assert!(
+            heights.windows(2).all(|pair| pair[0] > pair[1]),
+            "{heights:?}"
+        );
+    };
+    assert_heading_levels(&mut app);
     assert!(app.debug_bounds("markdown-bullet-0").is_some());
 
     handle
@@ -2876,7 +2902,7 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
             view.navigate(0, Page::Wiki(wiki), window, cx)
         })
         .unwrap();
-    assert!(app.debug_bounds("markdown-heading-0").is_some());
+    assert_heading_levels(&mut app);
     assert!(app.debug_bounds("markdown-bullet-0").is_some());
     assert!(app.debug_bounds("wiki-entry-excerpt").is_some());
 
@@ -2886,4 +2912,48 @@ fn text_and_category_render_markdown_and_manuscript_shows_drop_cap(cx: &mut Test
         })
         .unwrap();
     assert!(app.debug_bounds("chapter-drop-cap").is_some());
+}
+
+#[gpui::test]
+fn wiki_description_joins_soft_lines_and_preserves_explicit_breaks(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let root = vault
+        .create_wiki("World", "First line. Second line.")
+        .unwrap();
+    let soft = vault
+        .create_wiki_category(&root, "Soft", "First line.\nSecond line.")
+        .unwrap();
+    let hard = vault
+        .create_wiki_category(&root, "Hard", "First line.  \nSecond line.")
+        .unwrap();
+    let paragraphs = vault
+        .create_wiki_category(&root, "Paragraphs", "First line.\n\nSecond line.")
+        .unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let height = |folder, cx: &mut TestAppContext, app: &mut gpui::VisualTestContext| {
+        handle
+            .update(cx, |view, window, cx| {
+                view.navigate(0, Page::Wiki(folder), window, cx)
+            })
+            .unwrap();
+        app.debug_bounds("wiki-editable-CategoryDescription")
+            .unwrap()
+            .size
+            .height
+    };
+    let single_line = height(root, cx, &mut app);
+    assert_eq!(height(soft, cx, &mut app), single_line);
+    assert_eq!(height(hard, cx, &mut app), single_line * 2.);
+    assert!(height(paragraphs, cx, &mut app) > single_line * 2.);
 }
