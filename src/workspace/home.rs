@@ -11,6 +11,8 @@ use gpui::{
     AnyElement, App, Context, Div, FontWeight, Hsla, IntoElement, SharedString, div, prelude::*, px,
 };
 
+use crate::config::corner_radius;
+
 use super::{
     Form, Page, Workspace,
     view::{button, column, display_name, icon, icon_button, kind_icon, row, small_label},
@@ -166,9 +168,7 @@ impl Workspace {
                                     .flex_1()
                                     .p_4()
                                     .gap_3()
-                                    .rounded(px(9.))
-                                    .border_1()
-                                    .border_color(colors.accent.opacity(0.32))
+                                    .rounded(corner_radius(cx))
                                     .bg(colors.accent.opacity(0.07))
                                     .child(
                                         row()
@@ -314,7 +314,7 @@ impl Workspace {
             .tab_index(0)
             .min_w_0()
             .p_2()
-            .rounded(px(5.))
+            .rounded(corner_radius(cx))
             .bg(colors.accent.opacity(0.09))
             .hover(|style| style.bg(colors.active))
             .focus_visible(|style| style.bg(colors.active))
@@ -330,7 +330,7 @@ impl Workspace {
                     .child(
                         div()
                             .h(px(4.))
-                            .rounded_full()
+                            .rounded(corner_radius(cx))
                             .overflow_hidden()
                             .bg(colors.border)
                             .child(div().h_full().w(gpui::relative(progress)).bg(colors.accent)),
@@ -377,9 +377,7 @@ impl Workspace {
             .when(wide, |card| card.w(gpui::relative(0.34)))
             .p_3()
             .gap_1()
-            .rounded(px(9.))
-            .border_1()
-            .border_color(colors.border)
+            .rounded(corner_radius(cx))
             .bg(colors.surface)
             .child(small_label("Continue writing", colors.fg_muted).px_1())
             .child(
@@ -391,7 +389,7 @@ impl Workspace {
                     .min_w_0()
                     .p_1()
                     .gap_2()
-                    .rounded(px(5.))
+                    .rounded(corner_radius(cx))
                     .hover(|style| style.bg(colors.hover))
                     .focus_visible(|style| style.bg(colors.active))
                     .cursor_pointer()
@@ -445,13 +443,11 @@ impl Workspace {
             .when(compact, |tile| {
                 tile.flex_col().justify_center().text_center()
             })
-            .rounded(px(7.))
-            .border_1()
-            .border_color(colors.border)
+            .rounded(corner_radius(cx))
             .bg(colors.surface)
             .cursor_pointer()
-            .hover(|style| style.border_color(colors.accent).bg(colors.hover))
-            .focus_visible(|style| style.border_color(colors.focus))
+            .hover(|style| style.bg(colors.surface.blend(colors.hover)))
+            .focus_visible(|style| style.bg(colors.surface.blend(colors.focus.opacity(0.18))))
             .child(home_glyph(kind, cx))
             .child(div().min_w_0().line_clamp(2).child(label))
             .on_click(cx.listener(move |view, _, window, cx| {
@@ -505,13 +501,10 @@ impl Workspace {
             .px_3()
             .py_2()
             .gap_2()
-            .rounded(px(7.))
-            .border_1()
-            .border_t_2()
-            .border_color(colors.border)
+            .rounded(corner_radius(cx))
             .bg(colors.surface)
-            .hover(|style| style.bg(colors.hover).border_color(tint))
-            .focus_visible(|style| style.border_color(colors.focus))
+            .hover(|style| style.bg(colors.surface.blend(tint.opacity(0.12))))
+            .focus_visible(|style| style.bg(colors.surface.blend(colors.focus.opacity(0.18))))
             .cursor_pointer()
             .on_mouse_down(
                 gpui::MouseButton::Right,
@@ -619,7 +612,7 @@ fn home_glyph(kind: Kind, cx: &App) -> Div {
         .size(px(30.))
         .flex_none()
         .justify_center()
-        .rounded(px(5.))
+        .rounded(corner_radius(cx))
         .bg(tint.opacity(0.16))
         .child(icon(kind_icon(kind), colors.fg))
 }

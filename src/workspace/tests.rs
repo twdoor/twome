@@ -83,6 +83,34 @@ fn settings_color_picker_floats_over_palette(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn settings_corner_radius_applies_and_persists(cx: &mut TestAppContext) {
+    let config = tempfile::tempdir().unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(None, config.path().to_owned(), window, cx)
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.show_form(0, Form::Settings, window, cx)
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    cx.dispatcher.advance_clock(Duration::from_millis(120));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let slider = app.debug_bounds("settings-slider-Corner radius").unwrap();
+    app.simulate_click(slider.center(), gpui::Modifiers::default());
+    cx.simulate_keystrokes(handle.into(), "home");
+    app.update(|window, cx| {
+        assert_eq!(
+            config::corner_radius(cx).to_pixels(window.rem_size()),
+            px(0.)
+        );
+    });
+    let saved = Appearance::load(config.path()).unwrap();
+    assert_eq!(saved.layout.corner_radius, 0.);
+}
+
+#[gpui::test]
 fn bookshelf_drag_persists_without_changing_vault_recency(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let config = tempfile::tempdir().unwrap();
@@ -291,6 +319,17 @@ fn dashboard_tracks_saved_words_goal_and_focused_time(cx: &mut TestAppContext) {
             assert_eq!(view.form_input.read(cx).text(), "50");
         })
         .unwrap();
+    cx.simulate_input(handle.into(), "100");
+    cx.simulate_keystrokes(handle.into(), "escape");
+    handle
+        .update(cx, |view, _, _| assert!(view.form.is_none()))
+        .unwrap();
+    assert_eq!(
+        read_test_session(config.path()).vaults[0]
+            .activity_summary()
+            .daily_goal,
+        Some(50)
+    );
 }
 
 #[gpui::test]
@@ -1218,19 +1257,22 @@ fn links_open_beside_and_the_split_divider_drags(cx: &mut TestAppContext) {
         button: gpui::MouseButton::Left,
         click_count: 1,
     });
+    std::fs::write(
+        config.path().join("theme.toml"),
+        "[appearance.layout]\ncorner_radius = 3.0\n",
+    )
+    .unwrap();
     handle
         .update(cx, |view, window, cx| {
             assert!(view.split_resize.is_none());
+            view.update_theme(Appearance::load(config.path()), cx);
             view.navigate(1, Page::Wiki(wiki.clone()), window, cx);
             view.panes[1].wiki_hidden = Some(false);
         })
         .unwrap();
     let sidebar = app.debug_bounds("wiki-sidebar").unwrap();
     let wiki_divider = app.debug_bounds("wiki-sidebar-divider").unwrap();
-    let radius = app.update(|window, cx| {
-        use ely_core::theme::{ActiveTheme, Radius};
-        cx.theme().radius(Radius::Md).to_pixels(window.rem_size())
-    });
+    let radius = px(3.);
     assert_eq!(wiki_divider.center().x, sidebar.left() + radius);
     let pane = app.debug_bounds("pane-frame-1").unwrap();
     assert_eq!(sidebar.top(), pane.top());

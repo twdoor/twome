@@ -69,7 +69,7 @@ Twome can recognize a BYOK export when its compiled manuscript matches the numbe
 
 ## Theme Twome
 
-Twome starts with a dark theme. **Settings** changes the base theme, palette, font family, font size, line height, writing width, and default wiki sidebar width. The `writing_font` family also applies to the interface. Writing font size applies to document content across texts, manuscripts, outlines, and wikis. On Linux, it uses `$XDG_CONFIG_HOME/twome/config.toml` with `~/.config` as the default config home. The optional `theme.toml` next to [config.toml](config/config.toml) overrides matching keys. Palette, font, and layout changes reload while the app runs.
+Twome starts with a dark theme. **Settings** changes the base theme, palette, font family, font size, line height, writing width, default wiki sidebar width, and corner radius. The corner radius slider defaults to 6 px and ranges from 0 px for square corners to 12 px. The `writing_font` family also applies to the interface. Writing font size applies to document content across texts, manuscripts, outlines, and wikis. On Linux, it uses `$XDG_CONFIG_HOME/twome/config.toml` with `~/.config` as the default config home. The optional `theme.toml` next to [config.toml](config/config.toml) overrides matching keys. Appearance changes reload while the app runs.
 
 For Noctalia, install the [palette template](config/noctalia.toml.in) and register it in Noctalia's theme configuration.
 

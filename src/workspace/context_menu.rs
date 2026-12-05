@@ -4,6 +4,8 @@ use gpui::{
     div, prelude::*, px,
 };
 
+use crate::config::corner_radius;
+
 use super::view::{column, icon, row};
 
 pub(super) fn panel(
@@ -32,7 +34,7 @@ pub(super) fn panel(
                         .debug_selector(|| "context-menu-panel".into())
                         .w(px(224.))
                         .p_2()
-                        .rounded(px(7.))
+                        .rounded(corner_radius(cx))
                         .bg(colors.surface)
                         .shadow_lg()
                         .occlude()
@@ -63,7 +65,7 @@ fn styled_item(
         .px_2()
         .min_h(px(29.))
         .gap_2()
-        .rounded(px(4.))
+        .rounded(corner_radius(cx))
         .cursor_pointer()
         .hover(|style| style.bg(colors.hover))
         .focus_visible(|style| style.bg(colors.active))

@@ -2,15 +2,15 @@ use std::{borrow::Cow, path::Path, rc::Rc};
 
 use ely_core::{
     buttons::{Button, ButtonVariant, IconButton},
-    forms::{ColorPicker, ColorSwatch, Combobox, Input, Slider, hex},
+    forms::{ColorPicker, ColorSwatch, Combobox, Slider, TextInput, hex},
     overlays::Popover,
     primitives::{Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use ely_documents::{MarkdownBlock, MarkdownReader, MarkdownRenderer, markdown_tree, mdast};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    NavigationDirection, ParentElement, Render, SharedString, Styled, Window, anchored, div, point,
+    AnyElement, App, ClickEvent, Context, Div, Entity, Hsla, IntoElement, KeyDownEvent, MouseButton,
+    NavigationDirection, ParentElement, Render, RenderOnce, SharedString, Styled, Window, anchored, div, point,
     prelude::*, px,
 };
 
@@ -20,7 +20,7 @@ use super::{
     edge_surface::{slide_easing, slide_progress, top_edge_surface},
 };
 use crate::{
-    config::{self, Preference},
+    config::{self, Preference, corner_radius},
     vault::{Kind, Vault, file_title, wiki_body, wiki_title},
 };
 
@@ -130,8 +130,96 @@ pub(super) fn column() -> Div {
     div().flex().flex_col()
 }
 
+fn pane_surface(cx: &App) -> Div {
+    column()
+        .bg(cx.theme().colors.sunken)
+        .rounded(corner_radius(cx))
+        .overflow_hidden()
+        .flex_1()
+        .min_w_0()
+        .min_h_0()
+}
+
 pub(super) fn row() -> Div {
     div().flex().items_center()
+}
+
+#[derive(IntoElement)]
+pub(super) struct Field {
+    state: Entity<TextInput>,
+    size: ControlSize,
+    clearable: bool,
+}
+
+impl Field {
+    pub(super) fn new(state: &Entity<TextInput>) -> Self {
+        Self {
+            state: state.clone(),
+            size: ControlSize::Md,
+            clearable: false,
+        }
+    }
+
+    pub(super) fn compact(mut self) -> Self {
+        self.size = ControlSize::Sm;
+        self
+    }
+
+    pub(super) fn clearable(mut self) -> Self {
+        self.clearable = true;
+        self
+    }
+}
+
+impl RenderOnce for Field {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let input = self.state.read(cx);
+        let focus = input.focus().clone();
+        let theme = cx.theme();
+        let colors = &theme.colors;
+        let disabled = input.is_disabled();
+        let background = if disabled {
+            colors.sunken
+        } else if focus.is_focused(window) {
+            colors.surface.blend(colors.focus.opacity(0.12))
+        } else {
+            colors.surface
+        };
+        let text_size = if self.size == ControlSize::Sm {
+            TextSize::Sm
+        } else {
+            TextSize::Base
+        };
+        let clear = self.state.clone();
+        let can_clear = self.clearable && !input.is_empty() && !disabled;
+        row()
+            .gap_2()
+            .px(theme.control_padding(self.size))
+            .rounded(corner_radius(cx))
+            .bg(background)
+            .text_size(theme.text_size(text_size))
+            .text_color(if disabled { colors.fg_disabled } else { colors.fg })
+            .map(|field| {
+                if input.is_multi_line() {
+                    field.items_start().py_1p5()
+                } else {
+                    field.h(theme.control_height(self.size))
+                }
+            })
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&focus, cx))
+            .child(div().min_w_0().flex_1().child(self.state))
+            .when(can_clear, |field| {
+                field.child(
+                    IconButton::new(("input-clear", clear.entity_id()), IconName::CircleX)
+                        .size(ControlSize::Sm)
+                        .tooltip(ely_core::i18n::text(cx, "input.clear", &[]))
+                        .on_click(move |_, window, cx| {
+                            clear.update(cx, |input, cx| input.set_text("", cx));
+                            window.focus(&clear.read(cx).focus().clone(), cx);
+                        }),
+                )
+            })
+    }
 }
 
 pub(super) fn small_label(label: impl Into<SharedString>, color: Hsla) -> Div {
@@ -148,7 +236,7 @@ pub(super) fn preview_card(cx: &App) -> Div {
         .w(px(255.))
         .p_3()
         .gap_1()
-        .rounded(px(5.))
+        .rounded(corner_radius(cx))
         .bg(theme.colors.overlay)
         .shadow_lg()
         .font_family(theme.font_family.clone())
@@ -312,7 +400,11 @@ impl Render for Workspace {
                     })
                     .into_any_element()
             } else {
-                self.library(cx)
+                pane_surface(cx)
+                    .mx_3()
+                    .mb_3()
+                    .child(self.library(cx))
+                    .into_any_element()
             })
             .children(
                 self.status
@@ -508,19 +600,12 @@ impl Workspace {
 
     fn pane(&self, slot: usize, vault: &Vault, pane_width: f32, cx: &Context<Self>) -> AnyElement {
         let pane = &self.panes[slot];
-        let colors = &cx.theme().colors;
-        column()
+        pane_surface(cx)
             .id(("pane", slot))
             .debug_selector(move || format!("pane-frame-{slot}"))
-            .bg(colors.sunken)
-            .rounded(px(5.))
-            .overflow_hidden()
-            .flex_1()
             .when(self.split && slot == 0, |pane| {
                 pane.flex_none().w(px(pane_width))
             })
-            .min_w_0()
-            .min_h_0()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |view, _, _, cx| {
@@ -925,10 +1010,10 @@ impl Workspace {
                 cx,
             )),
             Form::AssignOutlineRow(chapter) => body.child(self.outline_row_choices(slot, chapter, cx)),
-            Form::MoveFiles => body.child(Input::new(&self.form_input)).child(self.folder_choices(cx)),
-            Form::DailyGoal => body.child(Input::new(&self.form_input)).child(
+            Form::MoveFiles => body.child(Field::new(&self.form_input)).child(self.folder_choices(cx)),
+            Form::DailyGoal => body.child(Field::new(&self.form_input)).child(
                 div().text_color(colors.fg_muted).child(
-                    "Enter a daily word target. Leave it blank to clear the goal.",
+                    "Press Enter to save. Leave the field blank to clear the goal.",
                 ),
             ),
             Form::ConvertExport => body.child(div().text_color(colors.fg_muted).child(
@@ -970,19 +1055,19 @@ impl Workspace {
                     Form::NewWiki | Form::NewCategory => "Description (optional)",
                     _ => "Starting text (optional)",
                 };
-                body.child(column().gap_1().child("Name").child(Input::new(&self.form_input)))
+                body.child(column().gap_1().child("Name").child(Field::new(&self.form_input)))
                     .children(self.creation_fields.destination.as_ref().map(|field| {
-                        column().gap_1().child("Folder inside the vault").child(Input::new(field))
+                        column().gap_1().child("Folder inside the vault").child(Field::new(field))
                     }))
                     .children(self.creation_fields.initial.as_ref().map(|field| {
-                        column().gap_1().child(initial_label).child(Input::new(field))
+                        column().gap_1().child(initial_label).child(Field::new(field))
                     }))
             }
             _ => body
                 .when(form == Form::LinkOutline, |body| body.child(
                     div().text_color(colors.fg_muted).child("Chapters with matching outline rows will be associated with those rows.")
                 ))
-                .child(Input::new(&self.form_input))
+                .child(Field::new(&self.form_input))
                 .when(picker, |body| body.child(self.picker_results(slot, form, cx))),
         };
         div()
@@ -1019,7 +1104,10 @@ impl Workspace {
                 let panel = if docked {
                     toolbar_panel(cx).occlude()
                 } else {
-                    column().bg(colors.overlay).rounded(px(5.)).shadow_lg()
+                    column()
+                        .bg(colors.overlay)
+                        .rounded(corner_radius(cx))
+                        .shadow_lg()
                 }
                 .w_full()
                 .when(form == Form::Files, |panel| {
@@ -1078,7 +1166,7 @@ impl Workspace {
                     ),
                 )
                 .when(
-                    !settings && !picker && !choice && form != Form::Contents,
+                    !settings && !picker && !choice && !matches!(form, Form::Contents | Form::DailyGoal),
                     |popup| {
                         popup.child(
                             row()
@@ -1115,7 +1203,6 @@ impl Workspace {
                                             Form::ConvertExport => "Convert",
                                             Form::MoveFiles => "Move",
                                             Form::DuplicateManuscript => "Duplicate",
-                                            Form::DailyGoal => "Save",
                                             Form::OutlineDelete(_) => "Remove",
                                             Form::DeleteVaultItem { folder: true, .. } => "Delete folder",
                                             Form::DeleteVaultItem { .. } => "Delete file",
@@ -1455,32 +1542,38 @@ impl Workspace {
                                 350.,
                                 5.,
                             ),
+                            (
+                                Preference::CornerRadius,
+                                self.appearance.layout.corner_radius,
+                                0.,
+                                config::MAX_CORNER_RADIUS,
+                                1.,
+                            ),
                         ]
                         .map(|(preference, value, min, max, step)| {
                             let workspace = cx.weak_entity();
+                            let label = preference.label();
+                            let slider = Slider::new(label, f64::from(value))
+                                .label(label)
+                                .range(f64::from(min), f64::from(max))
+                                .step(step)
+                                .on_change(move |value, _, cx| {
+                                    let _ = workspace.update(cx, |view, cx| {
+                                        view.save_preference(preference, &value.to_string(), cx);
+                                    });
+                                });
                             row()
                                 .justify_between()
                                 .gap_2()
-                                .child(preference.label())
+                                .child(label)
                                 .child(
                                     row()
                                         .gap_3()
                                         .child(
-                                            div().w(px(122.)).child(
-                                                Slider::new(preference.label(), f64::from(value))
-                                                    .label(preference.label())
-                                                    .range(f64::from(min), f64::from(max))
-                                                    .step(step)
-                                                    .on_change(move |value, _, cx| {
-                                                        let _ = workspace.update(cx, |view, cx| {
-                                                            view.save_preference(
-                                                                preference,
-                                                                &value.to_string(),
-                                                                cx,
-                                                            );
-                                                        });
-                                                    }),
-                                            ),
+                                            div()
+                                                .debug_selector(move || format!("settings-slider-{label}"))
+                                                .w(px(122.))
+                                                .child(slider),
                                         )
                                         .child(
                                             div()

@@ -16,6 +16,8 @@ use gpui::{
     Render, ScrollHandle, SharedString, Styled, Window, canvas, div, point, prelude::*, px,
 };
 
+use crate::config::corner_radius;
+
 use super::{
     Form, WikiHover, Workspace,
     editor::Editor,
@@ -661,7 +663,7 @@ impl Workspace {
                         let paths = vault.relations(path, index);
                         let open = self.panes[slot].relation_open[index];
                         column()
-                            .rounded(px(5.))
+                            .rounded(corner_radius(cx))
                             .bg(colors.surface)
                             .child(button(
                                 ("wiki-relation", index),

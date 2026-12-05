@@ -2,7 +2,6 @@ use std::path::PathBuf;
 
 use ely_core::{
     buttons::{ButtonVariant, IconButton},
-    forms::Input,
     primitives::{FocusScope, IconName, Tooltip},
     theme::{ActiveTheme, ControlSize},
 };
@@ -11,10 +10,14 @@ use gpui::{
     ScrollHandle, SharedString, Styled, Window, div, prelude::*, px,
 };
 
+use crate::config::corner_radius;
+
 use super::{
     Form, Workspace,
     search::match_rank,
-    view::{TOOLBAR_HEIGHT, column, icon, kind_icon, row, toolbar_panel, toolbar_panel_overlay},
+    view::{
+        Field, TOOLBAR_HEIGHT, column, icon, kind_icon, row, toolbar_panel, toolbar_panel_overlay,
+    },
 };
 use crate::vault::Kind;
 
@@ -403,7 +406,7 @@ impl Workspace {
             .px_3()
             .py_2()
             .gap_2()
-            .child(div().flex_1().min_w_0().child(Input::new(&self.form_input)))
+            .child(div().flex_1().min_w_0().child(Field::new(&self.form_input)))
             .when(self.vault.is_some(), |bar| {
                 bar.child(
                     div()
@@ -529,7 +532,7 @@ impl Workspace {
             .h(px(38.))
             .flex_shrink_0()
             .pr_2()
-            .rounded(px(5.))
+            .rounded(corner_radius(cx))
             .when(selected, |line| line.bg(colors.selection))
             .on_mouse_move(cx.listener(move |view, _, _, cx| {
                 if view.command_panel.selected != index {
@@ -585,7 +588,7 @@ impl Workspace {
                         .aria_label("Open beside")
                         .size(px(26.))
                         .justify_center()
-                        .rounded(px(4.))
+                        .rounded(corner_radius(cx))
                         .cursor_pointer()
                         .hover(|style| style.bg(colors.hover))
                         .child(icon(IconName::Columns2, colors.fg_muted))

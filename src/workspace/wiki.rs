@@ -4,21 +4,23 @@ use anyhow::{Context as _, Result, ensure};
 
 use ely_core::{
     buttons::{Button, IconButton},
-    forms::{History, Input, InputEvent, TextInput},
+    forms::{History, InputEvent, TextInput},
     layout::ScrollArea,
     primitives::IconName,
-    theme::{ActiveTheme, ControlSize, Radius},
+    theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
     AnyElement, Context, IntoElement, MouseButton, ParentElement, SharedString, Styled, Window,
     div, prelude::*, px,
 };
 
+use crate::config::corner_radius;
+
 use super::{
     Form, Page, Workspace,
     edge_surface::{PanelEdge, full_height_edge_surface},
     search::match_rank,
-    view::{button, column, display_name, icon, icon_button, row, small_label},
+    view::{Field, button, column, display_name, icon, icon_button, row, small_label},
 };
 use crate::vault::{Kind, Vault, wiki_fact_name, wiki_facts, wiki_root};
 
@@ -158,11 +160,9 @@ impl Workspace {
                             cx,
                         ))
                         .child(
-                            div().p_3().child(
-                                Input::new(&self.wiki_search[slot])
-                                    .size(ControlSize::Sm)
-                                    .clearable(),
-                            ),
+                            div()
+                                .p_3()
+                                .child(Field::new(&self.wiki_search[slot]).compact().clearable()),
                         )
                         .child(
                             ScrollArea::new(("wiki-navigation", slot))
@@ -238,15 +238,8 @@ impl Workspace {
                                 .w(gpui::rems(0.75))
                                 .when_else(
                                     sidebar_right,
-                                    |handle| {
-                                        handle
-                                            .left(cx.theme().radius(Radius::Md) - gpui::rems(0.375))
-                                    },
-                                    |handle| {
-                                        handle.right(
-                                            cx.theme().radius(Radius::Md) - gpui::rems(0.375),
-                                        )
-                                    },
+                                    |handle| handle.left(corner_radius(cx) - gpui::rems(0.375)),
+                                    |handle| handle.right(corner_radius(cx) - gpui::rems(0.375)),
                                 )
                                 .cursor(gpui::CursorStyle::ResizeLeftRight)
                                 .on_mouse_down(
@@ -315,7 +308,7 @@ impl Workspace {
                     .pr_1()
                     .gap_1()
                     .min_h(px(27.))
-                    .rounded(px(5.))
+                    .rounded(corner_radius(cx))
                     .bg(if selected {
                         colors.active
                     } else {
@@ -397,7 +390,7 @@ impl Workspace {
                     .min_h(px(28.))
                     .gap_2()
                     .cursor_pointer()
-                    .rounded(px(5.))
+                    .rounded(corner_radius(cx))
                     .bg(if selected {
                         colors.active
                     } else {
@@ -507,7 +500,7 @@ impl Workspace {
                                     row()
                                         .gap_1()
                                         .px_2()
-                                        .rounded(px(5.))
+                                        .rounded(corner_radius(cx))
                                         .bg(colors.surface)
                                         .child(fact)
                                         .child(icon_button(
@@ -528,7 +521,7 @@ impl Workspace {
                             column()
                                 .gap_2()
                                 .child(small_label("Categories", colors.fg_muted))
-                                .child(column().rounded(px(5.)).children(categories.iter().map(
+                                .child(column().children(categories.iter().map(
                                     |path| {
                                         let count = vault
                                             .entries
@@ -549,6 +542,7 @@ impl Workspace {
                                             .gap_3()
                                             .px_3()
                                             .py_3()
+                                            .rounded(corner_radius(cx))
                                             .cursor_pointer()
                                             .hover(|style| style.bg(colors.hover))
                                             .on_mouse_down(MouseButton::Right, cx.listener(move |view, event, window, cx| {
@@ -823,7 +817,7 @@ impl Workspace {
                                 row()
                                     .gap_1()
                                     .px_2()
-                                    .rounded(px(7.))
+                                    .rounded(corner_radius(cx))
                                     .bg(colors.surface)
                                     .child(self.wiki_editable_text(
                                         slot,
@@ -884,7 +878,7 @@ impl Workspace {
                     .flex_shrink_0()
                     .p_2()
                     .bg(colors.surface)
-                    .rounded(px(5.))
+                    .rounded(corner_radius(cx))
                     .children(facts.into_iter().enumerate().map(|(index, fact)| {
                         let target = vault.wiki_fact_target(path, fact.value);
                         row()

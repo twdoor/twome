@@ -1,5 +1,7 @@
-use ely_core::theme::{ActiveTheme, Radius};
+use ely_core::theme::ActiveTheme;
 use gpui::{App, IntoElement, Styled, px};
+
+use crate::config::corner_radius;
 
 pub(super) const SLIDE_DURATION: std::time::Duration = std::time::Duration::from_millis(110);
 
@@ -33,7 +35,7 @@ pub(super) fn top_edge_surface(cx: &App) -> impl IntoElement + use<> {
 fn paint_edge(side: Option<PanelEdge>, cx: &App, full_height: bool) -> impl IntoElement + use<> {
     let theme = cx.theme();
     let color = theme.colors.bg;
-    let radius = theme.radius(Radius::Md);
+    let radius = corner_radius(cx);
     gpui::canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {

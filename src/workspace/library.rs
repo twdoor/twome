@@ -20,7 +20,7 @@ use super::{
     home::home_title,
     view::{button, column, display_name, icon, row, small_label},
 };
-use crate::config::Shelf;
+use crate::config::{Shelf, corner_radius};
 
 const BOOK_WIDTH: f32 = 144.;
 const BOOK_HEIGHT: f32 = 191.;
@@ -113,7 +113,7 @@ impl Workspace {
             .id(("bookshelf", index))
             .debug_selector(move || format!("bookshelf-{index}"))
             .gap_3()
-            .rounded(px(8.))
+            .rounded(corner_radius(cx))
             .drag_over::<VaultDrag>(|style, _, _, cx| style.bg(cx.theme().colors.hover))
             .on_drop(cx.listener(move |view, drag: &VaultDrag, _, cx| {
                 view.shelve_vault(&drag.path, index, None, cx);
@@ -195,10 +195,8 @@ impl Workspace {
                                 .w_full()
                                 .h(px(BOOK_HEIGHT))
                                 .justify_center()
-                                .rounded(px(6.))
-                                .border_1()
-                                .border_dashed()
-                                .border_color(colors.border)
+                                .rounded(corner_radius(cx))
+                                .bg(colors.surface)
                                 .text_color(colors.fg_muted)
                                 .child("Drop vaults here"),
                         )
@@ -247,10 +245,11 @@ impl Workspace {
             .tab_index(0)
             .tooltip(Tooltip::text(path.to_string_lossy().into_owned()))
             .cursor(CursorStyle::OpenHand)
-            .hover(|style| style.border_color(colors.accent.opacity(0.7)).shadow_md())
-            .focus_visible(|style| style.border_color(colors.focus))
+            .hover(|style| style.shadow_md())
+            .focus_visible(|style| style.bg(colors.surface.blend(colors.focus.opacity(0.18))))
             .drag_over::<VaultDrag>(|style, _, _, cx| {
-                style.border_l_4().border_color(cx.theme().colors.accent)
+                let colors = &cx.theme().colors;
+                style.bg(colors.surface.blend(colors.selection))
             })
             .on_drop(cx.listener(move |view, drag: &VaultDrag, _, cx| {
                 cx.stop_propagation();
@@ -292,13 +291,11 @@ impl Workspace {
             .items_center()
             .justify_center()
             .gap_2()
-            .rounded(px(7.))
-            .border_1()
-            .border_dashed()
-            .border_color(colors.border)
+            .rounded(corner_radius(cx))
+            .bg(colors.surface)
             .text_color(colors.fg_muted)
-            .hover(|style| style.bg(colors.hover).border_color(colors.accent))
-            .focus_visible(|style| style.border_color(colors.focus))
+            .hover(|style| style.bg(colors.surface.blend(colors.hover)))
+            .focus_visible(|style| style.bg(colors.surface.blend(colors.focus.opacity(0.18))))
             .cursor_pointer()
             .child(icon(IconName::Plus, colors.accent))
             .child("Add vault")
@@ -396,7 +393,7 @@ impl Workspace {
                             .w(px(26.))
                             .h(px(22.))
                             .justify_center()
-                            .rounded(px(4.))
+                            .rounded(corner_radius(cx))
                             .bg(swatch)
                             .cursor_pointer()
                             .tooltip(Tooltip::text(label))
@@ -653,10 +650,8 @@ fn book_cover(path: &Path, color: Option<u32>, cx: &App) -> Div {
         .w(px(BOOK_WIDTH))
         .h(px(BOOK_HEIGHT))
         .overflow_hidden()
-        .rounded(px(7.))
-        .rounded_l(px(3.))
-        .border_1()
-        .border_color(binding)
+        .rounded(corner_radius(cx))
+        .rounded_l(corner_radius(cx) / 2.)
         .bg(colors.surface)
         .shadow_sm()
         .child(

@@ -11,6 +11,7 @@ writing_size = 17.0
 line_height = 29.0
 
 [appearance.layout]
+corner_radius = 6.0
 sidebar_width = 224.0
 writing_width = 710.0
 

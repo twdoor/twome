@@ -7,12 +7,18 @@ use std::{
 
 use anyhow::{Context, Result, ensure};
 use chrono::{Days, NaiveDate};
-use ely_core::theme::{Mode, Palette, Theme};
-use gpui::{App, Hsla, rgb};
+use ely_core::theme::{ActiveTheme, Mode, Palette, Radius, Theme};
+use gpui::{App, Hsla, Rems, rgb};
 use serde::{Deserialize, Serialize};
 use toml::{Table, Value};
 
 const DEFAULT: &str = include_str!("../config/config.toml");
+const ELY_MEDIUM_RADIUS_PX: f32 = 6.0;
+pub const MAX_CORNER_RADIUS: f32 = 12.0;
+
+pub fn corner_radius(cx: &App) -> Rems {
+    cx.theme().radius(Radius::Md)
+}
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Appearance {
@@ -29,6 +35,7 @@ pub enum Preference {
     Leading,
     Measure,
     Sidebar,
+    CornerRadius,
     Background,
     SidebarColor,
     Surface,
@@ -60,6 +67,7 @@ impl Preference {
             Self::Leading => "Line height",
             Self::Measure => "Writing width",
             Self::Sidebar => "Wiki sidebar width",
+            Self::CornerRadius => "Corner radius",
             Self::Background => "Background",
             Self::SidebarColor => "Pane background",
             Self::Surface => "Surface",
@@ -79,6 +87,7 @@ impl Preference {
             Self::Leading => ("typography", "line_height"),
             Self::Measure => ("layout", "writing_width"),
             Self::Sidebar => ("layout", "sidebar_width"),
+            Self::CornerRadius => ("layout", "corner_radius"),
             Self::Background => ("colors", "background"),
             Self::SidebarColor => ("colors", "sidebar"),
             Self::Surface => ("colors", "surface"),
@@ -123,6 +132,7 @@ impl Typography {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Layout {
+    pub corner_radius: f32,
     pub sidebar_width: f32,
     pub writing_width: f32,
 }
@@ -217,6 +227,10 @@ impl Appearance {
         let typography = &appearance.typography;
         let layout = &appearance.layout;
         ensure!(
+            (0.0..=MAX_CORNER_RADIUS).contains(&layout.corner_radius),
+            "corner_radius must be between 0 and {MAX_CORNER_RADIUS}"
+        );
+        ensure!(
             (12.0..=32.0).contains(&typography.writing_size),
             "writing_size must be between 12 and 32"
         );
@@ -265,6 +279,7 @@ impl Appearance {
         Theme::set_mode_now(mode, cx);
         Theme::update(cx, |theme| {
             theme.colors = palette;
+            theme.radius_scale = self.layout.corner_radius / ELY_MEDIUM_RADIUS_PX;
             theme.font_family = font_family;
             theme.reduced_motion = true;
         });
@@ -633,7 +648,11 @@ pub fn write_preference(
             ensure!(!input.is_empty(), "Enter a font family");
             toml_edit::value(input)
         }
-        Preference::Size | Preference::Leading | Preference::Measure | Preference::Sidebar => {
+        Preference::Size
+        | Preference::Leading
+        | Preference::Measure
+        | Preference::Sidebar
+        | Preference::CornerRadius => {
             let pixels = input.parse::<f64>().context("Enter a number in pixels")?;
             if preference == Preference::Size
                 && pixels > f64::from(Appearance::load(directory)?.typography.line_height)

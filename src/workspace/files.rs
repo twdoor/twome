@@ -15,6 +15,8 @@ use gpui::{
     Window, div, prelude::*, px,
 };
 
+use crate::config::corner_radius;
+
 use super::{
     Form, Page, Workspace,
     context_menu::Action,
@@ -692,13 +694,15 @@ impl Workspace {
                         |bar| {
                             let root = Path::new("");
                             bar.child(self.file_drop_target(
-                                div().id("files-root").rounded(px(5.)).child(icon_button(
-                                    "files-home",
-                                    "Vault root",
-                                    IconName::FolderOpen,
-                                    cx,
-                                    move |view, _, cx| view.browse_folder(root, cx),
-                                )),
+                                div().id("files-root").rounded(corner_radius(cx)).child(
+                                    icon_button(
+                                        "files-home",
+                                        "Vault root",
+                                        IconName::FolderOpen,
+                                        cx,
+                                        move |view, _, cx| view.browse_folder(root, cx),
+                                    ),
+                                ),
                                 slot,
                                 root,
                                 folder,
@@ -712,7 +716,7 @@ impl Workspace {
                                 .id("files-current-folder")
                                 .flex_1()
                                 .min_w_0()
-                                .rounded(px(5.))
+                                .rounded(corner_radius(cx))
                                 .p_1()
                                 .truncate()
                                 .child(if folder.as_os_str().is_empty() {
@@ -843,7 +847,7 @@ impl Workspace {
                                     .role(gpui::Role::Button)
                                     .aria_selected(selected)
                                     .tab_index(0)
-                                    .rounded(px(5.))
+                                    .rounded(corner_radius(cx))
                                     .when(selected, |item| item.bg(colors.active))
                                     .focus_visible(|style| style.bg(colors.hover))
                                     .on_mouse_down(

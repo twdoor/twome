@@ -10,6 +10,8 @@ use gpui::{
     px,
 };
 
+use crate::config::corner_radius;
+
 use super::{
     Form, Workspace, context_menu::Action,
     view::{button, column, icon, icon_button, row, small_label},
@@ -35,7 +37,7 @@ impl Render for DragLabel {
             .font_family(cx.theme().font_family.clone())
             .px_3()
             .py_2()
-            .rounded(cx.theme().radius(ely_core::theme::Radius::Md))
+            .rounded(corner_radius(cx))
             .bg(colors.overlay)
             .text_color(colors.fg)
             .child(self.0.clone())
@@ -279,7 +281,7 @@ impl Workspace {
                                     .flex_shrink_0()
                                     .px_2()
                                     .py_1()
-                                    .rounded(px(5.))
+                                    .rounded(corner_radius(cx))
                                     .bg(colors.surface)
                                     .text_color(colors.fg_muted)
                                     .text_size(px(11.))
@@ -299,7 +301,7 @@ impl Workspace {
                                     }))
                             }))
                             .when(show_actions, |line| line.child(row()
-                                .flex_shrink_0().px_1().rounded(px(5.)).bg(colors.overlay)
+                                .flex_shrink_0().px_1().rounded(corner_radius(cx)).bg(colors.overlay)
                                 .child(icon_button(("row-add", index), "Add subsection", IconName::Plus, cx,
                                     move |view, window, cx| view.show_form(slot, Form::OutlineAdd(Some(index)), window, cx)))
                                 .child(icon_button(("row-note", index), "Edit note", IconName::StickyNote, cx,

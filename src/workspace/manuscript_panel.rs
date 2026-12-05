@@ -6,9 +6,11 @@ use std::{
 use ely_core::{
     layout::ScrollArea,
     primitives::IconName,
-    theme::{ActiveTheme, Radius},
+    theme::ActiveTheme,
 };
 use gpui::{App, Context, Div, ParentElement, Styled, div, prelude::*, px};
+
+use crate::config::corner_radius;
 
 use super::{
     Form, Workspace,
@@ -348,7 +350,7 @@ impl Workspace {
             )
             .children(outline.map(|outline| {
                 self.document_row(slot, &outline, "book-outline", cx)
-                    .rounded(cx.theme().radius(Radius::Md))
+                    .rounded(corner_radius(cx))
             }))
     }
 
@@ -382,7 +384,7 @@ impl Workspace {
             .id(("manuscript-panel-chapter", index))
             .debug_selector(move || format!("manuscript-panel-chapter-{slot}-{index}"))
             .gap_1()
-            .rounded(cx.theme().radius(Radius::Md))
+            .rounded(corner_radius(cx))
             .hover(|style| style.bg(colors.hover))
             .on_mouse_down(
                 gpui::MouseButton::Right,
