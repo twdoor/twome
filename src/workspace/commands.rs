@@ -19,7 +19,7 @@ use super::{
         Field, TOOLBAR_HEIGHT, column, icon, kind_icon, row, toolbar_panel, toolbar_panel_overlay,
     },
 };
-use crate::vault::Kind;
+use crate::{templates::TemplateKey, vault::Kind};
 
 pub(super) struct CommandPanel {
     focus: FocusHandle,
@@ -111,12 +111,23 @@ impl Workspace {
 
         let mut add = |label: &str, icon, target| {
             if let Some(rank) = match_rank(label, &query) {
+                let template = match target {
+                    Target::Form(Form::New(key @ TemplateKey::Local(_))) => {
+                        Some(self.templates.get(key))
+                    }
+                    _ => None,
+                };
                 results.push((
                     (rank, 0),
                     CommandRow {
-                        id: format!("command/{label}").into(),
+                        id: template
+                            .map_or_else(
+                                || format!("command/{label}"),
+                                |template| format!("command-template/{}", template.id),
+                            )
+                            .into(),
                         label: label.to_owned().into(),
-                        detail: None,
+                        detail: template.map(|template| template.id.to_string().into()),
                         icon,
                         target,
                     },
@@ -177,13 +188,12 @@ impl Workspace {
                     Target::History { forward: true },
                 );
             }
-            for (label, kind) in [
-                ("New text", Kind::Text),
-                ("New manuscript", Kind::Manuscript),
-                ("New outline", Kind::Outline),
-                ("New wiki entry", Kind::Wiki),
-            ] {
-                add(label, kind_icon(kind), Target::Form(Form::New(kind)));
+            for (key, template) in self.templates.iter() {
+                add(
+                    &template.action_label("New"),
+                    kind_icon(template.view.kind()),
+                    Target::Form(Form::New(key)),
+                );
             }
             add("New wiki", IconName::Globe, Target::Form(Form::NewWiki));
             add("New folder", IconName::FolderPlus, Target::NewFolder);

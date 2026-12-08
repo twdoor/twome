@@ -21,6 +21,7 @@ use super::{
 };
 use crate::{
     config::{self, Preference, corner_radius},
+    templates::TemplateKey,
     vault::{Kind, Vault, file_title, wiki_body, wiki_title},
 };
 
@@ -425,6 +426,8 @@ impl Render for Workspace {
                         })
                     }))
                     .or(self.theme_error.as_ref())
+                    .into_iter()
+                    .chain(self.template_error.as_ref())
                     .map(|error| {
                         div()
                             .px_5()
@@ -502,7 +505,7 @@ impl Workspace {
                 }
                 "o" => self.show_form(slot, Form::Folder, window, cx),
                 "n" if self.vault.is_some() => {
-                    self.show_form(slot, Form::New(Kind::Text), window, cx)
+                    self.show_form(slot, Form::new_document(Kind::Text), window, cx)
                 }
                 "k" if self.panes[slot].writing_input().is_some() => {
                     self.show_form(slot, Form::InsertLink, window, cx)
@@ -1012,7 +1015,7 @@ impl Workspace {
             Form::DuplicateManuscript => "Duplicate manuscript with chapters".to_owned(),
             Form::RelinkChapter(_) => "Replace missing chapter link".to_owned(),
             Form::AssignOutlineRow(_) => "Assign outline row".to_owned(),
-            Form::New(kind) => format!("Create {}", kind.label().to_lowercase()),
+            Form::New(key) => self.templates.get(key).action_label("Create"),
             Form::NewWiki => "Create wiki".to_owned(),
             Form::NewCategory => "Create category".to_owned(),
             Form::NewChapter | Form::NewOutlineChapter(_) => "Create chapter".to_owned(),
@@ -1101,8 +1104,8 @@ impl Workspace {
             }
             Form::New(_) | Form::NewChapter | Form::NewOutlineChapter(_) | Form::NewWiki | Form::NewCategory => {
                 let initial_label = match form {
-                    Form::New(Kind::Manuscript) => "Outline (optional)",
-                    Form::New(Kind::Outline) => "Starting sections (optional)",
+                    Form::New(TemplateKey::Builtin(Kind::Manuscript)) => "Outline (optional)",
+                    Form::New(TemplateKey::Builtin(Kind::Outline)) => "Starting sections (optional)",
                     Form::NewWiki | Form::NewCategory => "Description (optional)",
                     _ => "Starting text (optional)",
                 };

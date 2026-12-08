@@ -2,6 +2,7 @@ mod config;
 #[cfg(target_os = "linux")]
 mod desktop;
 mod outline;
+mod templates;
 #[cfg(target_os = "linux")]
 mod updates;
 mod vault;

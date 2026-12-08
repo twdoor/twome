@@ -9,7 +9,7 @@ use gpui::{
 };
 
 use super::{
-    documents::READING_TEXT_SIZE,
+    markdown_view::READING_TEXT_SIZE,
     references::{self, InlineRole, ReferenceHandlers},
 };
 
@@ -26,28 +26,6 @@ struct Flow {
     head_height: Pixels,
     height: Pixels,
     cap_size: Pixels,
-}
-
-fn fragment(paragraph: &Inline, span: Range<usize>) -> Inline {
-    let intersect = |range: &Range<usize>| {
-        let start = range.start.max(span.start);
-        let end = range.end.min(span.end);
-        (start < end).then(|| start - span.start..end - span.start)
-    };
-    Inline {
-        text: paragraph.text[span.clone()].to_owned(),
-        styles: paragraph
-            .styles
-            .iter()
-            .filter_map(|(range, style)| Some((intersect(range)?, *style)))
-            .collect(),
-        links: paragraph
-            .links
-            .iter()
-            .filter_map(|(range, url)| Some((intersect(range)?, url.clone())))
-            .collect(),
-        sources: Vec::new(),
-    }
 }
 
 fn flow(
@@ -232,7 +210,7 @@ impl Element for DropCap {
         .into_iter()
         .filter(|(_, range, ..)| !range.is_empty())
         .map(|(name, range, origin, width, role)| {
-            let piece = fragment(&self.paragraph, range.clone());
+            let piece = references::inline_fragment(&self.paragraph, range.clone());
             let mut element = div()
                 .debug_selector(move || format!("drop-cap-{name}"))
                 .child(references::formatted_fragment(

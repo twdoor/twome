@@ -97,6 +97,107 @@ Outline rows are Markdown list items. A row may have a chapter link, indented no
 
 Twome can recognize a BYOK export when its compiled manuscript matches the numbered snapshots and the original chapters can be identified unambiguously. It opens the original files for editing and hides the snapshots from the vault list. **Convert to links** replaces the compiled Markdown with a Twome manuscript. Existing snapshot files stay on disk. Legacy wiki UUID links resolve by the exported link label when it identifies a wiki entry.
 
+## Local template plugins
+
+### Try the character sheet
+
+On Linux, run these commands from the repository checkout. Launching with Cargo runs the build from this checkout.
+
+```sh
+config_home="${XDG_CONFIG_HOME:-$HOME/.config}"
+mkdir -p "$config_home/twome/plugins"
+cp -r examples/plugins/character-sheet "$config_home/twome/plugins/"
+cargo run --locked
+```
+
+Open a vault and choose **New character sheet** under **Create** on its home page. You can also find it in the Command panel with **Ctrl+Space**. Enter a name such as `Mara` and choose **Create**. In the **Overview** card, click **Add value** beside **Role** to edit that field in the Markdown. **Background** and **Relationships** have their own cards. The creation form lets you change the destination or append starting text.
+
+Each installed template has a tab under **Collections** with the number of documents that use it in the current vault. Moving a document keeps it in its template’s collection. If the template is absent, its documents appear under **Texts**.
+
+Twome reads local plugins when it starts. If you add, edit, or remove a plugin while a vault is open, click **Refresh vault from disk** to update **Create**, **Collections**, and the Command panel.
+
+### Write a template
+
+Create a folder such as `research-note` inside `twome/plugins` in your config directory. Put these two files directly inside it.
+
+```text
+research-note/
+  plugin.toml
+  starter.md
+```
+
+In `plugin.toml`, describe how the template appears in Twome.
+
+```toml
+version = 1
+id = "local.research-note"
+name = "research note"
+default_folder = "Research"
+```
+
+| Field | Meaning |
+| --- | --- |
+| `version` | Use `1` for the current template format. |
+| `id` | A unique ID that stays with the documents. Use lowercase letters, digits, hyphens, and underscores in dot-separated segments that start with a letter. Twome reserves the `twome.` prefix. |
+| `name` | The label for the collection tab and the name after **New** in the menus. Use any single-line name. |
+| `default_folder` | An optional path inside the vault. Omit it for `Texts` or use `.` for the vault root. |
+
+Write the body of the template in `starter.md`. Twome adds a level-one heading using the name entered in the creation form, so use level-two headings for sections.
+
+```markdown
+## Question
+
+## Sources
+
+## Notes
+```
+
+Changing the starter only affects documents created afterward. Twome records the ID in a Markdown comment on the first line. Keep the same ID when you rename the plugin or move its folder. Existing documents still open in the base editor on a device where the plugin is absent.
+
+### Style a template
+
+Put an optional `style.toml` beside `plugin.toml` and `starter.md`. This example gives the **Sources** section its own card and shows labeled bullets under **Notes** as fields.
+
+```toml
+width = 740
+drop_cap = false
+scene_break = "◇  ◇  ◇"
+
+[sections.Sources]
+layout = "card"
+
+[sections.Notes]
+layout = "fields"
+tone = "accent"
+```
+
+| Setting | Effect |
+| --- | --- |
+| `width` | Maximum width of the writing column in pixels. Omit it to use the app setting. |
+| `drop_cap` | Enlarge the first letter of the opening paragraph. |
+| `scene_break` | Replace Markdown horizontal rules with this single line of text. Use an empty string for ordinary rules. |
+| `layout` | Use `card` to group a heading and its contents, or `fields` to also lay out labeled bullets as field rows. The default is `card`. |
+| `tone` | Tint a card using `neutral`, `accent`, `success`, `warning`, or `danger` from the active theme. |
+
+Section names match heading text exactly. Use a quoted key for a heading with spaces, such as `[sections."Further reading"]`. A section runs to the next heading at the same or a higher level. You can style a subsection separately.
+
+For field rows, use an unordered list with one bold label and a colon per item.
+
+```markdown
+## Notes
+
+- **Status**: Draft
+- **Next step**:
+```
+
+Click any value or **Add value** to edit the Markdown in place. Ordinary lists and richer content render as Markdown inside the card. The same style applies to existing documents that use the template. Use **Refresh vault from disk** to see your changes. Twome reports invalid styles and opens affected documents with the default layout.
+
+### If a template is missing
+
+- Launch this checkout with `cargo run --locked` while testing the local plugin support. An older installation launched from the application menu may predate it.
+- On Linux, check `$XDG_CONFIG_HOME/twome/plugins` or `~/.config/twome/plugins` when `XDG_CONFIG_HOME` is unset. Each plugin needs its own folder with both files saved as UTF-8.
+- Open a vault and click **Refresh vault from disk**. Twome reports manifest errors, duplicate IDs, and missing starter files at the bottom of the window.
+
 ## Theme Twome
 
 Twome starts with a dark theme. **Settings** changes the base theme, palette, font family, font size, line height, writing width, default wiki sidebar width, and corner radius. The corner radius slider defaults to 6 px and ranges from 0 px for square corners to 12 px. The `writing_font` family also applies to the interface. Writing font size applies to document content across texts, manuscripts, outlines, and wikis. On Linux, it uses `$XDG_CONFIG_HOME/twome/config.toml` with `~/.config` as the default config home. The optional `theme.toml` next to [config.toml](config/config.toml) overrides matching keys. Appearance changes reload while the app runs.

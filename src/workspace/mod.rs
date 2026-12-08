@@ -11,10 +11,12 @@ mod library;
 mod link_completion;
 mod live;
 mod manuscript_panel;
+mod markdown_view;
 mod outline_view;
 mod references;
 mod search;
 mod smooth_scroll;
+mod template_view;
 #[cfg(target_os = "linux")]
 mod update_settings;
 mod view;
@@ -44,6 +46,7 @@ use gpui::{
 use crate::{
     config::{self, Appearance, Session},
     outline::Outline,
+    templates::{TemplateKey, TemplateRegistry},
     vault::{Kind, Vault, internal_path, text_title_end},
 };
 use commands::CommandPanel;
@@ -65,7 +68,7 @@ enum Form {
     RelinkChapter(usize),
     AssignOutlineRow(usize),
     Commands,
-    New(Kind),
+    New(TemplateKey),
     NewWiki,
     NewCategory,
     NewChapter,
@@ -106,6 +109,10 @@ struct CreationFields {
 }
 
 impl Form {
+    const fn new_document(kind: Kind) -> Self {
+        Self::New(TemplateKey::Builtin(kind))
+    }
+
     fn toolbar_docked(self) -> bool {
         matches!(
             self,
@@ -195,7 +202,7 @@ fn external_link(url: &str) -> bool {
 #[derive(Default)]
 struct Pane {
     page: Page,
-    home_category: Option<Kind>,
+    home_category: Option<home::CollectionId>,
     history: Vec<Page>,
     forward: Vec<Page>,
     editors: BTreeMap<PathBuf, Editor>,
@@ -246,6 +253,8 @@ pub struct Workspace {
     config_dir: PathBuf,
     appearance: Appearance,
     theme_error: Option<String>,
+    templates: TemplateRegistry,
+    template_error: Option<String>,
     vault: Option<Vault>,
     session: Session,
     device_id: Option<String>,
@@ -307,6 +316,7 @@ impl Workspace {
             Err(error) => (Appearance::defaults(), Some(format!("{error:#}"))),
         };
         appearance.apply(None, cx);
+        let (templates, template_error) = load_templates(&config_dir);
 
         let session = Session::load(&config_dir);
         let library_read_ok = session.is_ok();
@@ -443,6 +453,8 @@ impl Workspace {
             config_dir,
             appearance,
             theme_error,
+            templates,
+            template_error,
             vault,
             session,
             device_id,
@@ -544,12 +556,7 @@ impl Workspace {
         else {
             return false;
         };
-        let prefix = if editor.wiki_saved_source.is_some() {
-            vault.wiki_editor_prefix_len(&editor.path)
-        } else {
-            0
-        };
-        let offset = editor.input.read(cx).cursor() + prefix;
+        let offset = editor.input.read(cx).cursor() + vault.editor_prefix_len(&editor.path);
         let Some(history) = self
             .session
             .vaults
@@ -706,6 +713,15 @@ impl Workspace {
                 self.vault = Some(vault);
                 self.refresh_vault_session();
                 let active = self.active;
+                self.close_form(window, cx);
+                // A closing creation panel can still hold an index into the old registry.
+                if self.closing_form.is_some_and(|exit| {
+                    matches!(exit.form, Form::New(TemplateKey::Local(_)))
+                }) {
+                    self.closing_form = None;
+                    self.creation_fields = CreationFields::default();
+                }
+                (self.templates, self.template_error) = load_templates(&self.config_dir);
                 for slot in 0..self.panes.len() {
                     let previous = self.panes[slot].page.clone();
                     self.set_page(slot, previous, window, cx);
@@ -1021,7 +1037,7 @@ impl Workspace {
             Form::NewFolder => "Folder path inside the vault",
             Form::MoveFiles => "Destination folder path",
             Form::DuplicateManuscript => "New manuscript name",
-            Form::New(Kind::Wiki) => "Entry name",
+            Form::New(TemplateKey::Builtin(Kind::Wiki)) => "Entry name",
             Form::New(_) => "Document name",
             Form::NewWiki => "Wiki name",
             Form::NewCategory => "Category name",
@@ -1194,7 +1210,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> CreationFields {
         let folder = match form {
-            Form::New(kind) => Some(self.document_folder(slot, kind)),
+            Form::New(template) => Some(self.document_folder(slot, template)),
             Form::NewChapter => self.panes[slot].document().map(Vault::chapter_folder),
             Form::NewOutlineChapter(_) => Some(Path::new(Kind::Text.folder())),
             _ => None,
@@ -1220,10 +1236,12 @@ impl Workspace {
         let initial = cx.new(|cx| {
             let field = TextInput::new(window, cx);
             match form {
-                Form::New(Kind::Manuscript) => {
+                Form::New(TemplateKey::Builtin(Kind::Manuscript)) => {
                     field.placeholder("Outline name or vault-relative path")
                 }
-                Form::New(Kind::Outline) => field.multi_line(3, 5).placeholder("- First section"),
+                Form::New(TemplateKey::Builtin(Kind::Outline)) => {
+                    field.multi_line(3, 5).placeholder("- First section")
+                }
                 _ => field.multi_line(3, 5).placeholder("Markdown"),
             }
         });
@@ -1233,13 +1251,14 @@ impl Workspace {
         }
     }
 
-    fn document_folder(&self, slot: usize, kind: Kind) -> &Path {
-        if kind == Kind::Wiki
+    fn document_folder(&self, slot: usize, key: TemplateKey) -> &Path {
+        let template = self.templates.get(key);
+        if template.view.kind() == Kind::Wiki
             && let Some((folder, _)) = self.wiki_context(slot)
         {
             folder
         } else {
-            Path::new(kind.folder())
+            template.default_folder()
         }
     }
 
@@ -1352,7 +1371,7 @@ impl Workspace {
                 Ok(()) => self.close_form(window, cx),
                 Err(error) => self.set_status(error, cx),
             },
-            Form::New(kind) => self.create_document(slot, kind, &input, window, cx),
+            Form::New(template) => self.create_document(slot, template, &input, window, cx),
             Form::NewWiki | Form::NewCategory => {
                 self.create_wiki_folder(slot, form, &input, window, cx)
             }
@@ -1694,7 +1713,7 @@ impl Workspace {
     fn create_document(
         &mut self,
         slot: usize,
-        kind: Kind,
+        key: TemplateKey,
         name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -1702,20 +1721,26 @@ impl Workspace {
         if !self.save_pane(slot, cx) {
             return;
         }
-        let options = self.creation_options(self.document_folder(slot, kind), cx);
+        let template = self.templates.get(key);
+        let view = template.view;
+        let options = self.creation_options(self.document_folder(slot, key), cx);
         let Some(vault) = &mut self.vault else { return };
         let result = options.and_then(|(folder, initial)| {
-            let path = vault.create_initialized(kind, &folder, name, &initial)?;
-            let words = if kind == Kind::Manuscript { 0 } else { activity::writing_words(&initial) };
+            let path = vault.create_from_template(template, &folder, name, &initial)?;
+            let words = if view.kind() == Kind::Manuscript {
+                0
+            } else {
+                activity::writing_words(&initial)
+            };
             Ok((path, words))
         });
         match result {
             Ok((path, words)) => {
-                let caret = vault.entries[&path].text.len();
+                let caret = vault.editor_text(&path, &vault.entries[&path].text).len();
                 self.status = None;
                 self.record_vault_work(words, cx);
                 self.open_document(slot, path.clone(), window, cx);
-                if matches!(kind, Kind::Text | Kind::Wiki) {
+                if view.live() {
                     self.start_editor(slot, path, Some(caret), window, cx);
                 }
             }
@@ -1972,6 +1997,11 @@ impl Workspace {
 
 fn skipped_files(vault: &Vault) -> Option<String> {
     (vault.skipped > 0).then(|| format!("{} files or folders could not be read.", vault.skipped))
+}
+
+fn load_templates(config_dir: &Path) -> (TemplateRegistry, Option<String>) {
+    let (registry, errors) = TemplateRegistry::load(config_dir);
+    (registry, (!errors.is_empty()).then(|| errors.join("\n")))
 }
 
 fn folder_path(input: &str) -> Result<PathBuf> {

@@ -17,24 +17,44 @@ use super::{
     Form, Page, Workspace,
     view::{button, column, display_name, icon, icon_button, kind_icon, row, small_label},
 };
-use crate::vault::{Kind, Vault, wiki_root};
+use crate::{
+    templates::{self, TemplateKey},
+    vault::{Kind, Vault, wiki_root},
+};
 
 const COLLECTIONS: [(Kind, &str, &str, Form); 4] = [
     (
         Kind::Manuscript,
         "Manuscripts",
         "New manuscript",
-        Form::New(Kind::Manuscript),
+        Form::new_document(Kind::Manuscript),
     ),
     (
         Kind::Outline,
         "Outlines",
         "New outline",
-        Form::New(Kind::Outline),
+        Form::new_document(Kind::Outline),
     ),
     (Kind::Wiki, "Wikis", "New wiki", Form::NewWiki),
-    (Kind::Text, "Texts", "New text", Form::New(Kind::Text)),
+    (
+        Kind::Text,
+        "Texts",
+        "New text",
+        Form::new_document(Kind::Text),
+    ),
 ];
+
+#[derive(Clone, PartialEq, Eq)]
+pub(super) enum CollectionId {
+    Builtin(Kind),
+    Template(String),
+}
+
+struct Collection<'a> {
+    id: CollectionId,
+    label: &'a str,
+    pages: Vec<Page>,
+}
 
 pub(super) fn home_title(title: impl Into<SharedString>) -> Div {
     div()
@@ -55,6 +75,11 @@ impl Workspace {
         let colors = &cx.theme().colors;
         let padding = if pane_width < 450. { 16. } else { 28. };
         let mut groups: [Vec<Page>; 4] = Default::default();
+        let mut plugin_groups: BTreeMap<_, _> = self
+            .templates
+            .local()
+            .map(|(_, template)| (template.id.as_ref(), (template.name(), Vec::new())))
+            .collect();
         let mut wiki_entries = BTreeMap::new();
         let mut wiki_total = 0;
         let mut draft_words = 0;
@@ -73,11 +98,37 @@ impl Workspace {
                     }
                     continue;
                 }
-                Kind::Text => 3,
+                Kind::Text => {
+                    if let Some((id, _)) = templates::binding(&entry.text)
+                        && let Some((_, pages)) = plugin_groups.get_mut(id)
+                    {
+                        pages.push(Page::Document(path.clone()));
+                        continue;
+                    }
+                    3
+                }
             };
             groups[index].push(Page::Document(path.clone()));
         }
         groups[2].extend(vault.wikis().cloned().map(Page::Wiki));
+        let collections: Vec<_> = COLLECTIONS
+            .iter()
+            .zip(groups)
+            .map(|(&(kind, label, _, _), pages)| Collection {
+                id: CollectionId::Builtin(kind),
+                label,
+                pages,
+            })
+            .chain(
+                plugin_groups
+                    .into_iter()
+                    .map(|(id, (label, pages))| Collection {
+                        id: CollectionId::Template(id.to_owned()),
+                        label,
+                        pages,
+                    }),
+            )
+            .collect();
         let recent: Vec<_> = self
             .active_vault_history()
             .map_or_else(Vec::new, |history| history.recent_documents())
@@ -89,13 +140,19 @@ impl Workspace {
             .collect();
         let selected = self.panes[slot]
             .home_category
-            .and_then(|kind| {
-                COLLECTIONS
+            .as_ref()
+            .and_then(|id| {
+                collections
                     .iter()
-                    .position(|(candidate, _, _, _)| *candidate == kind)
+                    .position(|collection| &collection.id == id)
             })
-            .or_else(|| groups.iter().position(|pages| !pages.is_empty()))
+            .or_else(|| {
+                collections
+                    .iter()
+                    .position(|collection| !collection.pages.is_empty())
+            })
             .unwrap_or(0);
+        let current_collection = &collections[selected];
         let wide = pane_width >= 740.;
         ScrollArea::new(("vault-home", slot))
             .vertical()
@@ -184,11 +241,16 @@ impl Workspace {
                                             .child(metric("Draft words", draft_words, true, cx))
                                             .child(metric(
                                                 "Manuscripts",
-                                                groups[0].len(),
+                                                collections[0].pages.len(),
                                                 false,
                                                 cx,
                                             ))
-                                            .child(metric("Outlines", groups[1].len(), false, cx))
+                                            .child(metric(
+                                                "Outlines",
+                                                collections[1].pages.len(),
+                                                false,
+                                                cx,
+                                            ))
                                             .child(metric("Wiki entries", wiki_total, false, cx)),
                                     )
                                     .child(self.activity_row(slot, pane_width, cx)),
@@ -212,6 +274,16 @@ impl Workspace {
                                         pane_width < 400.,
                                         cx,
                                     )
+                                }))
+                                .children(self.templates.local().map(|(key, template)| {
+                                    self.creation_tile(
+                                        slot,
+                                        template.view.kind(),
+                                        template.action_label("New"),
+                                        Form::New(key),
+                                        pane_width < 400.,
+                                        cx,
+                                    )
                                 })),
                         ),
                     )
@@ -220,30 +292,40 @@ impl Workspace {
                             .gap_3()
                             .child(section_title("Collections"))
                             .child(row().flex_wrap().gap_1().children(
-                                COLLECTIONS.iter().zip(&groups).enumerate().map(
-                                    |(index, (&(kind, label, _, _), pages))| {
-                                        div()
-                                            .debug_selector(move || {
-                                                format!("home-category-{label}")
-                                            })
-                                            .child(
-                                                Button::new(
-                                                    label,
-                                                    format!("{label}  {}", pages.len()),
-                                                )
-                                                .size(ControlSize::Sm)
-                                                .variant(if index == selected {
-                                                    ButtonVariant::Subtle
-                                                } else {
-                                                    ButtonVariant::Ghost
-                                                })
-                                                .on_click(cx.listener(move |view, _, _, cx| {
-                                                    view.panes[slot].home_category = Some(kind);
-                                                    cx.notify();
-                                                })),
+                                collections.iter().enumerate().map(|(index, collection)| {
+                                    let id = collection.id.clone();
+                                    let label = collection.label;
+                                    let selector = match &id {
+                                        CollectionId::Builtin(_) => {
+                                            format!("home-category-{label}")
+                                        }
+                                        CollectionId::Template(id) => format!("home-template/{id}"),
+                                    };
+                                    div()
+                                        .debug_selector({
+                                            let selector = selector.clone();
+                                            move || selector.clone()
+                                        })
+                                        .child(
+                                            Button::new(
+                                                SharedString::from(selector),
+                                                format!("{label}  {}", collection.pages.len()),
                                             )
-                                    },
-                                ),
+                                            .size(ControlSize::Sm)
+                                            .variant(if index == selected {
+                                                ButtonVariant::Subtle
+                                            } else {
+                                                ButtonVariant::Ghost
+                                            })
+                                            .on_click(
+                                                cx.listener(move |view, _, _, cx| {
+                                                    view.panes[slot].home_category =
+                                                        Some(id.clone());
+                                                    cx.notify();
+                                                }),
+                                            ),
+                                        )
+                                }),
                             ))
                             .child(
                                 div()
@@ -257,15 +339,21 @@ impl Workspace {
                                         1
                                     })
                                     .gap_3()
-                                    .children(groups[selected].iter().map(|page| {
+                                    .children(current_collection.pages.iter().map(|page| {
                                         self.collection_card(slot, vault, page, &wiki_entries, cx)
                                     })),
                             )
-                            .when(groups[selected].is_empty(), |section| {
-                                section.child(div().text_color(colors.fg_muted).child(format!(
-                                    "No {} in this vault yet.",
-                                    COLLECTIONS[selected].1.to_lowercase()
-                                )))
+                            .when(current_collection.pages.is_empty(), |section| {
+                                let message = match current_collection.id {
+                                    CollectionId::Builtin(_) => format!(
+                                        "No {} in this vault yet.",
+                                        current_collection.label.to_lowercase(),
+                                    ),
+                                    CollectionId::Template(_) => {
+                                        "No documents in this collection yet.".to_owned()
+                                    }
+                                };
+                                section.child(div().text_color(colors.fg_muted).child(message))
                             }),
                     ),
             )
@@ -427,14 +515,22 @@ impl Workspace {
         &self,
         slot: usize,
         kind: Kind,
-        label: &'static str,
+        label: impl Into<SharedString>,
         form: Form,
         compact: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let colors = &cx.theme().colors;
+        let label = label.into();
+        let id = match form {
+            Form::New(key @ TemplateKey::Local(_)) => {
+                format!("create-template/{}", self.templates.get(key).id).into()
+            }
+            _ => label.clone(),
+        };
         row()
-            .id(label)
+            .id(id.clone())
+            .debug_selector(move || id.to_string())
             .role(gpui::Role::Button)
             .tab_index(0)
             .min_w_0()

@@ -14,11 +14,12 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::config::corner_radius;
+use crate::{config::corner_radius, templates::{self, DEFAULT_STYLE}};
 
 use super::{
     Form, Page, Workspace,
     edge_surface::{PanelEdge, full_height_edge_surface},
+    markdown_view::ReadingMode,
     search::match_rank,
     view::{Field, button, column, display_name, icon, icon_button, row, small_label},
 };
@@ -215,7 +216,12 @@ impl Workspace {
                                     IconName::Plus,
                                     cx,
                                     move |view, window, cx| {
-                                        view.show_form(slot, Form::New(Kind::Wiki), window, cx)
+                                        view.show_form(
+                                            slot,
+                                            Form::new_document(Kind::Wiki),
+                                            window,
+                                            cx,
+                                        )
                                     },
                                 ))
                                 .child(icon_button(
@@ -485,7 +491,8 @@ impl Workspace {
                                     slot,
                                     &folder.join(".category.md"),
                                     &category.description,
-                                    super::documents::ReadingMode::Plain,
+                                    ReadingMode::Plain,
+                                    templates::builtin(Kind::Wiki).style.markdown(&DEFAULT_STYLE),
                                     cx,
                                 )
                             },
@@ -630,7 +637,12 @@ impl Workspace {
                                     .size(ControlSize::Sm)
                                     .icon(IconName::Plus)
                                     .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.show_form(slot, Form::New(Kind::Wiki), window, cx)
+                                        view.show_form(
+                                            slot,
+                                            Form::new_document(Kind::Wiki),
+                                            window,
+                                            cx,
+                                        )
                                     })),
                             )
                             .child(icon_button(

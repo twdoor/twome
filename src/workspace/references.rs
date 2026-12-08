@@ -67,7 +67,7 @@ pub(super) fn render_blocks(
     }
     let theme = cx.theme();
     let colors = theme.colors.clone();
-    let body_size = theme.text_size(super::documents::READING_TEXT_SIZE);
+    let body_size = theme.text_size(super::markdown_view::READING_TEXT_SIZE);
     let rule = theme.underline_thickness();
     renderer.code(move |id, language, text| {
         if language.as_deref() == Some(REFERENCE_BLOCK)
@@ -106,7 +106,7 @@ pub(super) fn render_blocks(
 
 fn native_block(id: ElementId, block: MarkdownBlock) -> AnyElement {
     MarkdownRenderer::blocks(id, Rc::from([block]))
-        .text_size(super::documents::READING_TEXT_SIZE)
+        .text_size(super::markdown_view::READING_TEXT_SIZE)
         .into_any_element()
 }
 
@@ -284,6 +284,28 @@ pub(super) fn inline_runs(
         runs.push(style.to_run(span.end - at));
     }
     runs
+}
+
+pub(super) fn inline_fragment(paragraph: &Inline, span: Range<usize>) -> Inline {
+    let intersect = |range: &Range<usize>| {
+        let start = range.start.max(span.start);
+        let end = range.end.min(span.end);
+        (start < end).then(|| start - span.start..end - span.start)
+    };
+    Inline {
+        text: paragraph.text[span.clone()].to_owned(),
+        styles: paragraph
+            .styles
+            .iter()
+            .filter_map(|(range, style)| Some((intersect(range)?, *style)))
+            .collect(),
+        links: paragraph
+            .links
+            .iter()
+            .filter_map(|(range, url)| Some((intersect(range)?, url.clone())))
+            .collect(),
+        sources: Vec::new(),
+    }
 }
 
 pub(super) fn formatted_fragment(

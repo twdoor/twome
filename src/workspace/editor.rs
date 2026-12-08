@@ -9,10 +9,13 @@ use ely_core::forms::{InputEvent, TextInput, Undo};
 use gpui::{App, AppContext, Context, Entity, KeyDownEvent, Keystroke, Subscription, Window};
 
 use super::activity::writing_words;
-use super::documents::CaretReveal;
+use super::markdown_view::CaretReveal;
 use super::{AUTOSAVE, Form, Page, Workspace, prose_start};
-use crate::vault::{
-    ChapterCreation, ChapterListEdit, Kind, NextChapter, OpenedChapter, Vault, text_title_end,
+use crate::{
+    templates::{self, DocumentView},
+    vault::{
+        ChapterCreation, ChapterListEdit, Kind, NextChapter, OpenedChapter, Vault, text_title_end,
+    },
 };
 
 pub(super) struct Editor {
@@ -172,13 +175,9 @@ impl Workspace {
             })
             .cloned();
         if let Some(position) = saved {
-            let offset = if kind == Kind::Wiki {
-                position
-                    .offset
-                    .saturating_sub(vault.wiki_editor_prefix_len(path))
-            } else {
-                position.offset
-            };
+            let offset = position
+                .offset
+                .saturating_sub(vault.editor_prefix_len(&position.editor));
             if kind == Kind::Manuscript && position.editor != path {
                 self.sync_manuscript_editors(slot, window, cx);
             }
@@ -201,16 +200,15 @@ impl Workspace {
             return;
         };
         let vault = self.vault.as_ref().unwrap();
-        let kind = vault.entries[&path].kind;
-        match kind {
-            Kind::Manuscript => {
+        match self.templates.view(&vault.entries[&path]) {
+            DocumentView::Manuscript => {
                 self.sync_manuscript_editors(slot, window, cx);
                 self.active = slot;
                 window.focus(&self.focus, cx);
                 cx.notify();
                 return;
             }
-            Kind::Outline => {}
+            DocumentView::Outline => {}
             _ => return self.start_editor(slot, path, None, window, cx),
         }
         self.focus_pane(slot, window, cx);
@@ -362,8 +360,9 @@ impl Workspace {
     ) {
         let vault = self.vault.as_ref().unwrap();
         let entry = &vault.entries[&path];
+        let view = self.templates.view(entry);
         let text = vault.editor_text(&path, &entry.text);
-        let wiki = entry.kind == Kind::Wiki;
+        let wiki = view == DocumentView::Wiki;
         let wiki_saved_source = wiki.then(|| entry.text.clone());
         let baseline = text.clone();
         let caret = self
@@ -376,13 +375,9 @@ impl Workspace {
             .map_or_else(
                 || if wiki { 0 } else { prose_start(&text) },
                 |position| {
-                    let offset = if wiki {
-                        position
-                            .offset
-                            .saturating_sub(vault.wiki_editor_prefix_len(&path))
-                    } else {
-                        position.offset
-                    };
+                    let offset = position
+                        .offset
+                        .saturating_sub(vault.editor_prefix_len(&path));
                     text.floor_char_boundary(offset.min(text.len()))
                 },
             );
@@ -395,9 +390,10 @@ impl Workspace {
                     "Markdown editor"
                 })
                 .placeholder("Start writing…")
-                .highlighter(match entry.kind {
-                    Kind::Text | Kind::Wiki => ely_documents::markdown_highlights,
-                    _ => super::live::raw_markdown_highlights,
+                .highlighter(if view.live() {
+                    ely_documents::markdown_highlights
+                } else {
+                    super::live::raw_markdown_highlights
                 });
             input.set_text(text, cx);
             input.select(caret..caret, cx);
@@ -484,9 +480,10 @@ impl Workspace {
                 pane.hover_close = None;
                 cx.notify();
             }
-            let visual = self.vault.as_ref().is_some_and(|vault| {
-                matches!(vault.entries[&editor.path].kind, Kind::Text | Kind::Wiki)
-            });
+            let visual = self
+                .vault
+                .as_ref()
+                .is_some_and(|vault| self.templates.view(&vault.entries[&editor.path]).live());
             if visual {
                 let modifiers = key.modifiers;
                 if !modifiers.control
@@ -892,7 +889,10 @@ impl Workspace {
                         .get(&path)
                         .or_else(|| self.other_editor(slot, &path))
                         .map_or_else(
-                            || self.vault.as_ref().unwrap().entries[&path].text.as_str(),
+                            || {
+                                let saved = &self.vault.as_ref().unwrap().entries[&path].text;
+                                templates::without_binding(saved)
+                            },
                             |editor| editor.input.read(cx).text(),
                         );
                     let start = prose_start(text);
@@ -935,15 +935,18 @@ impl Workspace {
         let selection = field.selection();
         let words_before = create.then(|| writing_words(&vault.entries[&current].text));
         let result = if create {
+            let source = &vault.entries[&current].text;
+            let mut head = field.text()[..selection.start].to_owned();
+            let split_at = templates::restore_binding(source, &mut head) + selection.start;
             vault
                 .split_chapter(
                     &book,
                     &current,
-                    field.text()[..selection.start].to_owned(),
+                    head,
                     field.text()[selection.end..].to_owned(),
                 )
                 .map(|mut creation| {
-                    creation.restore_selection(selection.start, &field.text()[selection.clone()]);
+                    creation.restore_selection(split_at, &field.text()[selection.clone()]);
                     Some(OpenedChapter::Created(creation))
                 })
         } else {
@@ -973,7 +976,8 @@ impl Workspace {
                 let caret = if matches!(edit, ChapterEdit::Create(_)) {
                     0
                 } else {
-                    prose_start(&self.vault.as_ref().unwrap().entries[&path].text)
+                    let source = &self.vault.as_ref().unwrap().entries[&path].text;
+                    prose_start(templates::without_binding(source))
                 };
                 self.start_editor(slot, path, Some(caret), window, cx);
                 self.record_chapter_step(slot, before, edit, cx);
@@ -986,16 +990,14 @@ impl Workspace {
         }
     }
 
-    pub(super) fn is_prose(&self, editor: &Editor) -> bool {
-        self.vault
-            .as_ref()
-            .is_some_and(|vault| vault.entries[&editor.path].kind == Kind::Text)
-    }
-
     fn prose_editor(&self, slot: usize) -> Option<&Editor> {
-        self.panes[slot]
-            .editor()
-            .filter(|editor| self.is_prose(editor))
+        let editor = self.panes[slot].editor()?;
+        let entry = &self.vault.as_ref()?.entries[&editor.path];
+        (matches!(
+            self.templates.view(entry),
+            DocumentView::Markdown { prose: true }
+        ) || self.manuscript_editor(slot).is_some())
+        .then_some(editor)
     }
 
     pub(super) fn handle_editor_key(

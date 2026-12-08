@@ -17,14 +17,16 @@ use pulldown_cmark::{Event, LinkType, Options, Parser, Tag, TagEnd};
 use regex::{Regex, RegexBuilder};
 use walkdir::WalkDir;
 
-use crate::outline::{Outline, row_id, row_marker};
+use crate::{
+    outline::{Outline, row_id, row_marker},
+    templates::{self, CHAPTER_LIST, Template},
+};
 
 mod files;
 mod manuscripts;
 
 use manuscripts::{has_chapter_list, manuscript_chapter_link};
 
-const CHAPTER_LIST: &str = "<!-- twome: chapter list -->";
 const BYOK_EXPORT: &str = "<!-- twome: byok export -->";
 const BYOK_SNAPSHOTS: &str = "<!-- twome: byok snapshots ";
 
@@ -40,7 +42,7 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Text => "Text",
             Self::Manuscript => "Manuscript",
@@ -49,27 +51,12 @@ impl Kind {
         }
     }
 
-    pub fn folder(self) -> &'static str {
+    pub const fn folder(self) -> &'static str {
         match self {
             Self::Text => "Texts",
             Self::Manuscript => "Manuscripts",
             Self::Outline => "Outlines",
             Self::Wiki => "Wiki",
-        }
-    }
-
-    fn template(self, title: &str) -> String {
-        match self {
-            Self::Text => format!("# {title}\n\n"),
-            Self::Manuscript => {
-                format!(
-                    "# {title}\n\n<!-- twome: manuscript -->\n{CHAPTER_LIST}\n\noutline =\n\n## Chapters\n"
-                )
-            }
-            Self::Outline => format!("# {title}\n\n<!-- twome: outline -->\n\n"),
-            Self::Wiki => {
-                format!("# {title}\n\n<!-- twome: wiki -->\n\n*Also known as:*\n\n## Overview\n\n")
-            }
         }
     }
 
@@ -90,6 +77,9 @@ impl Kind {
     fn detect(path: &Path, text: &str) -> Self {
         if path.parent().and_then(wiki_root).is_some() {
             return Self::Wiki;
+        }
+        if templates::binding(text).is_some() {
+            return Self::Text;
         }
         let text = &text[text_title_end(text).max(frontmatter_end(text))..];
         for line in text.lines().take(12).map(str::trim) {
@@ -408,6 +398,7 @@ impl Vault {
                 continue;
             };
             if !matches!(entry.kind, Kind::Text | Kind::Manuscript)
+                || templates::binding(&entry.text).is_some()
                 || folder.file_name() != path.file_stem()
             {
                 continue;
@@ -495,8 +486,8 @@ impl Vault {
             .exports
             .get(path)
             .context("This manuscript is already linked")?;
-        let mut text = Kind::Manuscript
-            .template(&self.entries[path].title)
+        let mut text = templates::builtin(Kind::Manuscript)
+            .start(&self.entries[path].title)
             .replace(
                 "<!-- twome: manuscript -->",
                 &format!("<!-- twome: manuscript -->\n{BYOK_EXPORT}"),
@@ -1361,11 +1352,22 @@ impl Vault {
         name: &str,
         initial: &str,
     ) -> Result<PathBuf> {
+        self.create_from_template(templates::builtin(kind), directory, name, initial)
+    }
+
+    pub(crate) fn create_from_template(
+        &mut self,
+        template: &Template,
+        directory: &Path,
+        name: &str,
+        initial: &str,
+    ) -> Result<PathBuf> {
         let mut path = directory.join(visible_path(name)?);
         if !is_markdown(&path) {
             path = append_md(&path);
         }
-        let mut text = kind.template(&file_title(&path));
+        let kind = template.view.kind();
+        let mut text = template.start(&file_title(&path));
         if kind == Kind::Wiki
             && let Some(category) = path.parent().and_then(|folder| self.wiki_category(folder))
         {
@@ -1604,14 +1606,21 @@ impl Vault {
             let body = wiki_body(source);
             self.normalize_wiki_links(path, &body[wiki_editor_start(&body)..])
         } else {
-            self.normalize_wiki_links(path, source)
+            self.normalize_wiki_links(path, templates::without_binding(source))
         }
     }
 
-    pub fn wiki_editor_prefix_len(&self, path: &Path) -> usize {
-        let body = wiki_body(&self.entries[path].text);
-        self.normalize_wiki_links(path, &body[..wiki_editor_start(&body)])
-            .len()
+    pub fn editor_prefix_len(&self, path: &Path) -> usize {
+        let Some(entry) = self.entries.get(path) else {
+            return 0;
+        };
+        if entry.kind == Kind::Wiki {
+            let body = wiki_body(&entry.text);
+            self.normalize_wiki_links(path, &body[..wiki_editor_start(&body)])
+                .len()
+        } else {
+            templates::prefix_len(&entry.text)
+        }
     }
 
     pub fn save_editor_text(&mut self, path: &Path, mut text: String) -> Result<()> {
@@ -1651,6 +1660,8 @@ impl Vault {
                     .collect();
                 text.insert_str(at, &format!("{separator}{header}{newline}"));
             }
+        } else {
+            templates::restore_binding(&self.entries[path].text, &mut text);
         }
         self.save(path, text)
     }
@@ -2354,13 +2365,24 @@ fn with_document_title(source: &str, title: &str) -> String {
     if let Some((range, _)) = text_title_line(source) {
         text.replace_range(range, &line);
     } else {
-        text.insert_str(frontmatter_end(source), &format!("{line}{newline}"));
+        let start = title_start(source);
+        let separator = if start > 0 && !source[..start].ends_with('\n') {
+            newline
+        } else {
+            ""
+        };
+        text.insert_str(start, &format!("{separator}{line}{newline}"));
     }
     text
 }
 
+fn title_start(text: &str) -> usize {
+    let prefix = templates::prefix_len(text);
+    prefix + frontmatter_end(&text[prefix..])
+}
+
 fn text_title_line(text: &str) -> Option<(Range<usize>, &str)> {
-    let start = frontmatter_end(text);
+    let start = title_start(text);
     let line = text[start..].split_inclusive('\n').next()?;
     let value = line
         .trim_end()
@@ -2378,9 +2400,10 @@ fn text_title(text: &str) -> Option<String> {
 }
 
 pub fn text_title_end(text: &str) -> usize {
-    text_title_line(text).map_or(0, |(range, _)| {
-        text.len() - text[range.end..].trim_start_matches(['\r', '\n']).len()
-    })
+    text_title_line(text).map_or_else(
+        || templates::prefix_len(text),
+        |(range, _)| text.len() - text[range.end..].trim_start_matches(['\r', '\n']).len(),
+    )
 }
 
 pub fn word_count(text: &str) -> usize {

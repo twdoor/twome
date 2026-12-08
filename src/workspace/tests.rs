@@ -1538,7 +1538,7 @@ fn command_panel_filters_and_runs_commands_with_mouse_and_keyboard(cx: &mut Test
     cx.simulate_keystrokes(handle.into(), "down down up enter");
     handle
         .update(cx, |view, _, _| {
-            assert_eq!(view.form, Some((0, Form::New(Kind::Text))))
+            assert_eq!(view.form, Some((0, Form::new_document(Kind::Text))))
         })
         .unwrap();
 
@@ -1563,7 +1563,7 @@ fn command_panel_filters_and_runs_commands_with_mouse_and_keyboard(cx: &mut Test
     app.simulate_click(command.center(), gpui::Modifiers::default());
     handle
         .update(cx, |view, _, _| {
-            assert_eq!(view.form, Some((0, Form::New(Kind::Manuscript))))
+            assert_eq!(view.form, Some((0, Form::new_document(Kind::Manuscript))))
         })
         .unwrap();
 
@@ -1929,7 +1929,7 @@ fn wiki_sidebar_fuzzy_matches_categories_titles_aliases_and_tags(cx: &mut TestAp
     handle
         .update(cx, |view, _, cx| {
             assert!(view.panes[0].page == Page::Wiki(category.clone()));
-            assert_eq!(view.form, Some((0, Form::New(Kind::Wiki))));
+            assert_eq!(view.form, Some((0, Form::new_document(Kind::Wiki))));
             assert_eq!(
                 view.creation_fields.destination.as_ref().unwrap().read(cx).text(),
                 category.to_string_lossy(),
@@ -2051,7 +2051,7 @@ fn wiki_category_defaults_and_infobox_stay_connected_to_markdown(cx: &mut TestAp
     let entry = category.join("Wize.md");
     handle
         .update(cx, |view, window, cx| {
-            view.create_document(0, Kind::Wiki, "Wize", window, cx);
+            view.create_document(0, TemplateKey::Builtin(Kind::Wiki), "Wize", window, cx);
             let facts = wiki_facts(&view.vault.as_ref().unwrap().entries[&entry].text);
             assert_eq!(
                 facts
@@ -2824,7 +2824,7 @@ fn creation_panels_use_folder_and_initial_content(cx: &mut TestAppContext) {
     });
     handle
         .update(cx, |view, window, cx| {
-            view.show_form(0, Form::New(Kind::Text), window, cx)
+            view.show_form(0, Form::new_document(Kind::Text), window, cx)
         })
         .unwrap();
     cx.simulate_input(handle.into(), "Discard this draft");
@@ -2844,7 +2844,7 @@ fn creation_panels_use_folder_and_initial_content(cx: &mut TestAppContext) {
     let chapter = PathBuf::from("Project/Drafts/Crossing.md");
     for (form, title, folder, initial) in [
         (
-            Form::New(Kind::Manuscript),
+            Form::new_document(Kind::Manuscript),
             "Book",
             "Project",
             "Outlines/Plan.md",
@@ -2881,6 +2881,232 @@ fn creation_panels_use_folder_and_initial_content(cx: &mut TestAppContext) {
     assert_eq!(vault.outline(&manuscript), Some(outline));
     assert_eq!(vault.chapters(&manuscript)[0].path.as_ref(), Some(&chapter));
     assert!(vault.entries[&chapter].text.contains("First paragraph."));
+}
+
+#[gpui::test]
+fn local_template_documents_use_the_shared_editor_and_keep_their_binding(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    vault.create_folder("Outlines").unwrap();
+    vault.create(Kind::Text, "Scratch").unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let tile = "create-template/local.character-sheet";
+    let collection = "home-template/local.character-sheet";
+    assert!(app.debug_bounds(tile).is_none());
+    assert!(app.debug_bounds(collection).is_none());
+    let folder = config.path().join("plugins/character-sheet");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("plugin.toml"),
+        include_str!("../../examples/plugins/character-sheet/plugin.toml"),
+    )
+    .unwrap();
+    fs::write(
+        folder.join("starter.md"),
+        include_str!("../../examples/plugins/character-sheet/starter.md"),
+    )
+    .unwrap();
+    fs::write(
+        folder.join("style.toml"),
+        include_str!("../../examples/plugins/character-sheet/style.toml"),
+    )
+    .unwrap();
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "> refresh vault from disk");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    assert!(app.debug_bounds(tile).is_some());
+    assert!(app.debug_bounds(collection).is_some());
+
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "> new character sheet");
+    assert!(
+        app.debug_bounds("command-template/local.character-sheet")
+            .is_some()
+    );
+    cx.simulate_keystrokes(handle.into(), "escape");
+    cx.dispatcher.advance_clock(Duration::from_millis(120));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let position = app.debug_bounds(tile).unwrap().center();
+    app.simulate_click(position, gpui::Modifiers::default());
+    cx.simulate_input(handle.into(), "Mara");
+    cx.simulate_keystrokes(handle.into(), "enter");
+
+    let path = Path::new("Characters/Mara.md");
+    let marker = "<!-- twome: template local.character-sheet -->\n";
+    let saved = fs::read_to_string(directory.path().join(path)).unwrap();
+    assert!(saved.starts_with(&format!("{marker}# Mara\n\n## Overview")));
+    assert!(app.debug_bounds("visual-markdown-editor").is_some());
+    assert!(app.debug_bounds("markdown-heading-level-2").is_some());
+    let overview = app.debug_bounds("template-section/Overview").unwrap();
+    let background = app.debug_bounds("template-section/Background").unwrap();
+    assert!(overview.bottom() <= background.top());
+    assert!(app.debug_bounds("template-fields").is_some());
+    let role = app.debug_bounds("empty-template-field/Role").unwrap();
+    app.simulate_click(role.center(), gpui::Modifiers::default());
+    cx.simulate_input(handle.into(), " Cartographer");
+    cx.simulate_keystrokes(handle.into(), "ctrl-s");
+    assert!(
+        fs::read_to_string(directory.path().join(path))
+            .unwrap()
+            .contains("- **Role**: Cartographer")
+    );
+
+    cx.simulate_keystrokes(handle.into(), "ctrl-a");
+    cx.simulate_input(handle.into(), "## Background\n\nFrom the coast.");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    cx.simulate_input(handle.into(), "Now living inland.");
+    cx.dispatcher.advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    let body = "## Background\n\nFrom the coast.\nNow living inland.";
+    assert_eq!(
+        fs::read_to_string(directory.path().join(path)).unwrap(),
+        format!("{marker}{body}")
+    );
+
+    let moved = Path::new("Outlines/Mara.md");
+    handle
+        .update(cx, |view, window, cx| {
+            view.rename_document(path, "Mara the navigator", cx)
+                .unwrap();
+            view.move_current_document(0, window, cx);
+            view.submit_move_files(0, "Outlines", window, cx);
+            assert_eq!(view.panes[0].document(), Some(moved));
+            view.refresh(window, cx);
+            let vault = view.vault.as_ref().unwrap();
+            assert_eq!(vault.entries[moved].kind, Kind::Text);
+            assert_eq!(vault.entries[moved].title, "Mara the navigator");
+            let editor = view.panes[0].editor().unwrap().input.read(cx);
+            assert!(!editor.text().contains(marker.trim_end()));
+            assert_eq!(editor.cursor(), editor.text().len());
+        })
+        .unwrap();
+    let moved_path = directory.path().join(moved);
+    assert!(fs::read_to_string(&moved_path).unwrap().starts_with(marker));
+    assert!(!directory.path().join(path).exists());
+
+    handle
+        .update(cx, |view, window, cx| view.vault_home_only(window, cx))
+        .unwrap();
+    let texts = app.debug_bounds("home-category-Texts").unwrap();
+    app.simulate_click(texts.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("home-card/Texts/Scratch.md").is_some());
+    assert!(app.debug_bounds("home-card/Outlines/Mara.md").is_none());
+
+    let tab = app.debug_bounds(collection).unwrap();
+    app.simulate_click(tab.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("home-card/Texts/Scratch.md").is_none());
+    let card = app.debug_bounds("home-card/Outlines/Mara.md").unwrap();
+    app.simulate_click(card.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, window, cx| {
+            assert_eq!(view.panes[0].document(), Some(moved));
+            view.travel(0, false, window, cx);
+        })
+        .unwrap();
+    assert!(app.debug_bounds("home-card/Outlines/Mara.md").is_some());
+
+    let position = app.debug_bounds(tile).unwrap().center();
+    app.simulate_click(position, gpui::Modifiers::default());
+    cx.dispatcher.advance_clock(Duration::from_millis(120));
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    fs::rename(folder, config.path().join("character-sheet-disabled")).unwrap();
+    handle
+        .update(cx, |view, window, cx| view.refresh(window, cx))
+        .unwrap();
+    assert!(app.debug_bounds(tile).is_none());
+    assert!(app.debug_bounds(collection).is_none());
+    assert!(app.debug_bounds("home-card/Outlines/Mara.md").is_some());
+
+    let fresh_config = tempfile::tempdir().unwrap();
+    let fallback = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            fresh_config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    fallback
+        .update(cx, |view, window, cx| {
+            assert_eq!(view.templates.iter().count(), 4);
+            view.open_document(0, moved.to_owned(), window, cx);
+        })
+        .unwrap();
+    let mut fallback_app = gpui::VisualTestContext::from_window(fallback.into(), cx);
+    assert!(
+        fallback_app
+            .debug_bounds("visual-markdown-editor")
+            .is_some()
+    );
+    cx.simulate_input(fallback.into(), "Added without the plugin. ");
+    cx.simulate_keystrokes(fallback.into(), "ctrl-s");
+    let saved = fs::read_to_string(moved_path).unwrap();
+    assert!(saved.starts_with(marker));
+    assert!(saved.contains("Added without the plugin."));
+}
+
+#[gpui::test]
+fn splitting_a_templated_chapter_keeps_the_binding_through_undo(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let chapter = Path::new("Chapter.md");
+    let marker = "<!-- twome: template local.draft -->\n";
+    let original = format!("{marker}Opening paragraph. Second paragraph.");
+    fs::write(directory.path().join(chapter), &original).unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let book = vault.create(Kind::Manuscript, "Draft").unwrap();
+    vault.attach(&book, chapter).unwrap();
+
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let split_at = "Opening paragraph. ".len();
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, book, window, cx);
+            view.start_editor(0, chapter.to_owned(), Some(split_at), window, cx);
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "enter enter enter right");
+    let continuation = Path::new("Chapter 2.md");
+    assert_eq!(
+        fs::read_to_string(directory.path().join(chapter)).unwrap(),
+        format!("{marker}Opening paragraph. "),
+    );
+    assert_eq!(
+        fs::read_to_string(directory.path().join(continuation)).unwrap(),
+        "Second paragraph.",
+    );
+    cx.simulate_keystrokes(handle.into(), "ctrl-z");
+    assert_eq!(
+        fs::read_to_string(directory.path().join(chapter)).unwrap(),
+        original
+    );
+    assert!(!directory.path().join(continuation).exists());
+    handle
+        .update(cx, |view, _, cx| {
+            let editor = view.panes[0].editor().unwrap();
+            assert_eq!(editor.path, chapter);
+            assert_eq!(editor.input.read(cx).cursor(), split_at);
+        })
+        .unwrap();
 }
 
 #[gpui::test]

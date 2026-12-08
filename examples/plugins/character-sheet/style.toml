@@ -1,0 +1,12 @@
+width = 740
+
+[sections.Overview]
+layout = "fields"
+tone = "accent"
+
+[sections.Background]
+layout = "card"
+
+[sections.Relationships]
+layout = "card"
+tone = "success"

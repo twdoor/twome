@@ -250,7 +250,7 @@ impl Workspace {
             (
                 "New entry here",
                 IconName::FilePlus,
-                Some(Form::New(Kind::Wiki)),
+                Some(Form::new_document(Kind::Wiki)),
             ),
             (
                 "New category here",
