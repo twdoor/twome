@@ -1708,6 +1708,76 @@ impl Vault {
         self.save(path, source)
     }
 
+    pub fn store_image(&mut self, extension: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let attachments = Path::new("Attachments");
+        let destination = self.safe_file(&attachments.join("image"), true)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("image-")
+            .suffix(&format!(".{extension}"))
+            .tempfile_in(destination.parent().unwrap())?;
+        file.write_all(bytes)?;
+        let (_, path) = file.keep()?;
+        self.folders.insert(attachments.to_owned());
+        Ok(attachments.join(path.file_name().unwrap()))
+    }
+
+    pub fn image_link(from: &Path, image: &Path, alt: &str) -> String {
+        format!(
+            "!{}",
+            markdown_link(alt, &explicit_relative_url(from, image))
+        )
+    }
+
+    pub fn wiki_cover(&self, path: &Path) -> Option<PathBuf> {
+        let (_, url) = wiki_cover_line(&self.entries.get(path)?.text)?;
+        let decoded = percent_decode_str(url).decode_utf8().ok()?;
+        let relative = normalized_join(path.parent()?, Path::new(decoded.as_ref()))?;
+        self.safe_file(&relative, false).ok()
+    }
+
+    pub fn set_wiki_cover(&mut self, path: &Path, extension: &str, bytes: &[u8]) -> Result<()> {
+        ensure!(
+            self.entries
+                .get(path)
+                .is_some_and(|entry| entry.kind == Kind::Wiki),
+            "Open a wiki entry"
+        );
+        let asset = self.store_image(extension, bytes)?;
+        let mut source = self.entries[path].text.clone();
+        let newline = if source.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
+        let url = explicit_relative_url(path, &asset);
+        let line = format!("![Cover]({url} \"twome:cover\"){newline}");
+        if let Some((span, _)) = wiki_cover_line(&source) {
+            source.replace_range(span, &line);
+        } else {
+            let at = wiki_prefix_end(&source);
+            let separator = if at > 0 && !source[..at].ends_with('\n') {
+                newline
+            } else {
+                ""
+            };
+            source.insert_str(at, &format!("{separator}{line}{newline}"));
+        }
+        if let Err(error) = self.save(path, source) {
+            let _ = fs::remove_file(self.root.join(asset));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn remove_wiki_cover(&mut self, path: &Path) -> Result<()> {
+        let entry = self.entries.get(path).context("The wiki entry is missing")?;
+        let (span, _) = wiki_cover_line(&entry.text).context("The entry has no cover")?;
+        let mut source = entry.text.clone();
+        let end = span.end + blank_separator(&source[span.end..]);
+        source.replace_range(span.start..end, "");
+        self.save(path, source)
+    }
+
     pub(crate) fn outline_links_in(&self, path: &Path, source: &str) -> Vec<(Link, PathBuf)> {
         explicit_links(source)
             .into_iter()
@@ -2215,7 +2285,11 @@ fn write_file(
 pub(crate) fn markdown(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usize>)> {
     Parser::new_ext(
         text,
-        Options::ENABLE_WIKILINKS | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TABLES,
+        Options::ENABLE_WIKILINKS
+            | Options::ENABLE_STRIKETHROUGH
+            | Options::ENABLE_TABLES
+            | Options::ENABLE_TASKLISTS
+            | Options::ENABLE_HEADING_ATTRIBUTES,
     )
     .into_offset_iter()
 }
@@ -2421,7 +2495,7 @@ fn full_wikilink(from: &Path, to: &Path, title: &str) -> String {
     }
 }
 
-fn explicit_relative_url(from: &Path, to: &Path) -> String {
+pub(crate) fn explicit_relative_url(from: &Path, to: &Path) -> String {
     let url = relative_url(from, to);
     if url.starts_with("../") {
         url
@@ -2455,9 +2529,10 @@ pub fn wiki_fact_name(name: &str) -> Result<&str> {
 }
 
 // Category facts are top-level definitions in the entry header.
+static WIKI_FACT: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^[-*+] +\*\*([^*:]+?)(?::\*\*|\*\* *:) *(.*)$").unwrap());
+
 pub fn wiki_facts(source: &str) -> Vec<WikiFact<'_>> {
-    static FACT: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"^[-*+] +\*\*([^*:]+?)(?::\*\*|\*\* *:) *(.*)$").unwrap());
     let mut at = wiki_prefix_end(source);
     let mut facts = Vec::new();
     for line in source[at..].split_inclusive('\n') {
@@ -2468,10 +2543,11 @@ pub fn wiki_facts(source: &str) -> Vec<WikiFact<'_>> {
             || content == "<!-- twome: wiki -->"
             || metadata_line(content, "Also known as").is_some()
             || metadata_line(content, "Tags").is_some()
+            || wiki_cover_url(content).is_some()
         {
             continue;
         }
-        let Some(parts) = FACT.captures(content) else {
+        let Some(parts) = WIKI_FACT.captures(content) else {
             break;
         };
         facts.push(WikiFact {
@@ -2538,8 +2614,34 @@ fn wiki_fields(source: &str) -> Vec<Range<usize>> {
             .into_iter()
             .filter_map(|key| metadata_line(source, key).map(|(span, _)| span)),
     );
+    fields.extend(wiki_cover_line(source).map(|(range, _)| range));
     fields.sort_unstable_by_key(|range| range.start);
     fields
+}
+
+fn wiki_cover_url(line: &str) -> Option<&str> {
+    line.trim_end()
+        .strip_prefix("![Cover](")?
+        .strip_suffix(" \"twome:cover\")")
+}
+
+fn wiki_cover_line(source: &str) -> Option<(Range<usize>, &str)> {
+    let mut at = wiki_prefix_end(source);
+    for line in source[at..].split_inclusive('\n') {
+        let start = at;
+        at += line.len();
+        if let Some(url) = wiki_cover_url(line) {
+            return Some((start..at, url));
+        }
+        if !line.trim().is_empty()
+            && metadata_line(line, "Also known as").is_none()
+            && metadata_line(line, "Tags").is_none()
+            && !WIKI_FACT.is_match(line.trim_end())
+        {
+            break;
+        }
+    }
+    None
 }
 
 pub fn wiki_body(source: &str) -> String {
@@ -2742,7 +2844,7 @@ fn relative_url(from: &Path, to: &Path) -> String {
         .join("/")
 }
 
-fn markdown_link(label: &str, url: &str) -> String {
+pub(crate) fn markdown_link(label: &str, url: &str) -> String {
     let mut safe = String::new();
     for character in label.chars() {
         if matches!(

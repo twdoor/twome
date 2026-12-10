@@ -3,6 +3,7 @@ use std::{
     io::Write,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -13,21 +14,58 @@ const ENTRY: &str = include_str!("../packaging/org.twome.Twome.desktop");
 const ICON: &[u8] = include_bytes!("../twome_colored.svg");
 
 pub fn install() -> Result<PathBuf> {
-    let executable = updates::executable_path()?;
-    let command = exec(&executable)?;
-    let entry = ENTRY.replace("Exec=twome\n", &format!("Exec={command}\n"));
-
     let data = dirs::data_dir().context("Could not locate the user data directory")?;
+    let executable = updates::executable_path()?;
+    register(&data, &executable, false)
+}
+
+pub fn refresh() -> Result<()> {
+    if let Some(data) = dirs::data_dir() {
+        register(&data, &updates::executable_path()?, true)?;
+    }
+    Ok(())
+}
+
+fn register(data: &Path, executable: &Path, refresh: bool) -> Result<PathBuf> {
     let applications = data.join("applications");
     let desktop_file = applications.join(format!("{APP_ID}.desktop"));
-    let icon_file = data.join(format!("icons/hicolor/scalable/apps/{APP_ID}.svg"));
-    fs::create_dir_all(&applications)?;
+    if !refresh {
+        fs::create_dir_all(&applications)?;
+    } else if !desktop_file.is_file() {
+        return Ok(desktop_file);
+    }
     let directory = File::open(&applications)?;
     directory.lock()?;
 
+    let command = exec(executable)?;
+    let exec_line = format!("Exec={command}");
+    let icon_line = format!("Icon={APP_ID}");
+    let existing = match fs::read_to_string(&desktop_file) {
+        Ok(entry) => entry,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(error.into()),
+    };
+    if refresh
+        && !(existing.lines().any(|line| line == exec_line)
+            && existing.lines().any(|line| line == icon_line))
+    {
+        return Ok(desktop_file);
+    }
+
+    let theme = data.join("icons/hicolor");
+    let icon_file = theme.join(format!("scalable/apps/{APP_ID}.svg"));
     // Install the icon before publishing the entry that refers to it.
-    write_asset(&icon_file, ICON)?;
-    write_asset(&desktop_file, entry.as_bytes())?;
+    if fs::read(&icon_file).as_deref().ok() != Some(ICON) {
+        write_asset(&icon_file, ICON)?;
+        // The themed icon cache observes the theme directory, not its individual files.
+        File::open(theme)?.set_modified(SystemTime::now())?;
+    }
+    if !refresh {
+        let entry = ENTRY.replace("Exec=twome\n", &format!("{exec_line}\n"));
+        if entry != existing {
+            write_asset(&desktop_file, entry.as_bytes())?;
+        }
+    }
     Ok(desktop_file)
 }
 
@@ -81,4 +119,28 @@ fn exec(executable: &Path) -> Result<String> {
     }
     words.push(exec_argument(executable));
     Ok(words.join(" "))
+}
+
+#[test]
+fn startup_refreshes_the_icon_for_its_registered_launcher() -> Result<()> {
+    let data = tempfile::tempdir()?;
+    let path = Path::new("/opt/Twome.AppImage");
+    let portable = Path::new("/tmp/Twome.AppImage");
+    let entry = register(data.path(), path, true)?;
+    assert!(!entry.exists());
+
+    register(data.path(), path, false)?;
+    let entry_before = fs::read(&entry)?;
+    let theme = data.path().join("icons/hicolor");
+    let icon = theme.join(format!("scalable/apps/{APP_ID}.svg"));
+    fs::write(&icon, b"old artwork")?;
+    File::open(&theme)?.set_modified(SystemTime::UNIX_EPOCH)?;
+    register(data.path(), portable, true)?;
+    assert_eq!(fs::read(&icon)?, b"old artwork");
+
+    register(data.path(), path, true)?;
+    assert_eq!(fs::read(&icon)?, ICON);
+    assert_eq!(fs::read(&entry)?, entry_before);
+    assert!(fs::metadata(theme)?.modified()? > SystemTime::UNIX_EPOCH);
+    Ok(())
 }

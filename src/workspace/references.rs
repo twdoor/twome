@@ -1,15 +1,19 @@
 use std::{ops::Range, rc::Rc, sync::Arc};
 
-use ely_core::theme::{ActiveTheme, Palette};
+use ely_core::{
+    forms::Checkbox,
+    theme::{ActiveTheme, Palette, TextSize},
+};
 use ely_documents::{Inline, MarkdownBlock, MarkdownRenderer, Style};
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, Bounds, ElementId, FontStyle, FontWeight, HighlightStyle, Hsla,
-    InteractiveText, IntoElement, ParentElement, Pixels, Rems, StrikethroughStyle,
-    Styled, StyledText, TextLayout, UnderlineStyle, Window, canvas, combine_highlights, div, fill,
-    point, px, relative, size,
+    AbsoluteLength, AnyElement, App, Bounds, ElementId, FontStyle, FontWeight, HighlightStyle,
+    Hsla, InteractiveText, IntoElement, MouseButton, ParentElement, Pixels, Rems,
+    StrikethroughStyle, Styled, StyledText, TextLayout, UnderlineStyle, Window, canvas,
+    combine_highlights, div, fill, point, px, relative, size,
 };
 
+use super::markdown_images::MarkdownPicture;
 use crate::vault::is_automatic_mention;
 
 pub(super) fn paint_reference(bounds: Bounds<Pixels>, color: Hsla, window: &mut Window) {
@@ -25,6 +29,8 @@ pub(super) fn paint_reference(bounds: Bounds<Pixels>, color: Hsla, window: &mut 
 type FollowLink = Rc<dyn Fn(&str, &mut Window, &mut App)>;
 type HoverReference =
     Rc<dyn Fn(ElementId, Option<(Range<usize>, &str, gpui::Point<Pixels>)>, &mut App)>;
+pub(super) type ToggleTask = Rc<dyn Fn(usize, bool, &mut App)>;
+pub(super) type DrawImage = Rc<dyn Fn(ElementId, &MarkdownBlock, AnyElement) -> AnyElement>;
 type PointSource = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 #[derive(Clone)]
@@ -42,15 +48,48 @@ pub(super) struct ReferenceHandlers {
     pub(super) hover: HoverReference,
     pub(super) point: Option<(Rc<str>, PointSource)>,
     pub(super) visual: Option<VisualSelection>,
+    pub(super) toggle_task: Option<ToggleTask>,
+    pub(super) image: Option<DrawImage>,
 }
 const REFERENCE_BLOCK: &str = "twome-reference-block";
 
-/// Use Ely's custom block hook for headings and interactive text runs.
-/// Surrounding structures, including lists, quotes, and tables, use Ely's layout.
+pub(super) struct MarkdownLayout {
+    pub(super) size: TextSize,
+    pub(super) base: Option<Arc<std::path::Path>>,
+    pub(super) image_radius: AbsoluteLength,
+}
+
+struct Drawing {
+    layout: MarkdownLayout,
+    handlers: ReferenceHandlers,
+    colors: Palette,
+    body_size: Rems,
+    rule: Pixels,
+    replacements: Vec<Replacement>,
+}
+
+enum Replacement {
+    Block(MarkdownBlock),
+    List {
+        start: Option<u64>,
+        depth: usize,
+        items: Vec<ListItem>,
+    },
+}
+
+struct ListItem {
+    checked: Option<bool>,
+    marker: Option<usize>,
+    blocks: Vec<MarkdownBlock>,
+}
+
+/// Keep Ely's block layout and customize its heading, text and list drawing.
 pub(super) fn render_blocks(
     id: impl Into<ElementId>,
     mut blocks: Vec<MarkdownBlock>,
     handlers: ReferenceHandlers,
+    layout: MarkdownLayout,
+    tasks: Vec<usize>,
     cx: &App,
 ) -> MarkdownRenderer {
     let mut replacements = Vec::new();
@@ -58,70 +97,206 @@ pub(super) fn render_blocks(
         &mut blocks,
         &mut replacements,
         handlers.point.is_some() || handlers.visual.is_some(),
+        &mut tasks.into_iter(),
+        0,
+        false,
     );
-    let fallback = handlers.follow.clone();
-    let renderer = MarkdownRenderer::blocks(id, Rc::from(blocks))
-        .on_link(move |url, window, cx| fallback(url, window, cx));
-    if replacements.is_empty() {
-        return renderer;
-    }
     let theme = cx.theme();
-    let colors = theme.colors.clone();
-    let body_size = theme.text_size(super::markdown_view::READING_TEXT_SIZE);
-    let rule = theme.underline_thickness();
-    renderer.code(move |id, language, text| {
-        if language.as_deref() == Some(REFERENCE_BLOCK)
-            && let Some(block) = text
-                .parse::<usize>()
-                .ok()
-                .and_then(|index| replacements.get(index))
-        {
-            match block {
-                MarkdownBlock::Paragraph(inline) => {
-                    formatted_inline(id, inline, None, &handlers, &colors, body_size, rule)
-                }
-                MarkdownBlock::Heading(level, inline) => formatted_inline(
-                    id,
-                    inline,
-                    Some(*level),
-                    &handlers,
-                    &colors,
-                    body_size,
-                    rule,
-                ),
-                block => native_block(id, block.clone()),
-            }
-        } else {
-            native_block(
-                id,
-                MarkdownBlock::Code {
-                    language: language.map(|name| name.to_string()),
-                    text: text.to_string(),
-                    from: 0,
-                },
-            )
-        }
+    Rc::new(Drawing {
+        body_size: theme.text_size(layout.size),
+        colors: theme.colors.clone(),
+        rule: theme.underline_thickness(),
+        replacements,
+        layout,
+        handlers,
     })
+    .render(id.into(), Rc::from(blocks))
 }
 
-fn native_block(id: ElementId, block: MarkdownBlock) -> AnyElement {
-    MarkdownRenderer::blocks(id, Rc::from([block]))
-        .text_size(super::markdown_view::READING_TEXT_SIZE)
-        .into_any_element()
+impl Drawing {
+    fn renderer(&self, id: ElementId, blocks: Rc<[MarkdownBlock]>) -> MarkdownRenderer {
+        let follow = self.handlers.follow.clone();
+        let mut renderer = MarkdownRenderer::blocks(id, blocks)
+            .text_size(self.layout.size)
+            .on_link(move |url, window, cx| follow(url, window, cx));
+        if let Some(base) = &self.layout.base {
+            renderer = renderer.base(base.clone());
+        }
+        renderer
+    }
+
+    fn render(self: &Rc<Self>, id: ElementId, blocks: Rc<[MarkdownBlock]>) -> MarkdownRenderer {
+        let renderer = self.renderer(id, blocks);
+        if self.replacements.is_empty() {
+            return renderer;
+        }
+        let drawing = self.clone();
+        renderer.code(move |id, language, text| {
+            if language.as_deref() == Some(REFERENCE_BLOCK)
+                && let Some(replacement) = text
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|index| drawing.replacements.get(index))
+            {
+                return match replacement {
+                    Replacement::Block(MarkdownBlock::Paragraph(inline)) => {
+                        drawing.inline(id, inline, None)
+                    }
+                    Replacement::Block(MarkdownBlock::Heading(level, inline)) => {
+                        drawing.inline(id, inline, Some(*level))
+                    }
+                    Replacement::List {
+                        start,
+                        depth,
+                        items,
+                    } => drawing.list(id, *start, *depth, items),
+                    Replacement::Block(block @ MarkdownBlock::Image { alt, url, link, .. }) => {
+                        let picture = MarkdownPicture {
+                            id: id.clone(),
+                            alt: alt.clone(),
+                            url: url.clone(),
+                            base: drawing.layout.base.clone(),
+                            radius: drawing.layout.image_radius,
+                        }
+                        .into_any_element();
+                        if let Some(draw) = &drawing.handlers.image {
+                            draw(id, block, picture)
+                        } else if let Some(address) = link {
+                            let address = address.clone();
+                            let follow = drawing.handlers.follow.clone();
+                            div()
+                                .id(id)
+                                .role(gpui::Role::Link)
+                                .aria_label(alt.clone())
+                                .tab_index(0)
+                                .cursor_pointer()
+                                .child(picture)
+                                .on_click(move |_, window, cx| follow(&address, window, cx))
+                                .into_any_element()
+                        } else {
+                            picture
+                        }
+                    }
+                    Replacement::Block(block) => drawing
+                        .renderer(id, Rc::from([block.clone()]))
+                        .into_any_element(),
+                };
+            }
+            drawing
+                .renderer(
+                    id,
+                    Rc::from([MarkdownBlock::Code {
+                        language: language.map(|name| name.to_string()),
+                        text: text.to_string(),
+                        from: 0,
+                    }]),
+                )
+                .into_any_element()
+        })
+    }
+
+    fn inline(&self, id: ElementId, inline: &Inline, heading: Option<u8>) -> AnyElement {
+        formatted_inline(
+            id,
+            inline,
+            heading,
+            &self.handlers,
+            &self.colors,
+            self.body_size,
+            self.rule,
+        )
+    }
+
+    fn list(
+        self: &Rc<Self>,
+        id: ElementId,
+        start: Option<u64>,
+        depth: usize,
+        items: &[ListItem],
+    ) -> AnyElement {
+        let normal_bullet = match depth {
+            0 => "•",
+            1 => "◦",
+            _ => "▪",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .children(items.iter().enumerate().map(|(index, item)| {
+                let item_id: ElementId = (id.clone(), format!("item-{index}")).into();
+                let marker = if let Some(checked) = item.checked {
+                    let click = self.handlers.toggle_task.clone().zip(item.marker);
+                    let mut checkbox = Checkbox::new((item_id.clone(), "checkbox"), checked)
+                        .name("Toggle task")
+                        .disabled(click.is_none());
+                    if let Some((toggle, offset)) = click {
+                        checkbox = checkbox.on_change(move |checked, _, cx| {
+                            cx.stop_propagation();
+                            toggle(offset, checked, cx);
+                        });
+                    }
+                    let offset = item.marker;
+                    div()
+                        .id((item_id.clone(), "task-marker"))
+                        .debug_selector(move || {
+                            format!("markdown-task-{}", offset.unwrap_or(index))
+                        })
+                        .h(self.body_size * 1.6)
+                        .flex()
+                        .items_center()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .child(checkbox)
+                        .into_any_element()
+                } else {
+                    div()
+                        .text_color(self.colors.fg_muted)
+                        .when(start.is_none(), |mark| {
+                            mark.debug_selector(move || format!("markdown-bullet-{depth}"))
+                        })
+                        .child(start.map_or_else(
+                            || normal_bullet.to_owned(),
+                            |first| format!("{}.", first + index as u64),
+                        ))
+                        .into_any_element()
+                };
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w_5()
+                            .flex()
+                            .justify_end()
+                            .child(marker),
+                    )
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap_1().children(
+                        item.blocks.iter().enumerate().map(|(part, block)| {
+                            self.render(
+                                (item_id.clone(), format!("body-{part}")).into(),
+                                Rc::from([block.clone()]),
+                            )
+                        }),
+                    ))
+            }))
+            .into_any_element()
+    }
 }
 
 fn substitute(
     blocks: &mut [MarkdownBlock],
-    replacements: &mut Vec<MarkdownBlock>,
+    replacements: &mut Vec<Replacement>,
     pointable: bool,
+    tasks: &mut impl Iterator<Item = usize>,
+    depth: usize,
+    inside_task_list: bool,
 ) {
     for block in blocks {
         let is_heading = matches!(block, MarkdownBlock::Heading(..));
-        match block {
+        let replacement = match block {
             MarkdownBlock::Heading(_, inline) | MarkdownBlock::Paragraph(inline)
-                if is_heading
-                    || pointable
-                    || !inline.links.is_empty() =>
+                if is_heading || pointable || !inline.links.is_empty() =>
             {
                 if inline.styles.iter().any(|(_, style)| *style == Style::Math) {
                     // Keep Ely's formula layout for inline math.
@@ -137,38 +312,73 @@ fn substitute(
                     }
                     continue;
                 }
+                Replacement::Block(block.clone())
             }
             MarkdownBlock::Code { language, .. }
-                if language.as_deref() == Some(REFERENCE_BLOCK) => {}
+                if language.as_deref() == Some(REFERENCE_BLOCK) =>
+            {
+                Replacement::Block(block.clone())
+            }
+            MarkdownBlock::Image { .. } => Replacement::Block(block.clone()),
             MarkdownBlock::Quote(body)
             | MarkdownBlock::Footnote { body, .. }
             | MarkdownBlock::Alert { body, .. } => {
-                substitute(body, replacements, pointable);
+                substitute(
+                    body,
+                    replacements,
+                    pointable,
+                    tasks,
+                    depth,
+                    inside_task_list,
+                );
                 continue;
             }
-            MarkdownBlock::List { items, .. } => {
-                for (_, body) in items {
-                    substitute(body, replacements, pointable);
+            MarkdownBlock::List { start, items } => {
+                if !inside_task_list && items.iter().all(|(checked, _)| checked.is_none()) {
+                    for (_, body) in items {
+                        substitute(body, replacements, pointable, tasks, depth + 1, false);
+                    }
+                    continue;
                 }
-                continue;
+                let items = std::mem::take(items)
+                    .into_iter()
+                    .map(|(checked, mut blocks)| {
+                        let marker = checked.and_then(|_| tasks.next());
+                        substitute(&mut blocks, replacements, pointable, tasks, depth + 1, true);
+                        ListItem {
+                            checked,
+                            marker,
+                            blocks,
+                        }
+                    })
+                    .collect();
+                Replacement::List {
+                    start: *start,
+                    depth,
+                    items,
+                }
             }
             MarkdownBlock::Table { head, rows, .. } => {
                 for cell in head.iter_mut().chain(rows.iter_mut().flatten()) {
-                    substitute(cell, replacements, pointable);
+                    substitute(
+                        cell,
+                        replacements,
+                        pointable,
+                        tasks,
+                        depth,
+                        inside_task_list,
+                    );
                 }
                 continue;
             }
             _ => continue,
-        }
-        let index = replacements.len();
-        replacements.push(std::mem::replace(
-            block,
-            MarkdownBlock::Code {
-                language: Some(REFERENCE_BLOCK.to_owned()),
-                text: index.to_string(),
-                from: 0,
-            },
-        ));
+        };
+        *block = MarkdownBlock::Code {
+            language: Some(REFERENCE_BLOCK.to_owned()),
+            text: replacements.len().to_string(),
+            from: 0,
+        };
+        replacements.push(replacement);
     }
 }
 

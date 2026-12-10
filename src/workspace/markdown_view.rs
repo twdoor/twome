@@ -1,10 +1,10 @@
 use std::{cell::Cell, ops::Range, path::Path, rc::Rc, sync::Arc};
 
 use ely_core::{
-    forms::TextInput,
+    forms::{Paste, TextInput},
     theme::{ActiveTheme, TextSize},
 };
-use ely_documents::{MarkdownBlock, MarkdownRenderer};
+use ely_documents::MarkdownBlock;
 use gpui::{
     AnyElement, App, Bounds, Context, Div, Element, ElementId, GlobalElementId, InspectorElementId,
     IntoElement, LayoutId, MouseButton, MouseDownEvent, ParentElement, Pixels, ScrollHandle,
@@ -26,7 +26,10 @@ pub(super) const READING_TEXT_SIZE: TextSize = TextSize::Lg;
 const READING_LINE_SPACING: f32 = 1.6;
 
 pub(super) enum ReadingMode {
-    Plain,
+    Plain {
+        start: usize,
+    },
+    ReadOnly,
     ClickToEdit {
         start: usize,
         chapter: bool,
@@ -208,6 +211,8 @@ impl Workspace {
             cx,
         );
         let input = editor.input.clone();
+        let paste_input = input.clone();
+        let paste_path = editor.path.clone();
         let drag_input = input.clone();
         let paint_input = input.clone();
         let down = visual.clone();
@@ -223,6 +228,9 @@ impl Workspace {
             .relative()
             .min_h(px(self.appearance.typography.line_height))
             .cursor_text()
+            .capture_action(cx.listener(move |view, _: &Paste, _, cx| {
+                view.paste_image(&paste_path, &paste_input, cx);
+            }))
             // Keep the text field's input handler, history and clipboard on the same focus handle.
             .child(
                 div()
@@ -325,8 +333,13 @@ impl Workspace {
         let padding = self.panes[slot].writing_padding.clone();
         let reveal = editor.reveal.clone();
         let writing = &self.appearance.typography;
+        let paste_input = input.clone();
+        let paste_path = editor.path.clone();
         self.reference_input(slot, &editor.path, &editor.input, cx)
             .w_full()
+            .capture_action(cx.listener(move |view, _: &Paste, _, cx| {
+                view.paste_image(&paste_path, &paste_input, cx);
+            }))
             .text_size(px(writing.writing_size))
             .line_height(px(writing.line_height))
             .child(
@@ -367,11 +380,17 @@ impl Workspace {
                 .into_any_element();
         }
         let vault = self.vault.as_ref().unwrap();
+        let source_start = match &mode {
+            ReadingMode::Plain { start }
+            | ReadingMode::ClickToEdit { start, .. }
+            | ReadingMode::Editing { start, .. } => Some(*start),
+            ReadingMode::ReadOnly => None,
+        };
         let document = match &mode {
             ReadingMode::Editing { visual, .. } => visual.document(vault, path, text),
             _ => Rc::new(super::live::Document::read(vault, path, text)),
         };
-        let (point, visual, active) = match mode {
+        let (point_source, visual, active) = match mode {
             ReadingMode::ClickToEdit { start, chapter } => {
                 let source_offset = document.source_offset.clone();
                 let workspace = cx.weak_entity();
@@ -414,8 +433,10 @@ impl Workspace {
             }
             _ => (None, None, None),
         };
-        let base = vault.root.join(path.parent().unwrap_or(Path::new("")));
+        let base: Arc<Path> = Arc::from(vault.root.join(path.parent().unwrap_or(Path::new(""))));
         let from = path.to_owned();
+        let task_path = from.clone();
+        let task_workspace = cx.weak_entity();
         let workspace = cx.weak_entity();
         let rem = self.reading_rem(cx);
         let writing = &self.appearance.typography;
@@ -427,8 +448,23 @@ impl Workspace {
         let hover_from = path.to_owned();
         let handlers = references::ReferenceHandlers {
             follow,
-            point,
+            point: point_source,
             visual,
+            image: Some(self.markdown_image_controls(
+                slot,
+                path,
+                base.clone(),
+                source_start,
+                document.source_offset.clone(),
+                cx,
+            )),
+            toggle_task: source_start.map(|start| {
+                Rc::new(move |offset, checked, cx: &mut App| {
+                    let _ = task_workspace.update(cx, |view, cx| {
+                        view.toggle_markdown_task(slot, &task_path, start + offset, checked, cx);
+                    });
+                }) as references::ToggleTask
+            }),
             hover: Rc::new(move |source, target, cx| {
                 let _ = hover_workspace.update(cx, |view, cx| {
                     if let Some((range, url, location)) = target
@@ -456,25 +492,46 @@ impl Workspace {
                 });
             }),
         };
-        let renderer = |renderer: MarkdownRenderer| {
-            let child = renderer
-                .base(Arc::<Path>::from(base.clone()))
-                .text_size(READING_TEXT_SIZE)
-                .into_any_element();
-            ScaledMarkdown { child, rem }
-        };
         let font_size = px(writing.writing_size);
         let leading = (font_size * READING_LINE_SPACING).round();
         let gap = rem * 0.75;
         let render_blocks = |index: usize, blocks: &[MarkdownBlock]| {
-            renderer(references::render_blocks(
-                SharedString::from(format!("{index}/{}", path.display())),
+            let id = ElementId::from(SharedString::from(format!(
+                "{index}/{slot}/{}",
+                path.display()
+            )));
+            let child = references::render_blocks(
+                id,
                 blocks.to_vec(),
                 handlers.clone(),
+                references::MarkdownLayout {
+                    size: READING_TEXT_SIZE,
+                    base: Some(base.clone()),
+                    // Image corners keep the configured pixel radius as Markdown scales its rem.
+                    image_radius: px(self.appearance.layout.corner_radius).into(),
+                },
+                document.blocks[index].tasks.clone(),
                 cx,
-            ))
+            )
+            .into_any_element();
+            ScaledMarkdown { child, rem }
         };
         let active_block = active.and_then(|(_, caret)| document.active_block(caret));
+        let anchor = self.panes[slot]
+            .markdown_anchor
+            .as_ref()
+            .and_then(|target| {
+                let (page, id) = target;
+                (page == path)
+                    .then(|| {
+                        document
+                            .blocks
+                            .iter()
+                            .position(|block| block.anchors.contains(id))
+                    })
+                    .flatten()
+                    .map(|index| (index, target))
+            });
         let geometry = handlers
             .visual
             .as_ref()
@@ -653,6 +710,46 @@ impl Workspace {
             } else {
                 render_blocks(index, &block.nodes).into_any_element()
             };
+            let child = if let Some((target_index, target)) = anchor
+                && index == target_index
+            {
+                let target = target.clone();
+                let workspace = cx.weak_entity();
+                div()
+                    .relative()
+                    .child(child)
+                    .child(
+                        canvas(
+                            |_, _, _| (),
+                            move |bounds, (), window, _| {
+                                let workspace = workspace.clone();
+                                let target = target.clone();
+                                window.on_next_frame(move |_, cx| {
+                                    let _ = workspace.update(cx, |view, cx| {
+                                        let pane = &mut view.panes[slot];
+                                        if pane.markdown_anchor.as_ref() == Some(&target) {
+                                            pane.markdown_anchor = None;
+                                            let scroll = &pane.scroll;
+                                            let offset = scroll.offset();
+                                            let y = offset.y + scroll.bounds().top() + px(22.)
+                                                - bounds.top();
+                                            scroll.set_offset(point(
+                                                offset.x,
+                                                y.clamp(-scroll.max_offset().y, px(0.)),
+                                            ));
+                                            cx.notify();
+                                        }
+                                    });
+                                });
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                    .into_any_element()
+            } else {
+                child
+            };
             sections.children().push(child);
             previous = Some(block.span.end);
         }
@@ -672,6 +769,53 @@ impl Workspace {
             .line_height(leading)
             .children(sections.finish(cx))
             .into_any_element()
+    }
+
+    fn toggle_markdown_task(
+        &mut self,
+        slot: usize,
+        path: &Path,
+        at: usize,
+        checked: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let marker = |source: &str| {
+            let span = at.checked_sub(1)?..at + 2;
+            match source.get(span)? {
+                "[ ]" | "[\t]" if checked => Some("x"),
+                "[x]" | "[X]" if !checked => Some(" "),
+                _ => None,
+            }
+        };
+        if let Some(editor) = self.panes[slot]
+            .editors
+            .get(path)
+            .or_else(|| self.other_editor(slot, path))
+        {
+            editor.input.update(cx, |input, cx| {
+                if let Some(replacement) = marker(input.text()) {
+                    let selection = input.selection();
+                    input.select(at..at + 1, cx);
+                    input.insert(replacement, cx);
+                    input.select(selection, cx);
+                }
+            });
+        } else if let Some(vault) = self.vault.as_mut()
+            && let Some(entry) = vault.entries.get(path)
+        {
+            let mut source = if entry.kind == crate::vault::Kind::Wiki {
+                vault.editor_text(path, &entry.text)
+            } else {
+                crate::templates::without_binding(&entry.text).to_owned()
+            };
+            if let Some(replacement) = marker(&source) {
+                source.replace_range(at..at + 1, replacement);
+                if let Err(error) = vault.save_editor_text(path, source) {
+                    self.set_status(error, cx);
+                }
+            }
+        }
+        cx.notify();
     }
 }
 
@@ -705,4 +849,175 @@ fn drop_caps_keep_the_full_unicode_initial_and_skip_linked_openings() {
         .links
         .push((0..lead.len(), "https://example.com".into()));
     assert_eq!(drop_cap_initial(&paragraph), None);
+}
+
+#[gpui::test]
+fn markdown_fragment_scrolls_to_an_explicit_heading_id(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = crate::vault::Vault::open(directory.path()).unwrap();
+    let page = vault.create(crate::vault::Kind::Text, "Anchors").unwrap();
+    vault
+        .save(
+            &page,
+            format!(
+                "[Jump](#custom-id)\n\n{}## Destination {{#custom-id}}\n\n{}",
+                "A paragraph.\n\n".repeat(32),
+                "More text.\n\n".repeat(20),
+            ),
+        )
+        .unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(gpui::size(px(900.), px(600.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx);
+            view.panes[0].close_editor();
+            view.follow(0, &page, "#custom-id", window, cx);
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    handle
+        .update(cx, |view, _, _| {
+            assert!(view.panes[0].markdown_anchor.is_none());
+            assert!(view.panes[0].scroll.offset().y < -px(600.));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn clicking_markdown_tasks_toggles_the_source_without_moving_the_caret(
+    cx: &mut gpui::TestAppContext,
+) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = crate::vault::Vault::open(directory.path()).unwrap();
+    let page = vault.create(crate::vault::Kind::Text, "Tasks").unwrap();
+    let source = "- [ ] Parent\n  - [X] Child\n\nAfter";
+    vault.save(&page, source.into()).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(gpui::size(px(1040.), px(720.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let cursor = source.len();
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx);
+            view.start_editor(0, page.clone(), Some(cursor), window, cx);
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    for (marker, label) in [("markdown-task-3", "Parent"), ("markdown-task-18", "Child")] {
+        let bounds = app.debug_bounds(marker).expect(marker);
+        let line = handle
+            .update(cx, |view, _, _| {
+                view.panes[0]
+                    .editor()
+                    .unwrap()
+                    .visual
+                    .caret(source.find(label).unwrap())
+                    .unwrap()
+            })
+            .unwrap();
+        assert!((bounds.center().y - line.center().y).abs() <= px(1.));
+        app.simulate_click(bounds.center(), gpui::Modifiers::default());
+    }
+    handle
+        .update(cx, |view, _, cx| {
+            let editor = view.panes[0].editor().unwrap();
+            let input = editor.input.read(cx);
+            assert_eq!(input.cursor(), cursor);
+            assert_eq!(input.text(), "- [x] Parent\n  - [ ] Child\n\nAfter");
+            assert!(view.save_pane(0, cx));
+        })
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(&page)).unwrap(),
+        "- [x] Parent\n  - [ ] Child\n\nAfter",
+    );
+    handle
+        .update(cx, |view, _, cx| {
+            view.panes[0].close_editor();
+            cx.notify();
+        })
+        .unwrap();
+    let marker = app.debug_bounds("markdown-task-3").unwrap();
+    app.simulate_click(marker.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| assert!(view.panes[0].editor().is_none()))
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(directory.path().join(page)).unwrap(),
+        "- [ ] Parent\n  - [ ] Child\n\nAfter",
+    );
+}
+
+#[gpui::test]
+fn markdown_pastes_clipboard_images_as_rendered_vault_attachments(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = crate::vault::Vault::open(directory.path()).unwrap();
+    let page = vault.create(crate::vault::Kind::Text, "Images").unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(gpui::size(px(1040.), px(720.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx);
+        })
+        .unwrap();
+    let svg = include_bytes!("../../twome_colored.svg");
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Svg, svg.to_vec());
+    let shortcut = if cfg!(target_os = "macos") {
+        "cmd-v"
+    } else {
+        "ctrl-v"
+    };
+    cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+    cx.simulate_keystrokes(handle.into(), shortcut);
+    let asset = std::fs::read_dir(directory.path().join("Attachments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(std::fs::read(&asset).unwrap(), svg);
+    handle
+        .update(cx, |view, _, cx| {
+            let text = view.panes[0].editor().unwrap().input.read(cx).text();
+            assert_eq!(
+                text,
+                format!(
+                    "# Images\n\n![Pasted image](../Attachments/{})\n\n",
+                    percent_encoding::utf8_percent_encode(
+                        &asset.file_name().unwrap().to_string_lossy(),
+                        percent_encoding::NON_ALPHANUMERIC,
+                    )
+                )
+            );
+            assert!(view.save_pane(0, cx));
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    assert!(app.debug_bounds("markdown-picture").is_some());
 }

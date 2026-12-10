@@ -246,8 +246,9 @@ pub(super) fn preview_card(cx: &App) -> Div {
 }
 
 pub(super) fn wiki_preview_paragraph(markdown: &str) -> Option<MarkdownBlock> {
-    let tree = markdown_tree(markdown);
-    let reader = MarkdownReader::joined(markdown, &tree);
+    let (markdown, _) = super::markdown_syntax::Syntax::read(markdown).finish();
+    let tree = markdown_tree(&markdown);
+    let reader = MarkdownReader::joined(&markdown, &tree);
     tree.children()?.iter().find_map(|node| {
         let mdast::Node::Paragraph(paragraph) = node else {
             return None;
@@ -270,10 +271,17 @@ pub(super) fn preview_excerpt(
             hover: Rc::new(|_, _, _| {}),
             point: None,
             visual: None,
+            toggle_task: None,
+            image: None,
         },
+        references::MarkdownLayout {
+            size: TextSize::Sm,
+            base: None,
+            image_radius: corner_radius(cx).into(),
+        },
+        Vec::new(),
         cx,
     )
-    .text_size(TextSize::Sm)
 }
 
 pub(super) fn display_name(path: &Path) -> String {
@@ -456,6 +464,7 @@ impl Render for Workspace {
                         }
                     }),
             )
+            .children(self.image_preview_view(cx))
             .children(self.context_menu_view(cx))
     }
 }
@@ -1038,6 +1047,7 @@ impl Workspace {
             Form::DeleteVaultItem { folder: true, .. } => "Delete folder?".to_owned(),
             Form::DeleteVaultItem { .. } => "Delete file?".to_owned(),
             Form::ConvertExport => "Convert exported manuscript".to_owned(),
+            Form::ImageAlt => "Edit image alt text".to_owned(),
             _ => unreachable!("outline fields render in their rows"),
         };
         let picker = matches!(
@@ -1258,6 +1268,7 @@ impl Workspace {
                                         match form {
                                             Form::Folder => "Open",
                                             Form::ConvertExport => "Convert",
+                                            Form::ImageAlt => "Save",
                                             Form::MoveFiles => "Move",
                                             Form::DuplicateManuscript => "Duplicate",
                                             Form::OutlineDelete(_) => "Remove",

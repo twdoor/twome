@@ -47,6 +47,11 @@ fn main() {
     }
     let vault = vault.map(PathBuf::from);
 
+    #[cfg(target_os = "linux")]
+    if let Err(error) = desktop::refresh() {
+        eprintln!("Refresh Twome desktop icon: {error:#}");
+    }
+
     gpui_platform::application()
         .with_assets(ely_core::Assets)
         .run(move |cx: &mut App| {

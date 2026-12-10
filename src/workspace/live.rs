@@ -3,7 +3,7 @@ use std::{ops::Range, path::Path, rc::Rc};
 use ely_core::{forms::Highlight, theme::ActiveTheme};
 use ely_documents::{MarkdownBlock, MarkdownReader, Style, alert, is_toc, markdown_tree, mdast};
 use gpui::{App, FontWeight};
-use pulldown_cmark::Event;
+use pulldown_cmark::{Event, Options, Parser};
 
 use crate::vault::{Vault, markdown, reference_label_span, written_links};
 
@@ -16,14 +16,42 @@ pub(super) struct Document {
 pub(super) struct Block {
     pub(super) span: Range<usize>,
     pub(super) heading: Option<u8>,
+    pub(super) anchors: Vec<String>,
+    pub(super) tasks: Vec<usize>,
     pub(super) nodes: Vec<MarkdownBlock>,
 }
 
 impl Document {
     pub(super) fn read(vault: &Vault, path: &Path, source: &str) -> Self {
-        let (markdown, source_offset) = vault.reading_markdown_with_offsets(path, source);
+        let (markdown, vault_offset) = vault.reading_markdown_with_offsets(path, source);
+        let mut syntax = super::markdown_syntax::Syntax::read(&markdown);
+        let headings: Vec<_> = std::mem::take(&mut syntax.headings)
+            .into_iter()
+            .map(|(at, id)| (vault_offset(at), id))
+            .collect();
+        let (markdown, syntax_offset) = syntax.finish();
+        let source_offset = move |at| vault_offset(syntax_offset(at));
         let ast = markdown_tree(&markdown);
         let reader = MarkdownReader::joined(&markdown, &ast);
+        let task_offsets: Vec<_> = if ["[ ]", "[\t]", "[x]", "[X]"]
+            .iter()
+            .any(|marker| markdown.contains(marker))
+        {
+            Parser::new_ext(
+                &markdown,
+                Options::ENABLE_TASKLISTS
+                    | Options::ENABLE_TABLES
+                    | Options::ENABLE_FOOTNOTES
+                    | Options::ENABLE_MATH,
+            )
+            .into_offset_iter()
+            .filter_map(|(event, range)| {
+                matches!(event, Event::TaskListMarker(_)).then(|| source_offset(range.start + 1))
+            })
+            .collect()
+        } else {
+            Vec::new()
+        };
         let blocks = ast
             .children()
             .into_iter()
@@ -60,16 +88,30 @@ impl Document {
                     mdast::Node::Heading(heading) => Some(heading.depth),
                     _ => None,
                 };
+                let first = headings.partition_point(|(at, _)| *at < start);
+                let anchors = headings[first..]
+                    .iter()
+                    .take_while(|(at, _)| *at < end)
+                    .map(|(_, id)| id.clone())
+                    .collect();
+                let first_task = task_offsets.partition_point(|at| *at < start);
+                let tasks = task_offsets[first_task..]
+                    .iter()
+                    .copied()
+                    .take_while(|at| *at < end)
+                    .collect();
                 Block {
                     span: start..end + trailing,
                     heading,
+                    anchors,
+                    tasks,
                     nodes,
                 }
             })
             .collect();
 
         Self {
-            markdown: Rc::from(markdown),
+            markdown,
             source_offset: Rc::new(source_offset),
             blocks,
         }
@@ -177,4 +219,60 @@ pub(super) fn scene_breaks(text: &str) -> impl Iterator<Item = Range<usize>> + '
             span.start..end
         })
     })
+}
+
+#[test]
+fn extended_markdown_retains_rendered_styles_and_source_positions() {
+    let root = tempfile::tempdir().unwrap();
+    let vault = Vault::open(root.path()).unwrap();
+    let source = "### A *heading* {#custom-id}\n\n\
+                  term **with style**\n: a definition\n\n\
+                  H~2~O and X^12^ with ==**important** words==. :joy: [^note]\n\n\
+                  [^note]: A footnote.\n\n\
+                  [Jump](#custom-id)\n\n\
+                  `==literal== H~2~O X^2^` and \\==escaped==\n\n\
+                  ```\n==code== H~2~O X^2^\n```";
+    let doc = Document::read(&vault, Path::new("Page.md"), source);
+    let mut blocks = doc.blocks.iter().flat_map(|block| &block.nodes);
+    let Some(MarkdownBlock::Heading(3, title)) = blocks.next() else {
+        panic!("expected heading");
+    };
+    assert_eq!(title.text.trim_end(), "A heading");
+    assert_eq!(doc.blocks[0].anchors, ["custom-id"]);
+    assert!(source[doc.blocks[0].span.clone()].ends_with("{#custom-id}"));
+    let Some(MarkdownBlock::Paragraph(term)) = blocks.next() else {
+        panic!("expected definition term");
+    };
+    assert_eq!(term.text, "term with style");
+    assert!(term.styles.contains(&(0..term.text.len(), Style::Strong)));
+    let Some(MarkdownBlock::Quote(definition)) = blocks.next() else {
+        panic!("expected definition");
+    };
+    assert!(
+        matches!(&definition[0], MarkdownBlock::Paragraph(body) if body.text == "a definition")
+    );
+    let Some(MarkdownBlock::Paragraph(paragraph)) = blocks.next() else {
+        panic!("expected formatted paragraph");
+    };
+    assert_eq!(paragraph.text, "H₂O and X¹² with important words. 😂 ¹");
+    assert!(paragraph.styles.iter().any(|(range, style)| {
+        *style == Style::Mark && &paragraph.text[range.clone()] == "important words"
+    }));
+    let important = paragraph.text.find("important").unwrap();
+    let offset = super::references::source_offset(paragraph, &doc.markdown, important).unwrap();
+    assert_eq!(
+        (doc.source_offset)(offset),
+        source.find("important").unwrap()
+    );
+    assert!(matches!(blocks.next(), Some(MarkdownBlock::Footnote { label, .. }) if label == "1"));
+    assert!(matches!(blocks.next(), Some(MarkdownBlock::Paragraph(link))
+        if link.links == [(0..4, "#custom-id".to_owned())]));
+    assert!(
+        matches!(blocks.next(), Some(MarkdownBlock::Paragraph(literal))
+        if literal.text == "==literal== H~2~O X^2^ and ==escaped==")
+    );
+    assert!(
+        matches!(blocks.next(), Some(MarkdownBlock::Code { text, .. })
+        if text.trim_end() == "==code== H~2~O X^2^")
+    );
 }

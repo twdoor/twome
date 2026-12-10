@@ -305,7 +305,7 @@ impl Workspace {
                         .into_any_element()
                 } else {
                     let mode = if prose {
-                        ReadingMode::Plain
+                        ReadingMode::Plain { start }
                     } else {
                         ReadingMode::ClickToEdit {
                             start,
@@ -386,7 +386,7 @@ impl Workspace {
                             .pb(px(76.) + bottom)
                             .gap_5()
                             .when(wiki, |body| {
-                                body.child(self.wiki_metadata(slot, path, vault, cx))
+                                body.child(self.wiki_entry_header(slot, path, vault, cx))
                             })
                             .child(body)
                             .when(wiki && !pane.links, |body| {

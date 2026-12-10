@@ -1,4 +1,4 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result, ensure};
 
@@ -10,11 +10,15 @@ use ely_core::{
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    AnyElement, Context, IntoElement, MouseButton, ParentElement, SharedString, Styled, div,
-    prelude::*, px,
+    AnyElement, Context, IntoElement, MouseButton, ObjectFit, ParentElement,
+    SharedString, Styled, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
+    relative,
 };
 
-use crate::{config::corner_radius, templates::{self, DEFAULT_STYLE}};
+use crate::{
+    config::corner_radius,
+    templates::{self, DEFAULT_STYLE},
+};
 
 use super::{
     Form, Page, Workspace,
@@ -491,8 +495,10 @@ impl Workspace {
                                     slot,
                                     &folder.join(".category.md"),
                                     &category.description,
-                                    ReadingMode::Plain,
-                                    templates::builtin(Kind::Wiki).style.markdown(&DEFAULT_STYLE),
+                                    ReadingMode::ReadOnly,
+                                    templates::builtin(Kind::Wiki)
+                                        .style
+                                        .markdown(&DEFAULT_STYLE),
                                     cx,
                                 )
                             },
@@ -820,6 +826,7 @@ impl Workspace {
                     .gap_2()
                     .child(
                         div()
+                            .debug_selector(|| "wiki-entry-heading".into())
                             .text_size(px(writing.writing_size * 1.6))
                             .line_height(gpui::relative(1.25))
                             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -859,15 +866,14 @@ impl Workspace {
                                 cx,
                             )),
                     )
-                    .child(if self.form == Some((slot, Form::WikiTags)) {
-                        self.wiki_inline_input(slot, Form::WikiTags, cx)
-                            .into_any_element()
+                    .children(if self.form == Some((slot, Form::WikiTags)) {
+                        Some(
+                            self.wiki_inline_input(slot, Form::WikiTags, cx)
+                                .into_any_element(),
+                        )
                     } else {
                         let tags = vault.tags(path);
-                        if tags.is_empty() {
-                            self.wiki_add_field(slot, Form::WikiTags, "Add tags", cx)
-                                .into_any_element()
-                        } else {
+                        (!tags.is_empty()).then(|| {
                             row()
                                 .id("edit-wiki-tags-inline")
                                 .flex_wrap()
@@ -885,7 +891,27 @@ impl Workspace {
                                     },
                                 ))
                                 .into_any_element()
-                        }
+                        })
+                    })
+                    .child({
+                        let label = if vault.wiki_cover(path).is_some() {
+                            "Change cover"
+                        } else {
+                            "Add cover"
+                        };
+                        let path = path.to_owned();
+                        div()
+                            .self_start()
+                            .debug_selector(|| "wiki-add-cover".into())
+                            .child(button(
+                                "wiki-cover-picker",
+                                label,
+                                IconName::Image,
+                                cx,
+                                move |view, window, cx| {
+                                    view.pick_wiki_cover(slot, path.clone(), window, cx)
+                                },
+                            ))
                     }),
             )
             .child(
@@ -961,6 +987,108 @@ impl Workspace {
                     }))
                     .child(self.wiki_add_field(slot, Form::WikiFact(None), "Add fact", cx)),
             )
+    }
+
+    pub(super) fn wiki_entry_header(
+        &self,
+        slot: usize,
+        path: &Path,
+        vault: &Vault,
+        cx: &Context<Self>,
+    ) -> gpui::Div {
+        let metadata = self.wiki_metadata(slot, path, vault, cx);
+        let Some(image) = vault.wiki_cover(path) else {
+            return metadata;
+        };
+        let cover_height = 320.;
+        let heading_offset = 220.;
+        let background = cx.theme().colors.sunken;
+        let heading_background = background.alpha(0.9);
+        let banner =
+            div()
+                .debug_selector(|| "wiki-entry-cover".into())
+                .relative()
+                .size_full()
+                .overflow_hidden()
+                .rounded(corner_radius(cx))
+                .child(
+                    img(image.clone())
+                        .size_full()
+                        .object_fit(ObjectFit::Cover)
+                        .rounded(corner_radius(cx)),
+                )
+                .child(
+                    column()
+                        .absolute()
+                        .inset_0()
+                        .child(div().h(relative(heading_offset / cover_height)).bg(
+                            linear_gradient(
+                                180.,
+                                linear_color_stop(background.alpha(0.), 0.36),
+                                linear_color_stop(heading_background, 1.),
+                            ),
+                        ))
+                        .child(div().flex_1().bg(linear_gradient(
+                            180.,
+                            linear_color_stop(heading_background, 0.),
+                            linear_color_stop(background, 1.),
+                        ))),
+                );
+        div()
+            .relative()
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .max_h(px(cover_height))
+                    .child(self.wiki_cover_controls(slot, path, image, banner, cx)),
+            )
+            .child(
+                div()
+                    .pt(px(heading_offset))
+                    .child(metadata.relative().occlude()),
+            )
+    }
+
+    pub(super) fn pick_wiki_cover(
+        &mut self,
+        slot: usize,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let expected = self
+            .vault
+            .as_ref()
+            .and_then(|vault| vault.wiki_cover(&path));
+        self.pick_image(
+            "Choose a wiki cover image",
+            window,
+            cx,
+            move |view, image, window, cx| {
+                if let Some(slot) = view
+                    .panes
+                    .iter()
+                    .position(|pane| pane.editors.contains_key(&path))
+                {
+                    ensure!(
+                        view.save_pane(slot, cx),
+                        "Save pending edits before changing the cover"
+                    );
+                }
+                let vault = view.vault.as_mut().unwrap();
+                ensure!(
+                    vault.wiki_cover(&path) == expected,
+                    "The cover changed while the picker was open"
+                );
+                vault.set_wiki_cover(&path, image.format.extension(), &image.bytes)?;
+                view.sync_renamed_editor(&path, cx);
+                if view.panes[slot].document() == Some(path.as_path()) {
+                    view.focus_pane(slot, window, cx);
+                }
+                Ok(())
+            },
+        );
     }
 
     fn wiki_inline_input(
@@ -1070,4 +1198,74 @@ impl Workspace {
         };
         input.update(cx, |input, cx| input.select(next..next, cx));
     }
+}
+
+#[gpui::test]
+fn wiki_cover_picker_persists_the_attachment_behind_the_entry_heading(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let source = tempfile::tempdir().unwrap();
+    let image = source.path().join("cover.svg");
+    let bytes = include_bytes!("../../twome_colored.svg");
+    std::fs::write(&image, bytes).unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let wiki = vault.create_wiki("World", "Places").unwrap();
+    let page = vault.create_in(Kind::Wiki, &wiki, "Village").unwrap();
+    vault
+        .save(
+            &page,
+            "# Village\n\n*Tags: place*\n\n- **Population:** 12\n\nWiki body.\n".into(),
+        )
+        .unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(gpui::size(px(1100.), px(760.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx)
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let button = app.debug_bounds("wiki-add-cover").unwrap();
+    app.simulate_click(button.center(), gpui::Modifiers::default());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        Some(vec![image])
+    });
+    cx.run_until_parked();
+    let cover = app.debug_bounds("wiki-entry-cover").unwrap();
+    let heading = app.debug_bounds("wiki-entry-heading").unwrap();
+    let body = app.debug_bounds("visual-markdown-editor").unwrap();
+    assert!(cover.top() < heading.top() && cover.bottom() > heading.bottom());
+    assert!(cover.bottom() < body.top());
+    app.simulate_click(heading.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("image-preview").is_none());
+    handle
+        .update(cx, |view, _, cx| {
+            let input = view.panes[0].editor().unwrap().input.clone();
+            let end = input.read(cx).text().len();
+            input.update(cx, |input, cx| {
+                input.select(end..end, cx);
+                input.insert("More prose.", cx);
+            });
+            assert!(view.save_pane(0, cx));
+        })
+        .unwrap();
+    let reopened = Vault::open(directory.path()).unwrap();
+    let entry = &reopened.entries[&page];
+    assert_eq!(
+        std::fs::read(reopened.wiki_cover(&page).unwrap()).unwrap(),
+        bytes
+    );
+    assert_eq!(reopened.tags(&page), ["place"]);
+    assert_eq!(wiki_facts(&entry.text)[0].value, "12");
+    let body = reopened.editor_text(&page, &entry.text);
+    assert!(body.contains("More prose."));
+    assert!(!body.contains("twome:cover"));
 }

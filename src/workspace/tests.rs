@@ -3517,3 +3517,159 @@ fn wiki_description_joins_soft_lines_and_preserves_explicit_breaks(cx: &mut Test
     assert_eq!(height(hard, cx, &mut app), single_line * 2.);
     assert!(height(paragraphs, cx, &mut app) > single_line * 2.);
 }
+#[gpui::test]
+fn image_menu_opens_edits_replaces_and_removes_a_linked_image(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let source = "Before.\n\n[![Old alt][graphic]](#after)\n\n## After {#after}\n\n[graphic]: ./image.svg \"Credits\"\n";
+    let svg = include_bytes!("../../twome_colored.svg");
+    let replacement = files.path().join("replacement.svg");
+    fs::write(&replacement, svg).unwrap();
+
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let page = vault.create(Kind::Text, "Picture").unwrap();
+    let original = directory
+        .path()
+        .join(page.parent().unwrap())
+        .join("image.svg");
+    fs::write(&original, svg).unwrap();
+    vault.save(&page, source.into()).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1040.), px(720.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let image = app.debug_bounds("image-control").unwrap();
+    assert!(image.size.width > px(0.) && image.size.height > px(0.));
+    app.simulate_click(image.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("image-preview").is_some());
+    app.simulate_keystrokes("escape");
+    assert!(app.debug_bounds("image-preview").is_none());
+
+    let image = app.debug_bounds("image-control").unwrap();
+    right_click(&mut app, image.center());
+    let edit = app
+        .debug_bounds("context-menu/action/Edit alt text")
+        .unwrap();
+    app.simulate_click(edit.center(), gpui::Modifiers::default());
+    app.simulate_input("New alt");
+    app.simulate_keystrokes("enter");
+    handle
+        .update(cx, |view, _, cx| {
+            let input = view.panes[0].editor().unwrap().input.read(cx);
+            assert!(
+                input
+                    .text()
+                    .contains("[![New alt](<./image.svg> \"Credits\")](#after)")
+            );
+            assert_eq!(input.cursor(), 0);
+        })
+        .unwrap();
+
+    let image = app.debug_bounds("image-control").unwrap();
+    right_click(&mut app, image.center());
+    let replace = app
+        .debug_bounds("context-menu/action/Replace image")
+        .unwrap();
+    app.simulate_click(replace.center(), gpui::Modifiers::default());
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement]));
+    cx.run_until_parked();
+    let asset = fs::read_dir(directory.path().join("Attachments"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    assert_eq!(fs::read(&asset).unwrap(), svg);
+    handle
+        .update(cx, |view, _, cx| {
+            let input = view.panes[0].editor().unwrap().input.read(cx);
+            assert!(input.text().contains("[![New alt](<../Attachments/"));
+            assert!(input.text().contains("> \"Credits\")](#after)"));
+            assert!(view.save_pane(0, cx));
+            view.panes[0].close_editor();
+            cx.notify();
+        })
+        .unwrap();
+
+    let image = app.debug_bounds("image-control").unwrap();
+    right_click(&mut app, image.center());
+    let remove = app
+        .debug_bounds("context-menu/action/Remove image")
+        .unwrap();
+    app.simulate_click(remove.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| assert!(view.panes[0].editor().is_none()))
+        .unwrap();
+    let saved = fs::read_to_string(directory.path().join(page)).unwrap();
+    assert!(!saved.contains("!["));
+    assert!(!saved.contains("](#after)"));
+    assert!(saved.contains("[graphic]: ./image.svg \"Credits\""));
+    assert!(app.debug_bounds("image-control").is_none());
+    assert!(original.is_file());
+    assert!(asset.is_file());
+}
+
+#[gpui::test]
+fn wiki_cover_can_open_and_be_removed_without_removing_the_file(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let wiki = vault.create_wiki("World", "Places").unwrap();
+    let page = vault.create_in(Kind::Wiki, &wiki, "Village").unwrap();
+    vault
+        .set_wiki_cover(&page, "svg", include_bytes!("../../twome_colored.svg"))
+        .unwrap();
+    let asset = vault.wiki_cover(&page).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1040.), px(720.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx)
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let cover = app.debug_bounds("wiki-entry-cover").unwrap();
+    assert!(cover.size.width > px(0.));
+    app.simulate_click(cover.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("image-preview").is_some());
+    app.simulate_keystrokes("escape");
+
+    right_click(&mut app, cover.center());
+    assert!(
+        app.debug_bounds("context-menu/action/Change cover")
+            .is_some()
+    );
+    let remove = app
+        .debug_bounds("context-menu/action/Remove cover")
+        .unwrap();
+    app.simulate_click(remove.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("wiki-entry-cover").is_none());
+    assert!(asset.is_file());
+    assert!(
+        Vault::open(directory.path())
+            .unwrap()
+            .wiki_cover(&page)
+            .is_none()
+    );
+}

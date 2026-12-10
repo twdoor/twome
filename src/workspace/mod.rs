@@ -7,10 +7,13 @@ mod edge_surface;
 mod editor;
 mod files;
 mod home;
+mod image_actions;
 mod library;
 mod link_completion;
 mod live;
 mod manuscript_panel;
+mod markdown_images;
+mod markdown_syntax;
 mod markdown_view;
 mod outline_view;
 mod references;
@@ -74,6 +77,7 @@ enum Form {
     NewChapter,
     NewOutlineChapter(usize),
     RenameDocument,
+    ImageAlt,
     Contents,
     LinkOutline,
     Attach(Option<usize>),
@@ -211,6 +215,7 @@ struct Pane {
     chapter_history: ChapterHistory,
     manuscript_panel: manuscript_panel::PanelSlide,
     scroll: ScrollHandle,
+    markdown_anchor: Option<(PathBuf, String)>,
     smooth_scroll: smooth_scroll::SmoothScroll,
     writing_padding: Rc<Cell<(gpui::Pixels, gpui::Pixels)>>,
     outline_closed: HashSet<usize>,
@@ -285,6 +290,8 @@ pub struct Workspace {
     closing_form: Option<ClosingForm>,
     pending_document: Option<PathBuf>,
     context_menu: Option<context_menu::OpenMenu>,
+    image_preview: Option<image_actions::ImagePreview>,
+    pending_image_edit: Option<image_actions::InlineImage>,
     #[cfg(target_os = "linux")]
     updates: update_settings::Updates,
     _subscriptions: Vec<Subscription>,
@@ -485,6 +492,8 @@ impl Workspace {
             closing_form: None,
             pending_document: None,
             context_menu: None,
+            image_preview: None,
+            pending_image_edit: None,
             #[cfg(target_os = "linux")]
             updates,
             _subscriptions: subscriptions,
@@ -949,6 +958,7 @@ impl Workspace {
         pane.outline_closed.clear();
         pane.outline_hover = None;
         pane.scroll = ScrollHandle::new();
+        pane.markdown_anchor = None;
         pane.smooth_scroll = Default::default();
         pane.writing_padding = Rc::default();
         if let Some(path) = &document {
@@ -1025,6 +1035,7 @@ impl Workspace {
         }
         self.active = slot;
         self.context_menu = None;
+        self.image_preview = None;
         self.form = Some((slot, form));
         self.form_opened_at = cx.background_executor().now();
         self.closing_form = None;
@@ -1043,6 +1054,7 @@ impl Workspace {
             Form::NewCategory => "Category name",
             Form::NewChapter | Form::NewOutlineChapter(_) => "Chapter name",
             Form::RenameDocument => "Document title",
+            Form::ImageAlt => "Describe the image",
             Form::Commands => {
                 self.command_panel.reset();
                 "Search files and commands"
@@ -1288,6 +1300,8 @@ impl Workspace {
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.context_menu = None;
         self.pending_document = None;
+        self.pending_image_edit = None;
+        self.image_preview = None;
         if let Some((slot, form)) = self.form.take() {
             let started = cx.background_executor().now();
             let from = edge_surface::slide_easing(edge_surface::slide_progress(
@@ -1386,6 +1400,13 @@ impl Workspace {
                     }
                 }
             }
+            Form::ImageAlt => match self.save_image_alt(&input, cx) {
+                Ok(()) => self.close_form(window, cx),
+                Err(error) => {
+                    self.form_error = Some(format!("{error:#}"));
+                    cx.notify();
+                }
+            },
             Form::Attach(_) | Form::LinkOutline | Form::InsertLink | Form::RelinkChapter(_) => {
                 let choices = self.link_options(slot, form, &input);
                 if choices.len() == 1 {
@@ -1505,6 +1526,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let modifiers = key.modifiers;
+        if self.image_preview.is_some() {
+            if key.key == "escape" && !modifiers.modified() {
+                self.close_image_preview(window, cx);
+                return true;
+            }
+            return !matches!(key.key.as_str(), "tab" | "enter" | "space");
+        }
         let history_key = key.key == "z" && modifiers.secondary(cx) && !modifiers.alt;
         if ((key.key == "backspace" && !modifiers.modified()) || (history_key && !modifiers.shift))
             && matches!(self.form, Some((_, Form::ChapterBreak)))
@@ -1960,13 +1988,36 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(fragment) = url.strip_prefix('#') {
+            self.jump_to_markdown_anchor(slot, from.to_owned(), fragment, cx);
+            return;
+        }
         let path = internal_path(url).or_else(|| self.vault.as_ref()?.resolve(from, url, false));
         if let Some(path) = path {
-            self.open_link(slot, path, window.modifiers().secondary(cx), window, cx);
+            self.open_link(slot, path.clone(), window.modifiers().secondary(cx), window, cx);
+            let destination = self.active;
+            if let Some((_, fragment)) = url.split_once('#')
+                && self.panes[destination].document() == Some(path.as_path())
+            {
+                self.jump_to_markdown_anchor(destination, path, fragment, cx);
+            }
         } else if external_link(url) {
             cx.open_url(url);
-        } else if !url.starts_with('#') {
+        } else {
             self.set_status(anyhow::anyhow!("Link could not be opened: {url}"), cx);
+        }
+    }
+
+    fn jump_to_markdown_anchor(
+        &mut self,
+        slot: usize,
+        path: PathBuf,
+        fragment: &str,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(fragment) = percent_encoding::percent_decode_str(fragment).decode_utf8() {
+            self.panes[slot].markdown_anchor = Some((path, fragment.into_owned()));
+            cx.notify();
         }
     }
 
