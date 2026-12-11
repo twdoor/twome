@@ -1,7 +1,8 @@
 use std::{ops::Range, rc::Rc};
 
-use ely_documents::{markdown_tree, mdast::Node};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+
+use crate::vault::math_spans;
 
 pub(super) struct Syntax {
     markdown: String,
@@ -18,10 +19,7 @@ impl Syntax {
                 headings: Vec::new(),
             };
         }
-        let mut formulas = Vec::new();
-        if source.contains(r"\(") || source.contains(r"\[") {
-            formula_spans(&markdown_tree(source), &mut formulas);
-        }
+        let formulas = math_spans(source);
         let in_formula = |at| {
             let next = formulas.partition_point(|span| span.start <= at);
             next > 0 && formulas[next - 1].contains(&at)
@@ -122,15 +120,6 @@ impl Syntax {
                 input.end + at - output.end
             }
         })
-    }
-}
-
-fn formula_spans(node: &Node, spans: &mut Vec<Range<usize>>) {
-    if matches!(node, Node::InlineMath(_) | Node::Math(_)) {
-        spans.push(node.position().clone());
-    }
-    for child in node.children().into_iter().flatten() {
-        formula_spans(child, spans);
     }
 }
 

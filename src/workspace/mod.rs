@@ -16,6 +16,7 @@ mod markdown_images;
 mod markdown_syntax;
 mod markdown_view;
 mod outline_view;
+mod pairs;
 mod references;
 mod search;
 mod smooth_scroll;
@@ -95,7 +96,6 @@ enum Form {
     OutlineNote(usize),
     OutlineDelete(usize),
     PlaceDocument,
-    ChapterBreak,
 }
 
 #[derive(Clone, Copy)]
@@ -127,7 +127,6 @@ impl Form {
                 | Self::MoveFiles
                 | Self::DeleteVaultItem { .. }
                 | Self::DailyGoal
-                | Self::ChapterBreak
         ) || self.creation()
     }
 
@@ -374,7 +373,7 @@ impl Workspace {
         cx.bind_keys([KeyBinding::new(
             "enter",
             NoAction,
-            Some("TwomeProse > ElyInput"),
+            Some("TwomeManuscript > ElyInput"),
         )]);
         let weak_keys = cx.weak_entity();
         let mut subscriptions = vec![cx.intercept_keystrokes(move |event, window, cx| {
@@ -1068,7 +1067,6 @@ impl Workspace {
             | Form::OutlineDelete(_)
             | Form::DeleteVaultItem { .. }
             | Form::PlaceDocument
-            | Form::ChapterBreak
             | Form::Contents
             | Form::Files
             | Form::AssignOutlineRow(_) => "",
@@ -1200,7 +1198,6 @@ impl Workspace {
                 | Form::OutlineDelete(_)
                 | Form::DeleteVaultItem { .. }
                 | Form::PlaceDocument
-                | Form::ChapterBreak
                 | Form::Contents
                 | Form::Files
                 | Form::AssignOutlineRow(_)
@@ -1331,7 +1328,6 @@ impl Workspace {
             Form::Commands => self.run_selected_command(slot, false, window, cx),
             Form::Settings
             | Form::PlaceDocument
-            | Form::ChapterBreak
             | Form::Contents
             | Form::Files
             | Form::AssignOutlineRow(_) => {}
@@ -1534,12 +1530,6 @@ impl Workspace {
             return !matches!(key.key.as_str(), "tab" | "enter" | "space");
         }
         let history_key = key.key == "z" && modifiers.secondary(cx) && !modifiers.alt;
-        if ((key.key == "backspace" && !modifiers.modified()) || (history_key && !modifiers.shift))
-            && matches!(self.form, Some((_, Form::ChapterBreak)))
-        {
-            self.close_form(window, cx);
-            return true;
-        }
         if history_key && self.form.is_none() {
             let slot = self.active;
             if self.focus.is_focused(window)
@@ -1566,9 +1556,6 @@ impl Workspace {
             match self.form {
                 Some((_, Form::PlaceDocument)) => {
                     self.place_document(usize::from(right), window, cx)
-                }
-                Some((slot, Form::ChapterBreak)) => {
-                    self.choose_chapter_break(slot, right, window, cx)
                 }
                 _ => return false,
             }

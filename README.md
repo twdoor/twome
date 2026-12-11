@@ -51,13 +51,17 @@ To use a vault on another device, sync the whole folder, including its hidden `.
 
 ## Write and organize
 
-- **Text.** Open a document and start typing. Twome autosaves as you write and reveals Markdown punctuation on the active line. One Enter begins a paragraph, two insert a centered scene break, and three move the rest of a standalone text into a sibling Markdown file.
-- **Manuscript.** Create or attach chapter files and write in place in one continuous scroll. A single Enter starts a paragraph, two insert a `***` page break, and three open a chapter choice. Choose **Next chapter** (Left arrow) to open the next linked chapter or start its planned outline entry. Choose **New chapter** (Right arrow) to split at the caret and insert a sibling in the outline or manuscript list. Shift+Enter inserts a single newline. Backspace immediately after an Enter shortcut restores the previous caret and reverses the break. After creating a chapter this way, Backspace rejoins the split text and removes the generated chapter if it is still safe to undo. After jumping to an existing chapter with prose, Backspace returns to the previous caret. Press Backspace in an empty chapter to unlink it while keeping its Markdown draft.
+- **Text.** Open a document and start typing. Twome autosaves as you write and reveals Markdown punctuation on the active line.
+- **Manuscript.** Write chapter files in one continuous scroll. Enter starts a paragraph, two consecutive presses insert a `***` page break, and Shift+Enter inserts a single newline. Backspace immediately after an Enter shortcut reverses the break. Use **Split chapter at caret** in the Command panel to move the remaining text into a new chapter. Press Backspace in an empty chapter to unlink it while keeping its Markdown draft.
 - **Outline.** Edit titles and notes inline. An outline row's title also names its primary chapter in the manuscript. Enter saves a title and opens a new sibling, Alt+Enter starts a child, and Ctrl+Enter opens the note. In a note, Shift+Enter inserts a newline, and Enter saves. Click away to cancel an edit. Hover a row for actions including drag, attach, and remove. Removing a section also removes its subsections from the outline. Linked document files stay in the vault. Row numbers use Roman numerals at the top, ordinary numbers for children, and dotted numbers for deeper levels. A linked row’s word count opens its chapter. Use the pen icon to edit the underlying Markdown directly.
 - **Wiki.** A wiki has a category tree, overview, and editable entries. Sidebar search supports abbreviations across category names, entry titles, aliases, and tags. New wikis live in `Wikis/<name>/`. Existing folders named `Wiki/` are recognized. Drag the divider to resize the category sidebar. A category can store a description and default facts for new entries. Entry facts are Markdown header lines such as `- **Age** : 17` and appear in the infobox, where you can edit a value, follow its wiki link, or remove the field. Aliases appear as editable chips in the entry header. Wiki prose is rendered as Markdown. Click a block to edit its source in place and use Esc to return to formatted text. Twome also indexes inline `#tags`. **Linked from**, **Mentions**, and **Links to** expand individually. Hover a reference and click its card to open the entry. Ctrl-click also opens it while writing. Use `[[Entry Name]]`, `[[Entry Name|display text]]`, or relative Markdown links for explicit links.
 - **Split view.** Open another pane with **Split**, or Ctrl-click an internal link to open it beside the current document (Command-click on macOS). Drag the divider to adjust the pane widths. Each pane has its own back and forward history. Click the vault name to return to a single vault home panel.
 
-**Ctrl+Z** and **Ctrl+Shift+Z** undo and redo text edits, Enter breaks, and chapter changes in the active pane. In a wiki article, you can undo prose edits after pressing Esc or moving to a different block. On macOS, use Command for undo and redo.
+In text files and wiki entries, Enter inserts a newline. Press Enter twice to start a new paragraph.
+
+**Ctrl+Z** and **Ctrl+Shift+Z** undo and redo text edits, manuscript breaks, and chapter changes in the active pane. In a wiki article, you can undo prose edits after pressing Esc or moving to a different block. On macOS, use Command for undo and redo.
+
+Opening brackets, quotes, and Markdown marks such as `*`, `$`, and backticks insert a matching closer. Type the closer to move past it, or press Backspace between an empty pair to remove both characters. Typing an opener with text selected wraps the selection.
 
 Open the **Command panel** with **Ctrl+Space** or the toolbar search button. Search for a file by title or path, or run actions such as **New text**, **Refresh vault from disk**, and **Settings**. Click the terminal icon or start the query with `>` to show only commands. Click a result or use **↑/↓** and **Enter**. Try `sttngs` for **Settings** or `nw txt` for **New text**.
 
@@ -68,6 +72,8 @@ Right-click a file, folder, wiki sidebar item, collection card, outline section,
 Use **Ctrl+N** to create a text, **Ctrl+O** for a vault folder path, **Ctrl+S** to save, and **Ctrl+K** to insert a local link while editing. On macOS, use Command for those four shortcuts. Mouse-wheel steps ease through the writing pane, and trackpad gestures use their native pixel deltas. The creation panels can set a vault-relative folder and include starter Markdown for texts, chapters, outlines, and wiki entries. A new manuscript can link to an existing outline, and new wikis and categories can start with a description.
 
 Open **Files** from the vault home or use **Browse files** in the Command panel. Click to select a file and double-click to open it. Ctrl-click (Command-click on macOS) adds or removes a file from the selection, and Shift-click selects a range in the current sort order. Drag a file or a selection onto a folder to move it. Pause over a folder, the `..` parent folder row, or the vault root shortcut to open that location mid-drag. Drop inside the file list to move into the current folder. You can also use **Move to folder** from a file’s context menu. **New folder** accepts a vault-relative path such as `Books/Sangu`. Twome updates links that would break or change targets after the move. Convert compiled BYOK manuscripts to links before moving them. **Delete file** and **Delete folder** ask for confirmation, then move the item and any contents to the vault’s hidden `.twome/trash` folder. Each deleted copy keeps its original relative path inside a unique trash directory so it can be restored manually.
+
+Top-level outline sections with subsections appear as dividers in the manuscript. Click **Start writing** on an empty chapter or a planned outline entry to begin drafting. Scroll to the end of the manuscript and hover over the bottom center of the pane to open **New chapter** and **Add existing file**.
 
 Move the pointer to either edge of a manuscript pane to slide open its chapter panel at that height. Click a chapter to jump to it, or drag its grip to change the reading order. The panel also contains the chapter, outline, and Markdown controls. If a chapter link breaks, click its missing entry to choose a replacement. Each manuscript saves its own chapter order, even with no outline. Twome saves the effective chapter list the first time you open an existing linked manuscript.
 
@@ -96,6 +102,27 @@ Outline rows are Markdown list items. A row may have a chapter link, indented no
 ```
 
 Twome can recognize a BYOK export when its compiled manuscript matches the numbered snapshots and the original chapters can be identified unambiguously. It opens the original files for editing and hides the snapshots from the vault list. **Convert to links** replaces the compiled Markdown with a Twome manuscript. Existing snapshot files stay on disk. Legacy wiki UUID links resolve by the exported link label when it identifies a wiki entry.
+
+### Math and diagrams
+
+Write inline LaTeX as `$E = mc^2$` or `\(E = mc^2\)`. For a centered equation, use `$$` or `\[` and `\]` on their own lines, or a fenced block labeled `math`. Equations scale with the writing font size in Settings.
+
+```markdown
+The area of a circle is $A = \pi r^2$.
+
+$$
+\int_0^1 x^2\,dx = \frac{1}{3}
+$$
+```
+
+Use a fenced block labeled `mermaid` for a diagram. Click a rendered equation or diagram to reveal its Markdown source while editing.
+
+````markdown
+```mermaid
+flowchart LR
+    Draft --> Review --> Publish
+```
+````
 
 ## Local template plugins
 

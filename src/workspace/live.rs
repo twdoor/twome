@@ -18,6 +18,8 @@ pub(super) struct Block {
     pub(super) heading: Option<u8>,
     pub(super) anchors: Vec<String>,
     pub(super) tasks: Vec<usize>,
+    /// Where the first rendered formula or diagram starts in the transformed Markdown.
+    pub(super) rendered_source: Option<usize>,
     pub(super) nodes: Vec<MarkdownBlock>,
 }
 
@@ -105,6 +107,7 @@ impl Document {
                     heading,
                     anchors,
                     tasks,
+                    rendered_source: rendered_source(node),
                     nodes,
                 }
             })
@@ -137,6 +140,16 @@ impl Block {
             }
             _ => true,
         }
+    }
+}
+
+fn rendered_source(node: &mdast::Node) -> Option<usize> {
+    match node {
+        mdast::Node::InlineMath(_) | mdast::Node::Math(_) => Some(node.position().start),
+        mdast::Node::Code(code) if matches!(code.lang.as_deref(), Some("math" | "mermaid")) => {
+            Some(code.position.start)
+        }
+        _ => node.children()?.iter().find_map(rendered_source),
     }
 }
 
@@ -275,4 +288,71 @@ fn extended_markdown_retains_rendered_styles_and_source_positions() {
         matches!(blocks.next(), Some(MarkdownBlock::Code { text, .. })
         if text.trim_end() == "==code== H~2~O X^2^")
     );
+}
+
+#[test]
+fn tex_and_mermaid_keep_their_source_in_a_vault_with_wiki_links() {
+    let root = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(root.path()).unwrap();
+    let oak = vault.create(crate::vault::Kind::Wiki, "Oak").unwrap();
+    let source = r"Oak and $\text{Oak}$. Also \(\text{Oak}\).
+
+$$
+\text{Oak and [[Oak]]} == x
+$$
+
+\[
+\text{Oak}^2
+\]
+
+```mermaid
+flowchart LR
+    A[Oak] --> B
+```";
+    let path = Path::new("Page.md");
+    let mentions = vault.mentions(path, source);
+    assert_eq!(mentions.len(), 1);
+    assert_eq!(mentions[0].target, oak);
+    assert_eq!(mentions[0].span, 0..3);
+    assert!(written_links(source).is_empty());
+
+    let doc = Document::read(&vault, path, source);
+    let [inline, display, bracket, mermaid] = doc.blocks.as_slice() else {
+        panic!("expected four Markdown blocks");
+    };
+    let [MarkdownBlock::Paragraph(paragraph)] = inline.nodes.as_slice() else {
+        panic!("expected inline formulas");
+    };
+    assert_eq!(
+        paragraph
+            .styles
+            .iter()
+            .filter(|(_, style)| *style == Style::Math)
+            .map(|(range, _)| &paragraph.text[range.clone()])
+            .collect::<Vec<_>>(),
+        [r"\text{Oak}", r"\text{Oak}"],
+    );
+    assert!(
+        matches!(display.nodes.as_slice(), [MarkdownBlock::Math(tex)]
+        if tex == r"\text{Oak and [[Oak]]} == x")
+    );
+    assert!(
+        matches!(bracket.nodes.as_slice(), [MarkdownBlock::Math(tex)]
+        if tex == r"\text{Oak}^2")
+    );
+    assert!(
+        matches!(mermaid.nodes.as_slice(), [MarkdownBlock::Code { language, text, .. }]
+        if language.as_deref() == Some("mermaid") && text.contains("A[Oak] --> B"))
+    );
+    for (block, written) in [
+        (inline, "$"),
+        (display, "$$"),
+        (bracket, r"\["),
+        (mermaid, "```"),
+    ] {
+        assert_eq!(
+            (doc.source_offset)(block.rendered_source.unwrap()),
+            source.find(written).unwrap(),
+        );
+    }
 }

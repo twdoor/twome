@@ -561,7 +561,7 @@ impl Workspace {
                                 }));
                                 positions.push((line.width, start + span.end));
                             }
-                            geometry.add_blank(bounds, positions);
+                            geometry.add_region(bounds, positions);
                         },
                         |_, _, _, _| {},
                     )
@@ -603,9 +603,13 @@ impl Workspace {
                 MarkdownBlock::Paragraph(paragraph) => Some(paragraph),
                 _ => None,
             });
-            let decorate = style.drop_cap && !opening_seen && opening.is_some();
+            let decorate = style.drop_cap
+                && !opening_seen
+                && opening.is_some()
+                && block.rendered_source.is_none();
             opening_seen |= opening.is_some();
             let id = SharedString::from(format!("{index}/{}/{}", slot, path.display()));
+            let preview_id = (ElementId::from(id.clone()), "preview");
             let child = if literal {
                 let mut raw = text[block.span.clone()].to_owned();
                 if raw.is_empty() || raw.ends_with('\n') {
@@ -709,6 +713,38 @@ impl Workspace {
                     .into_any_element()
             } else {
                 render_blocks(index, &block.nodes).into_any_element()
+            };
+            let child = if !literal && let Some(at) = block.rendered_source {
+                let offset = (document.source_offset)(at);
+                div()
+                    .id(preview_id)
+                    .debug_selector(move || format!("markdown-preview-{index}"))
+                    .relative()
+                    .child(child)
+                    .when_some(handlers.point.clone(), |block, (_, point)| {
+                        block.on_click(move |event, window, cx| {
+                            if !event.modifiers().modified() {
+                                cx.stop_propagation();
+                                point(at, window, cx);
+                            }
+                        })
+                    })
+                    .children(geometry.clone().map(|geometry| {
+                        canvas(
+                            move |bounds, _, _| {
+                                geometry.add_region(
+                                    bounds,
+                                    vec![(bounds.size.width / 2., start + offset)],
+                                );
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .inset_0()
+                    }))
+                    .into_any_element()
+            } else {
+                child
             };
             let child = if let Some((target_index, target)) = anchor
                 && index == target_index
@@ -963,6 +999,144 @@ fn clicking_markdown_tasks_toggles_the_source_without_moving_the_caret(
         std::fs::read_to_string(directory.path().join(page)).unwrap(),
         "- [ ] Parent\n  - [ ] Child\n\nAfter",
     );
+}
+
+#[gpui::test]
+fn rendered_math_and_mermaid_open_their_source_at_the_clicked_block(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = crate::vault::Vault::open(directory.path()).unwrap();
+    let page = vault.create(crate::vault::Kind::Wiki, "Research").unwrap();
+    vault
+        .save(
+            &page,
+            r"# Research
+
+The fraction $\frac{1}{2}$ is inline.
+
+$$
+\sum_{k=1}^n k
+$$
+
+```math
+\frac{a}{b}
+```
+
+```mermaid
+flowchart TB
+    Draft --> Review --> Revise --> Publish
+```
+
+End of the note."
+                .into(),
+        )
+        .unwrap();
+    let source = vault.editor_text(&page, &vault.entries[&page].text);
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(gpui::size(px(1040.), px(900.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx);
+            view.panes[0].close_editor();
+            cx.notify();
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    for (selector, syntax) in [
+        ("markdown-preview-3", "```mermaid"),
+        ("markdown-preview-1", "$$"),
+        ("markdown-preview-2", "```math"),
+        ("markdown-preview-0", r"$\frac"),
+    ] {
+        let offset = source.find(syntax).unwrap();
+        app.run_until_parked();
+        app.update(|window, cx| window.simulate_next_frame(cx));
+        assert!(app.debug_bounds("latex-error").is_none());
+        let bounds = app.debug_bounds(selector).expect(syntax);
+        if syntax == "```mermaid" {
+            assert!(bounds.size.height > px(140.), "{bounds:?}");
+        }
+        app.simulate_click(bounds.center(), gpui::Modifiers::default());
+        handle
+            .update(cx, |view, _, cx| {
+                let input = view.panes[0].editor().unwrap().input.read(cx);
+                assert_eq!(input.cursor(), offset, "{syntax}");
+                assert_eq!(input.text(), source);
+            })
+            .unwrap();
+        assert!(app.debug_bounds(selector).is_none());
+    }
+}
+
+#[gpui::test]
+fn rendered_formulas_match_the_writing_font_height(cx: &mut gpui::TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = crate::vault::Vault::open(directory.path()).unwrap();
+    let page = vault.create(crate::vault::Kind::Text, "Formulas").unwrap();
+    vault
+        .save(
+            &page,
+            "Inline $\\rule{1em}{2em}$ math.\n\n$$\n\\rule{1em}{2em}\n$$\n\nEnd.".into(),
+        )
+        .unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(gpui::size(px(1040.), px(720.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx);
+            view.panes[0].close_editor();
+            cx.notify();
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    for setting in ["16", "28"] {
+        let appearance = crate::config::write_preference(
+            config.path(),
+            crate::config::Preference::Size,
+            setting,
+        )
+        .unwrap();
+        let font_size = px(appearance.typography.writing_size);
+        handle
+            .update(cx, |view, _, cx| {
+                view.update_theme(Ok(appearance), cx);
+                cx.notify();
+            })
+            .unwrap();
+        app.run_until_parked();
+        app.update(|window, cx| window.simulate_next_frame(cx));
+        let (height, rem) = handle
+            .update(cx, |view, _, cx| {
+                let text_system = cx.text_system();
+                let font = text_system.resolve_font(&gpui::font(cx.theme().font_family.clone()));
+                let x_height = text_system.x_height(font, font_size);
+                (x_height * (2. / 0.431), view.reading_rem(cx))
+            })
+            .unwrap();
+        let inline = app.debug_bounds("markdown-preview-0").unwrap().size.height;
+        let display = app.debug_bounds("markdown-preview-1").unwrap().size.height;
+        assert!((inline - height).abs() <= px(2.), "{setting}: {inline:?}");
+        assert!(
+            (display - rem - height).abs() <= px(2.),
+            "{setting}: {display:?}"
+        );
+    }
 }
 
 #[gpui::test]

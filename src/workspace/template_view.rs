@@ -192,7 +192,7 @@ fn empty_value(
                 let geometry = visual.geometry.clone();
                 value.child(
                     canvas(
-                        move |bounds, _, _| geometry.add_blank(bounds, vec![(px(0.), offset)]),
+                        move |bounds, _, _| geometry.add_region(bounds, vec![(px(0.), offset)]),
                         |_, _, _, _| {},
                     )
                     .absolute()

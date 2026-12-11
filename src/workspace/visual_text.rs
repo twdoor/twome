@@ -13,7 +13,7 @@ use crate::vault::Vault;
 #[derive(Default)]
 pub(super) struct VisualText {
     runs: RefCell<Vec<Run>>,
-    blanks: RefCell<Vec<Blank>>,
+    regions: RefCell<Vec<Region>>,
     document: RefCell<Option<CachedDocument>>,
     editing_offset: Cell<Option<usize>>,
     pub(super) anchor: Cell<Option<usize>>,
@@ -32,7 +32,7 @@ struct CachedDocument {
     document: Rc<Document>,
 }
 
-struct Blank {
+struct Region {
     bounds: Bounds<Pixels>,
     positions: Vec<(Pixels, usize)>,
 }
@@ -69,11 +69,12 @@ impl VisualText {
 
     pub(super) fn clear(&self) {
         self.runs.borrow_mut().clear();
-        self.blanks.borrow_mut().clear();
+        self.regions.borrow_mut().clear();
     }
 
-    pub(super) fn add_blank(&self, bounds: Bounds<Pixels>, positions: Vec<(Pixels, usize)>) {
-        self.blanks.borrow_mut().push(Blank { bounds, positions });
+    /// Register source positions for an element without a text layout.
+    pub(super) fn add_region(&self, bounds: Bounds<Pixels>, positions: Vec<(Pixels, usize)>) {
+        self.regions.borrow_mut().push(Region { bounds, positions });
     }
 
     pub(super) fn reset_navigation(&self) {
@@ -99,17 +100,17 @@ impl VisualText {
         };
         let runs = self.runs.borrow();
         let best = runs.iter().min_by_key(|run| distance(run.layout.bounds()));
-        if let Some(blank) = self
-            .blanks
+        if let Some(region) = self
+            .regions
             .borrow()
             .iter()
-            .min_by_key(|blank| distance(blank.bounds))
-            && best.is_none_or(|run| distance(blank.bounds) < distance(run.layout.bounds()))
+            .min_by_key(|region| distance(region.bounds))
+            && best.is_none_or(|run| distance(region.bounds) < distance(run.layout.bounds()))
         {
-            return blank
+            return region
                 .positions
                 .iter()
-                .min_by_key(|(x, _)| (blank.bounds.left() + *x - at.x).abs())
+                .min_by_key(|(x, _)| (region.bounds.left() + *x - at.x).abs())
                 .map(|(_, source)| *source);
         }
         let run = best?;
@@ -124,11 +125,15 @@ impl VisualText {
     }
 
     pub(super) fn caret(&self, offset: usize) -> Option<Bounds<Pixels>> {
-        for blank in self.blanks.borrow().iter() {
-            if let Some((x, _)) = blank.positions.iter().find(|(_, source)| *source == offset) {
+        for region in self.regions.borrow().iter() {
+            if let Some((x, _)) = region
+                .positions
+                .iter()
+                .find(|(_, source)| *source == offset)
+            {
                 return Some(Bounds::new(
-                    blank.bounds.origin + point(*x, px(0.)),
-                    size(px(1.5), blank.bounds.size.height),
+                    region.bounds.origin + point(*x, px(0.)),
+                    size(px(1.5), region.bounds.size.height),
                 ));
             }
         }
@@ -166,10 +171,10 @@ impl VisualText {
                 (0..rows).map(move |row| top + height * (row as f32 + 0.5))
             })
             .chain(
-                self.blanks
+                self.regions
                     .borrow()
                     .iter()
-                    .map(|blank| blank.bounds.center().y),
+                    .map(|region| region.bounds.center().y),
             )
             .filter(|y| {
                 if down {

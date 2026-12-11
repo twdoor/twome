@@ -1,5 +1,5 @@
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     collections::BTreeSet,
     path::{Path, PathBuf},
     rc::Rc,
@@ -10,11 +10,12 @@ use gpui::{App, AppContext, Context, Entity, KeyDownEvent, Keystroke, Subscripti
 
 use super::activity::writing_words;
 use super::markdown_view::CaretReveal;
-use super::{AUTOSAVE, Form, Page, Workspace, prose_start};
+use super::pairs::Pairs;
+use super::{AUTOSAVE, Page, Workspace, prose_start};
 use crate::{
     templates::{self, DocumentView},
     vault::{
-        ChapterCreation, ChapterListEdit, Kind, NextChapter, OpenedChapter, Vault, text_title_end,
+        ChapterCreation, ChapterListEdit, Kind, OpenedChapter, PlannedChapter, Vault, text_title_end,
     },
 };
 
@@ -24,6 +25,7 @@ pub(super) struct Editor {
     pub(super) reveal: Rc<Cell<Option<CaretReveal>>>,
     pub(super) visual: Rc<super::visual_text::VisualText>,
     pub(super) completion: Cell<super::link_completion::Selection>,
+    pairs: RefCell<Pairs>,
     baseline: String,
     pub(super) wiki_saved_source: Option<String>,
     edit_count: u64,
@@ -34,8 +36,10 @@ pub(super) struct EnterSequence {
     pub(super) stage: u8,
     pub(super) start: usize,
     pub(super) end: usize,
-    replaced: String,
 }
+
+const PARAGRAPH_BREAK: &str = "\n\n";
+const PAGE_BREAK: &str = "\n\n***\n\n";
 
 #[derive(Default)]
 pub(super) struct ChapterHistory {
@@ -54,7 +58,6 @@ enum ChapterEdit {
     Create(ChapterCreation),
     Attach(ChapterListEdit),
     Remove(ChapterListEdit),
-    Visit,
 }
 
 struct ChapterPosition {
@@ -87,7 +90,6 @@ impl ChapterEdit {
         match self {
             Self::Create(creation) => creation.touches(path),
             Self::Attach(change) | Self::Remove(change) => change.touches(path),
-            Self::Visit => false,
         }
     }
 }
@@ -416,7 +418,9 @@ impl Workspace {
                     let pane = &mut view.panes[slot];
                     let editor = pane.editors.get_mut(&event_path).unwrap();
                     editor.completion.set(Default::default());
-                    let count = input.read(cx).edits().0;
+                    let field = input.read(cx);
+                    editor.pairs.get_mut().changed(field);
+                    let count = field.edits().0;
                     if editor.edit_count != count {
                         editor.edit_count = count;
                         pane.chapter_history.redo.clear();
@@ -448,6 +452,7 @@ impl Workspace {
                 reveal: Rc::default(),
                 visual: Rc::default(),
                 completion: Cell::default(),
+                pairs: RefCell::default(),
                 baseline,
                 wiki_saved_source,
                 edit_count: 0,
@@ -526,41 +531,28 @@ impl Workspace {
                 editor.visual.reset_navigation();
                 cx.notify();
             }
-            if editor.wiki_saved_source.is_some() {
-                let modifiers = key.modifiers;
-                if key.key == "enter"
-                    && !modifiers.control
-                    && !modifiers.alt
-                    && !modifiers.platform
-                    && !modifiers.function
-                {
-                    let field = editor.input.read(cx);
-                    let newline = if field.text().contains("\r\n") {
-                        "\r\n"
-                    } else {
-                        "\n"
-                    };
-                    let replacement = if modifiers.shift {
-                        format!("  {newline}")
-                    } else {
-                        format!("{newline}{newline}")
-                    };
-                    editor
-                        .input
-                        .update(cx, |input, cx| input.insert(&replacement, cx));
-                    return true;
-                }
-                if key.key == "tab"
-                    && !modifiers.control
-                    && !modifiers.platform
-                    && !modifiers.alt
-                    && !modifiers.function
-                {
-                    let input = editor.input.clone();
-                    Self::tab_wiki_block(&input, modifiers.shift, cx);
-                    return true;
-                }
-                return false;
+            if self.form.is_none()
+                && self.context_menu.is_none()
+                && editor.pairs.borrow_mut().key(key, &editor.input, cx)
+            {
+                pane.enter = None;
+                pane.chapter_history.backspace = false;
+                return true;
+            }
+            let modifiers = key.modifiers;
+            if editor.wiki_saved_source.is_some()
+                && key.key == "tab"
+                && !modifiers.control
+                && !modifiers.platform
+                && !modifiers.alt
+                && !modifiers.function
+            {
+                let input = editor.input.clone();
+                Self::tab_wiki_block(&input, modifiers.shift, cx);
+                return true;
+            }
+            if self.manuscript_editor(slot).is_none() {
+                break;
             }
             let backspace = key.key == "backspace" && !key.modifiers.modified();
             let history_key = key.key == "z" && key.modifiers.secondary(cx) && !key.modifiers.alt;
@@ -570,7 +562,7 @@ impl Workspace {
                     return true;
                 }
             } else {
-                pane.chapter_history.backspace = false;
+                self.panes[slot].chapter_history.backspace = false;
                 if history_key && self.step_chapter_history(slot, key.modifiers.shift, window, cx) {
                     return true;
                 }
@@ -592,7 +584,6 @@ impl Workspace {
         if std::mem::take(&mut pane.chapter_history.backspace)
             && pane.chapter_history.undo.last().is_some_and(|step| {
                 field.selection() == step.after.selection
-                    && !(matches!(step.edit, ChapterEdit::Visit) && empty_prose(field))
             })
             && self.step_chapter_history(slot, false, window, cx)
         {
@@ -688,7 +679,6 @@ impl Workspace {
                 ChapterEdit::Attach(change) | ChapterEdit::Remove(change) => {
                     vault.apply_chapter_list_edit(change, redo)
                 }
-                ChapterEdit::Visit => Ok(()),
             }
         };
         if let Err(error) = result {
@@ -809,18 +799,12 @@ impl Workspace {
         }
     }
 
-    fn manuscript_editor(&self, slot: usize) -> Option<&Editor> {
+    pub(super) fn manuscript_editor(&self, slot: usize) -> Option<&Editor> {
         let pane = &self.panes[slot];
         let editor = pane.editor()?;
         let current = pane.document()?;
         (current != editor.path && self.vault.as_ref()?.entries[current].kind == Kind::Manuscript)
             .then_some(editor)
-    }
-
-    pub(super) fn next_manuscript_chapter(&self, slot: usize) -> Option<NextChapter> {
-        let current = &self.manuscript_editor(slot)?.path;
-        let book = self.panes[slot].document()?;
-        self.vault.as_ref()?.next_chapter(book, current)
     }
 
     fn remove_empty_chapter(
@@ -911,14 +895,13 @@ impl Workspace {
         }
     }
 
-    pub(super) fn choose_chapter_break(
+    pub(super) fn split_current_chapter(
         &mut self,
         slot: usize,
-        create: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.form != Some((slot, Form::ChapterBreak)) || !self.save_linked_outline(slot, cx) {
+        if !self.save_linked_outline(slot, cx) {
             return;
         }
         let Some(before) = ChapterPosition::capture(&self.panes[slot], cx) else {
@@ -929,85 +912,99 @@ impl Workspace {
         };
         let current = editor.path.clone();
         let input = editor.input.clone();
-        let book = self.panes[slot].document().unwrap().to_owned();
+        let book = before.document.clone();
         let vault = self.vault.as_mut().unwrap();
         let field = input.read(cx);
         let selection = field.selection();
-        let words_before = create.then(|| writing_words(&vault.entries[&current].text));
-        let result = if create {
-            let source = &vault.entries[&current].text;
-            let mut head = field.text()[..selection.start].to_owned();
-            let split_at = templates::restore_binding(source, &mut head) + selection.start;
-            vault
-                .split_chapter(
-                    &book,
-                    &current,
-                    head,
-                    field.text()[selection.end..].to_owned(),
-                )
-                .map(|mut creation| {
-                    creation.restore_selection(split_at, &field.text()[selection.clone()]);
-                    Some(OpenedChapter::Created(creation))
-                })
-        } else {
-            vault.open_next_chapter(&book, &current)
-        };
-        match result {
-            Ok(Some(opened)) => {
-                let (path, edit) = match opened {
-                    OpenedChapter::Linked(path) => (path, ChapterEdit::Visit),
-                    OpenedChapter::Attached { path, change } => (path, ChapterEdit::Attach(change)),
-                    OpenedChapter::Created(creation) => {
-                        (creation.path.clone(), ChapterEdit::Create(creation))
-                    }
-                };
-                let words = words_before.map(|before| {
-                    writing_words(&vault.entries[&current].text)
-                        + writing_words(&vault.entries[&path].text)
-                        - before
-                });
-                if create {
-                    self.panes[slot].editors.remove(&current);
-                }
-                self.status = None;
-                self.sync_manuscript_editors(slot, window, cx);
-                self.close_form(window, cx);
-                // The next chapter is already in the manuscript, so keep the pane and scroll to it.
-                let caret = if matches!(edit, ChapterEdit::Create(_)) {
-                    0
-                } else {
-                    let source = &self.vault.as_ref().unwrap().entries[&path].text;
-                    prose_start(templates::without_binding(source))
-                };
-                self.start_editor(slot, path, Some(caret), window, cx);
-                self.record_chapter_step(slot, before, edit, cx);
-                if let Some(words) = words {
-                    self.record_vault_work(words, cx);
-                }
+        let source = &vault.entries[&current].text;
+        let words_before = writing_words(source);
+        let mut head = field.text()[..selection.start].to_owned();
+        let split_at = templates::restore_binding(source, &mut head) + selection.start;
+        let tail = field.text()[selection.end..].to_owned();
+        match vault.split_chapter(&book, &current, head, tail) {
+            Ok(mut creation) => {
+                creation.restore_selection(split_at, &field.text()[selection]);
+                let path = creation.path.clone();
+                let words = writing_words(&vault.entries[&current].text)
+                    + writing_words(&vault.entries[&path].text)
+                    - words_before;
+                self.panes[slot].editors.remove(&current);
+                self.open_changed_chapter(
+                    slot,
+                    path,
+                    before,
+                    ChapterEdit::Create(creation),
+                    window,
+                    cx,
+                );
+                self.record_vault_work(words, cx);
             }
-            Ok(None) => {}
             Err(error) => self.set_status(error, cx),
         }
     }
 
-    fn prose_editor(&self, slot: usize) -> Option<&Editor> {
-        let editor = self.panes[slot].editor()?;
-        let entry = &self.vault.as_ref()?.entries[&editor.path];
-        (matches!(
-            self.templates.view(entry),
-            DocumentView::Markdown { prose: true }
-        ) || self.manuscript_editor(slot).is_some())
-        .then_some(editor)
+    pub(super) fn start_outline_chapter(
+        &mut self,
+        slot: usize,
+        book: &Path,
+        planned: &PlannedChapter,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.panes[slot].document() != Some(book)
+            || !self.save_pane(slot, cx)
+            || !self.save_linked_outline(slot, cx)
+        {
+            return;
+        }
+        let Some(before) = ChapterPosition::capture(&self.panes[slot], cx) else {
+            return;
+        };
+        let vault = self.vault.as_mut().unwrap();
+        let (path, edit) = match vault.start_planned_chapter(book, planned) {
+            Ok(OpenedChapter::Attached { path, change }) => (path, ChapterEdit::Attach(change)),
+            Ok(OpenedChapter::Created(creation)) => {
+                (creation.path.clone(), ChapterEdit::Create(creation))
+            }
+            Err(error) => {
+                self.set_status(error, cx);
+                return;
+            }
+        };
+        self.sync_index_editor(1 - slot, cx);
+        self.sync_manuscript_editors(1 - slot, window, cx);
+        self.open_changed_chapter(slot, path, before, edit, window, cx);
     }
 
-    pub(super) fn handle_editor_key(
+    fn open_changed_chapter(
+        &mut self,
+        slot: usize,
+        path: PathBuf,
+        before: ChapterPosition,
+        edit: ChapterEdit,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.status = None;
+        self.sync_manuscript_editors(slot, window, cx);
+        let caret = if matches!(edit, ChapterEdit::Create(_)) {
+            0
+        } else {
+            let source = &self.vault.as_ref().unwrap().entries[&path].text;
+            prose_start(templates::without_binding(source))
+        };
+        self.start_editor(slot, path, Some(caret), window, cx);
+        self.record_chapter_step(slot, before, edit, cx);
+    }
+
+    pub(super) fn handle_manuscript_key(
         &mut self,
         slot: usize,
         event: &KeyDownEvent,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(editor) = self.prose_editor(slot) else {
+        let Some(editor) = self.manuscript_editor(slot) else {
             return;
         };
         if editor.input.read(cx).focus().is_focused(window)
@@ -1016,22 +1013,18 @@ impl Workspace {
         {
             cx.stop_propagation();
             if !event.is_held {
-                self.write_enter(slot, window, cx);
+                self.write_manuscript_enter(slot, window, cx);
             }
         }
     }
-    fn write_enter(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(editor) = self.prose_editor(slot) else {
+    fn write_manuscript_enter(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(editor) = self.manuscript_editor(slot) else {
             return;
         };
-        let editor_path = editor.path.clone();
         let input = editor.input.clone();
         let field = input.read(cx);
         let selection = field.selection();
         let text = field.text();
-        let newline = if text.contains("\r\n") { "\r\n" } else { "\n" };
-        let paragraph = format!("{newline}{newline}");
-        let page_break = format!("{paragraph}***{paragraph}");
         let progress = match self.panes[slot].enter.take() {
             Some(sequence)
                 if selection.is_empty()
@@ -1043,76 +1036,26 @@ impl Workspace {
             _ => None,
         };
         match progress {
-            None => {
-                let replaced = text[selection.clone()].to_owned();
-                input.update(cx, |input, cx| input.insert(&paragraph, cx));
+            None | Some(EnterSequence { stage: 2, .. }) => {
+                input.update(cx, |input, cx| input.insert(PARAGRAPH_BREAK, cx));
                 self.panes[slot].enter = Some(EnterSequence {
                     stage: 1,
                     start: selection.start,
-                    end: selection.start + paragraph.len(),
-                    replaced,
+                    end: selection.start + PARAGRAPH_BREAK.len(),
                 });
             }
-            Some(sequence) if sequence.stage == 1 => {
+            Some(sequence) => {
                 input
                     .read(cx)
                     .focus()
                     .clone()
                     .dispatch_action(&Undo, window, cx);
-                input.update(cx, |input, cx| input.insert(&page_break, cx));
+                input.update(cx, |input, cx| input.insert(PAGE_BREAK, cx));
                 self.panes[slot].enter = Some(EnterSequence {
                     stage: 2,
                     start: sequence.start,
-                    end: sequence.start + page_break.len(),
-                    replaced: sequence.replaced,
+                    end: sequence.start + PAGE_BREAK.len(),
                 });
-            }
-            Some(sequence) => {
-                if self.manuscript_editor(slot).is_some() {
-                    input
-                        .read(cx)
-                        .focus()
-                        .clone()
-                        .dispatch_action(&Undo, window, cx);
-                    if self.save_linked_outline(slot, cx) {
-                        self.show_form(slot, Form::ChapterBreak, window, cx);
-                    }
-                    return;
-                }
-                let field = input.read(cx);
-                let head = field.text()[..sequence.start].to_owned();
-                let tail = field.text()[sequence.end..].to_owned();
-                let vault = self.vault.as_mut().unwrap();
-                let words_before = writing_words(&vault.entries[&editor_path].text);
-                match vault.split_text(&editor_path, head, tail) {
-                    Ok(mut creation) => {
-                        creation.restore_selection(sequence.start, &sequence.replaced);
-                        let path = creation.path.clone();
-                        let words = writing_words(&vault.entries[&editor_path].text)
-                            + writing_words(&vault.entries[&path].text) - words_before;
-                        let selection = sequence.start..sequence.start + sequence.replaced.len();
-                        let before = ChapterPosition {
-                            document: editor_path.clone(),
-                            editor: Some(editor_path.clone()),
-                            selection,
-                            text: Some(format!(
-                                "{}{}{}",
-                                &field.text()[..sequence.start],
-                                sequence.replaced,
-                                &field.text()[sequence.end..]
-                            )),
-                        };
-                        let history = std::mem::take(&mut self.panes[slot].chapter_history);
-                        self.panes[slot].editors.remove(&editor_path);
-                        self.status = None;
-                        self.open_document(slot, path.clone(), window, cx);
-                        self.start_editor(slot, path, Some(0), window, cx);
-                        self.panes[slot].chapter_history = history;
-                        self.record_chapter_step(slot, before, ChapterEdit::Create(creation), cx);
-                        self.record_vault_work(words, cx);
-                    }
-                    Err(error) => self.set_status(error, cx),
-                }
             }
         }
     }
@@ -1129,8 +1072,8 @@ impl EnterSequence {
     fn matches(&self, text: &str) -> bool {
         let inserted = text.get(self.start..self.end);
         match self.stage {
-            1 => matches!(inserted, Some("\n\n" | "\r\n\r\n")),
-            _ => matches!(inserted, Some("\n\n***\n\n" | "\r\n\r\n***\r\n\r\n")),
+            1 => inserted == Some(PARAGRAPH_BREAK),
+            _ => inserted == Some(PAGE_BREAK),
         }
     }
 }

@@ -1042,7 +1042,6 @@ impl Workspace {
             Form::Attach(_) => "Attach an existing chapter".to_owned(),
             Form::InsertLink => "Insert a link".to_owned(),
             Form::Settings => "Settings".to_owned(),
-            Form::ChapterBreak => "Chapter break".to_owned(),
             Form::OutlineDelete(_) => "Remove outline section?".to_owned(),
             Form::DeleteVaultItem { folder: true, .. } => "Delete folder?".to_owned(),
             Form::DeleteVaultItem { .. } => "Delete file?".to_owned(),
@@ -1055,10 +1054,7 @@ impl Workspace {
             Form::Attach(_) | Form::InsertLink | Form::LinkOutline | Form::RelinkChapter(_)
         );
         let settings = form == Form::Settings;
-        let choice = matches!(
-            form,
-            Form::ChapterBreak | Form::Files | Form::AssignOutlineRow(_)
-        );
+        let choice = matches!(form, Form::Files | Form::AssignOutlineRow(_));
         let body = column().px_5().py_4().gap_3();
         let body = match form {
             Form::Settings => body.child(self.settings_view(
@@ -1093,25 +1089,6 @@ impl Workspace {
                         "The file will move to .twome/trash in this vault. Links to the file may stop working."
                     },
                 )),
-            Form::ChapterBreak => {
-                let next = self.next_manuscript_chapter(slot);
-                body.children(next.as_ref().map(|chapter| {
-                    div().truncate().text_color(colors.fg_muted).child(format!("Next · {}", chapter.title()))
-                }))
-                .child(row().gap_2().children(
-                    ["Next chapter", "New chapter"].into_iter().enumerate().map(|(index, label)| {
-                        let create = index == 1;
-                        div().flex_1().debug_selector(move || format!("chapter-break-option-{index}"))
-                            .child(Button::new(("chapter-break", index), label)
-                            .variant(if create { ButtonVariant::Primary } else { ButtonVariant::Ghost })
-                            .full_width()
-                            .disabled(!create && next.is_none())
-                            .on_click(cx.listener(move |view, _, window, cx| {
-                                view.choose_chapter_break(slot, create, window, cx)
-                            })))
-                    }),
-                ))
-            }
             Form::New(_) | Form::NewChapter | Form::NewOutlineChapter(_) | Form::NewWiki | Form::NewCategory => {
                 let initial_label = match form {
                     Form::New(TemplateKey::Builtin(Kind::Manuscript)) => "Outline (optional)",
@@ -1177,12 +1154,8 @@ impl Workspace {
                 .when(form == Form::Files, |panel| {
                     panel.debug_selector(|| "vault-files-panel".into())
                 })
-                .when(form == Form::ChapterBreak, |panel| {
-                    panel.debug_selector(|| "chapter-break-panel".into())
-                })
                 .max_w(px(match form {
                     Form::Settings => 530.,
-                    Form::ChapterBreak => 310.,
                     Form::Files => 690.,
                     _ if picker => 550.,
                     _ => 460.,

@@ -1,5 +1,21 @@
 use super::*;
 
+pub(crate) enum ManuscriptItem {
+    Section(String),
+    Chapter(usize),
+    Planned(PlannedChapter),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct PlannedChapter {
+    outline: PathBuf,
+    row: usize,
+    row_id: Option<String>,
+    pub(crate) title: String,
+    pub(crate) attachment: Option<PathBuf>,
+    before: usize,
+}
+
 pub(super) fn has_chapter_list(source: &str) -> bool {
     source.lines().any(|line| line.trim() == CHAPTER_LIST)
 }
@@ -62,6 +78,233 @@ fn put_lines_in_slots(
 }
 
 impl Vault {
+    pub(crate) fn manuscript_items(
+        &self,
+        book: &Path,
+        chapters: &[Chapter],
+    ) -> Vec<ManuscriptItem> {
+        let editable = !self.is_export(book);
+        let source = &self.entries[book].text;
+        let mut sections = Vec::new();
+        let mut chapter_sections = vec![None; chapters.len()];
+        let mut assigned = vec![false; chapters.len()];
+        let mut planned: Vec<Vec<_>> = (0..=chapters.len()).map(|_| Vec::new()).collect();
+        let included: HashSet<_> = chapters
+            .iter()
+            .filter_map(|chapter| chapter.path.as_ref())
+            .collect();
+
+        for (outline_index, path) in self.outlines(book).into_iter().enumerate() {
+            let plan = Outline::read(self, &path);
+            let outline_source = &self.entries[&path].text;
+            let mut first_at_row = vec![None; plan.rows.len()];
+            let mut groups = Vec::with_capacity(plan.rows.len());
+            let mut rows_by_id = HashMap::new();
+            let mut rows_by_chapter = HashMap::new();
+            for (index, row) in plan.rows.iter().enumerate() {
+                if let Some(id) = row.id.as_deref() {
+                    rows_by_id.entry(id).or_insert(index);
+                }
+                for chapter in &row.chapters {
+                    rows_by_chapter.entry(chapter.as_path()).or_insert(index);
+                }
+                let group = if let Some(parent) = row.parent {
+                    groups[parent]
+                } else if plan
+                    .rows
+                    .get(index + 1)
+                    .is_some_and(|child| child.parent == Some(index))
+                {
+                    let title = plan.title(index, outline_source);
+                    (!title.is_empty()).then(|| {
+                        let group = sections.len();
+                        sections.push(title);
+                        group
+                    })
+                } else {
+                    None
+                };
+                groups.push(group);
+            }
+            for (index, chapter) in chapters.iter().enumerate() {
+                if assigned[index] {
+                    continue;
+                }
+                let explicit = (outline_index == 0)
+                    .then(|| chapter_row_id(source, chapter))
+                    .flatten()
+                    .and_then(|id| rows_by_id.get(id));
+                if let Some(&row) =
+                    explicit.or_else(|| rows_by_chapter.get(chapter.path.as_deref()?))
+                {
+                    assigned[index] = true;
+                    chapter_sections[index] = groups[row];
+                    first_at_row[row].get_or_insert(index);
+                }
+            }
+            if !editable {
+                continue;
+            }
+
+            // Use the next outline-linked chapter as the insertion point. The
+            // manuscript's existing chapters stay in their own reading order.
+            let mut before = chapters.len();
+            let mut slots = Vec::new();
+            for (row, candidate) in plan.rows.iter().enumerate().rev() {
+                if let Some(index) = first_at_row[row] {
+                    before = index;
+                    continue;
+                }
+                if plan
+                    .rows
+                    .get(row + 1)
+                    .is_some_and(|child| child.parent == Some(row))
+                {
+                    continue;
+                }
+                let attachment = candidate
+                    .chapters
+                    .iter()
+                    .find(|path| !included.contains(*path))
+                    .cloned();
+                if attachment.is_none() && !candidate.chapters.is_empty() {
+                    continue;
+                }
+                let mut title = plan.title(row, outline_source);
+                if title.is_empty()
+                    && let Some(path) = &attachment
+                {
+                    title.clone_from(&self.entries[path].title);
+                }
+                if !title.is_empty() {
+                    slots.push((
+                        groups[row],
+                        PlannedChapter {
+                            outline: path.clone(),
+                            row,
+                            row_id: candidate.id.clone(),
+                            title,
+                            attachment,
+                            before,
+                        },
+                    ));
+                }
+            }
+            for (group, slot) in slots.into_iter().rev() {
+                planned[slot.before].push((group, slot));
+            }
+        }
+
+        let mut items = Vec::new();
+        let mut previous = None;
+        let mut push = |group: Option<usize>, item| {
+            if group != previous
+                && let Some(index) = group
+            {
+                items.push(ManuscriptItem::Section(sections[index].clone()));
+            }
+            previous = group;
+            items.push(item);
+        };
+        for (index, slots) in planned.into_iter().enumerate() {
+            for (group, slot) in slots {
+                push(group, ManuscriptItem::Planned(slot));
+            }
+            if index < chapters.len() {
+                push(chapter_sections[index], ManuscriptItem::Chapter(index));
+            }
+        }
+        items
+    }
+
+    pub(crate) fn start_planned_chapter(
+        &mut self,
+        book: &Path,
+        target: &PlannedChapter,
+    ) -> Result<OpenedChapter> {
+        ensure!(
+            !self.is_export(book),
+            "Convert the manuscript to chapter links first"
+        );
+        self.materialize_chapters(book)?;
+        let chapters = self.chapters(book);
+        let planned = self
+            .manuscript_items(book, &chapters)
+            .into_iter()
+            .find_map(|item| {
+                let ManuscriptItem::Planned(plan) = item else {
+                    return None;
+                };
+                let same_row = match target.row_id.as_deref() {
+                    Some(id) => plan.row_id.as_deref() == Some(id),
+                    None => plan.row == target.row,
+                };
+                (plan.outline == target.outline
+                    && same_row
+                    && plan.title == target.title
+                    && plan.attachment == target.attachment)
+                    .then_some(plan)
+            })
+            .context("The planned chapter changed")?;
+        let next = chapters.get(planned.before);
+        let folder = next
+            .and_then(|chapter| chapter.path.as_deref())
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Self::chapter_folder(book));
+        let path = match planned.attachment.clone() {
+            Some(path) => path,
+            None => self.planned_chapter_path(folder, &planned.title)?,
+        };
+        let previous = &self.entries[&planned.outline].text;
+        let mut outline = Outline::read(self, &planned.outline).with_row_ids(previous);
+        let structure = Outline::parse(self, &planned.outline, &outline);
+        let row_id = structure.rows[planned.row]
+            .id
+            .as_deref()
+            .context("The outline row changed")?;
+        let link = manuscript_chapter_link(
+            book,
+            &path,
+            &planned.title,
+            (self.outline(book).as_ref() == Some(&planned.outline)).then_some(row_id),
+        );
+        let mut manuscript = self.entries[book].text.clone();
+        if let Some(next) = next {
+            let prefix = chapter_list_prefix(chapter_line(&manuscript, next)).unwrap_or("- ");
+            let newline = if manuscript.contains("\r\n") {
+                "\r\n"
+            } else {
+                "\n"
+            };
+            let line = format!("{prefix}{link}{newline}");
+            manuscript.insert_str(next.line.start, &line);
+        } else {
+            insert_manuscript_link(&mut manuscript, &link);
+        }
+        let mut changes = vec![self.chapter_change(book, manuscript)];
+        if planned.attachment.is_none() {
+            let link = full_wikilink(&planned.outline, &path, &planned.title);
+            outline = structure.attach(&outline, planned.row, &link)?;
+        }
+        if outline != *previous {
+            changes.push(self.chapter_change(&planned.outline, outline));
+        }
+        if planned.attachment.is_some() {
+            self.save_chapter_changes(&changes)?;
+            Ok(OpenedChapter::Attached {
+                path,
+                change: ChapterListEdit { changes },
+            })
+        } else {
+            self.create_linked_chapter(&changes, &path, String::new())?;
+            Ok(OpenedChapter::Created(ChapterCreation {
+                path,
+                changes,
+                text: String::new(),
+            }))
+        }
+    }
+
     pub(super) fn chapter_link(&self, book: &Path, chapter: &Path, row: Option<&str>) -> String {
         let title = &self.entries[chapter].title;
         manuscript_chapter_link(book, chapter, title, row)
@@ -545,76 +788,4 @@ impl Vault {
         self.save(book, updated)
     }
 
-    pub(super) fn next_listed_chapter(
-        &self,
-        book: &Path,
-        chapters: &[Chapter],
-        index: usize,
-    ) -> Option<NextChapter> {
-        let following = chapters[index + 1..]
-            .iter()
-            .find(|chapter| chapter.path.is_some());
-        if let Some(path) = self.outline(book) {
-            let plan = Outline::read(self, &path);
-            let source = &self.entries[book].text;
-            let row_number = |chapter| {
-                chapter_row_id(source, chapter)
-                    .and_then(|id| {
-                        plan.rows
-                            .iter()
-                            .position(|row| row.id.as_deref() == Some(id))
-                    })
-                    .or_else(|| plan.chapter_row(chapter.path.as_deref()?))
-            };
-            if let Some(current) = row_number(&chapters[index]) {
-                let end = following.map_or(Some(plan.rows.len()), row_number);
-                if let Some(end) = end {
-                    let occupied: HashSet<_> = chapters.iter().filter_map(row_number).collect();
-                    for row in current + 1..end {
-                        let candidate = &plan.rows[row];
-                        let has_children = plan
-                            .rows
-                            .get(row + 1)
-                            .is_some_and(|child| child.parent == Some(row));
-                        if candidate.depth == plan.rows[current].depth
-                            && !has_children
-                            && !occupied.contains(&row)
-                        {
-                            let attachment = candidate
-                                .chapters
-                                .iter()
-                                .find(|path| {
-                                    !chapters
-                                        .iter()
-                                        .any(|chapter| chapter.path.as_ref() == Some(*path))
-                                })
-                                .cloned();
-                            if attachment.is_none() && !candidate.chapters.is_empty() {
-                                continue;
-                            }
-                            let mut title = plan.title(row, &self.entries[&path].text);
-                            if title.is_empty()
-                                && let Some(chapter) = &attachment
-                            {
-                                title.clone_from(&self.entries[chapter].title);
-                            }
-                            if !title.is_empty() {
-                                return Some(NextChapter::Planned {
-                                    outline: path,
-                                    row,
-                                    title,
-                                    attachment,
-                                });
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        let chapter = following?;
-        Some(NextChapter::Linked {
-            path: chapter.path.clone()?,
-            title: chapter.title.clone(),
-        })
-    }
 }

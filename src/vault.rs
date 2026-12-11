@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{OnceCell, RefCell},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     fs,
     io::{ErrorKind, Write},
@@ -10,6 +10,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, bail, ensure};
+use ely_documents::{markdown_tree, mdast::Node};
 use percent_encoding::{
     AsciiSet, CONTROLS, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode,
 };
@@ -26,6 +27,7 @@ mod files;
 mod manuscripts;
 
 use manuscripts::{has_chapter_list, manuscript_chapter_link};
+pub(crate) use manuscripts::{ManuscriptItem, PlannedChapter};
 
 const BYOK_EXPORT: &str = "<!-- twome: byok export -->";
 const BYOK_SNAPSHOTS: &str = "<!-- twome: byok snapshots ";
@@ -182,7 +184,6 @@ impl ChapterListEdit {
 }
 
 pub enum OpenedChapter {
-    Linked(PathBuf),
     Attached {
         path: PathBuf,
         change: ChapterListEdit,
@@ -204,27 +205,6 @@ impl ChapterCreation {
     pub fn restore_selection(&mut self, at: usize, text: &str) {
         // Splits record the source chapter first.
         self.changes[0].before.insert_str(at, text);
-    }
-}
-
-pub enum NextChapter {
-    Linked {
-        path: PathBuf,
-        title: String,
-    },
-    Planned {
-        outline: PathBuf,
-        row: usize,
-        title: String,
-        attachment: Option<PathBuf>,
-    },
-}
-
-impl NextChapter {
-    pub fn title(&self) -> &str {
-        match self {
-            Self::Linked { title, .. } | Self::Planned { title, .. } => title,
-        }
     }
 }
 
@@ -859,6 +839,7 @@ impl Vault {
 
     pub fn mentions(&self, from: &Path, text: &str) -> Vec<Mention> {
         let mut mentions = Vec::new();
+        let in_math = math_intersections(text);
         let mut omitted = 0usize;
         let mut explicit = None;
         for (event, span) in markdown(text) {
@@ -867,7 +848,7 @@ impl Vault {
                     link_type: LinkType::WikiLink { .. },
                     dest_url,
                     ..
-                }) if omitted == 0 => {
+                }) if omitted == 0 && !in_math(span.start..span.start + 1) => {
                     explicit = self.resolve(from, &dest_url, true).map(|target| Mention {
                         label: wiki_label(&text[span.clone()]).to_owned(),
                         span,
@@ -893,16 +874,20 @@ impl Vault {
                     };
                     let segment = &text[span.clone()];
                     for found in pattern.find_iter(segment) {
-                        let left = text[..span.start + found.start()].chars().next_back();
-                        let right = text[span.start + found.end()..].chars().next();
-                        if left.is_some_and(word_char) || right.is_some_and(word_char) {
+                        let range = span.start + found.start()..span.start + found.end();
+                        let left = text[..range.start].chars().next_back();
+                        let right = text[range.end..].chars().next();
+                        if left.is_some_and(word_char)
+                            || right.is_some_and(word_char)
+                            || in_math(range.clone())
+                        {
                             continue;
                         }
                         if let Some(target) = self.match_wiki_name(from, found.as_str())
                             && target != from
                         {
                             mentions.push(Mention {
-                                span: span.start + found.start()..span.start + found.end(),
+                                span: range,
                                 target: target.clone(),
                                 label: found.as_str().to_owned(),
                                 automatic: true,
@@ -1073,148 +1058,12 @@ impl Vault {
         chapters
     }
 
-    pub fn next_chapter(&self, manuscript: &Path, current: &Path) -> Option<NextChapter> {
-        let chapters = self.chapters(manuscript);
-        let index = chapters
-            .iter()
-            .position(|chapter| chapter.path.as_deref() == Some(current))?;
-        if has_chapter_list(&self.entries[manuscript].text) && !self.is_export(manuscript) {
-            return self.next_listed_chapter(manuscript, &chapters, index);
-        }
-        let outline_path = chapters[index]
-            .line
-            .is_empty()
-            .then(|| self.outline(manuscript))
-            .flatten();
-        let mut following = chapters
-            .into_iter()
-            .skip(index + 1)
-            .filter_map(|chapter| Some((chapter.path?, chapter.title)));
-        if let Some(path) = outline_path {
-            let outline = Outline::read(self, &path);
-            if let Some(index) = outline.chapter_row(current) {
-                let current = &outline.rows[index];
-                // Older outlines may have multiple attached files on a single row.
-                let next = following.find(|(path, _)| !current.chapters.contains(path));
-                let end = next
-                    .as_ref()
-                    .and_then(|(path, _)| outline.chapter_row(path))
-                    .unwrap_or(outline.rows.len());
-                for row in index + 1..end {
-                    let candidate = &outline.rows[row];
-                    let has_children = outline
-                        .rows
-                        .get(row + 1)
-                        .is_some_and(|child| child.parent == Some(row));
-                    if candidate.depth == current.depth
-                        && candidate.chapters.is_empty()
-                        && !has_children
-                    {
-                        let title = outline.title(row, &self.entries[&path].text);
-                        if !title.is_empty() {
-                            return Some(NextChapter::Planned {
-                                outline: path,
-                                row,
-                                title,
-                                attachment: None,
-                            });
-                        }
-                    }
-                }
-                return next.map(|(path, title)| NextChapter::Linked { path, title });
-            }
-        }
-        following
-            .next()
-            .map(|(path, title)| NextChapter::Linked { path, title })
-    }
-
-    pub fn open_next_chapter(
-        &mut self,
-        manuscript: &Path,
-        current: &Path,
-    ) -> Result<Option<OpenedChapter>> {
-        if !self.is_export(manuscript) {
-            self.materialize_chapters(manuscript)?;
-        }
-        match self.next_chapter(manuscript, current) {
-            None => Ok(None),
-            Some(NextChapter::Linked { path, .. }) => Ok(Some(OpenedChapter::Linked(path))),
-            Some(NextChapter::Planned {
-                outline,
-                row,
-                title,
-                attachment,
-            }) => {
-                let reuse = attachment.is_some();
-                let path = match attachment {
-                    Some(path) => path,
-                    None => self.planned_chapter_path(current, &title)?,
-                };
-                let source = &self.entries[&outline].text;
-                let structure = Outline::read(self, &outline);
-                let changes = if has_chapter_list(&self.entries[manuscript].text) {
-                    let updated_outline = structure.with_row_ids(source);
-                    let updated_structure = Outline::parse(self, &outline, &updated_outline);
-                    let id = updated_structure.rows[row]
-                        .id
-                        .as_deref()
-                        .context("The outline row changed")?;
-                    let mut book = self.entries[manuscript].text.clone();
-                    let previous = self
-                        .explicit_chapters(manuscript)
-                        .into_iter()
-                        .find(|chapter| chapter.path.as_deref() == Some(current))
-                        .context("The current chapter changed")?;
-                    let link = format!(
-                        "{} {}",
-                        full_wikilink(manuscript, &path, &title),
-                        row_marker(id)
-                    );
-                    insert_chapter_after_line(&mut book, previous.line, &link);
-                    let plan = if reuse {
-                        updated_outline
-                    } else {
-                        updated_structure.attach(
-                            &updated_outline,
-                            row,
-                            &full_wikilink(&outline, &path, &title),
-                        )?
-                    };
-                    let mut changes = vec![self.chapter_change(manuscript, book)];
-                    if plan != *source {
-                        changes.push(self.chapter_change(&outline, plan));
-                    }
-                    changes
-                } else {
-                    let link = full_wikilink(&outline, &path, &title);
-                    let updated = structure.attach(source, row, &link)?;
-                    vec![self.chapter_change(&outline, updated)]
-                };
-                if reuse {
-                    self.save_chapter_changes(&changes)?;
-                    return Ok(Some(OpenedChapter::Attached {
-                        path,
-                        change: ChapterListEdit { changes },
-                    }));
-                }
-                self.create_linked_chapter(&changes, &path, String::new())?;
-                Ok(Some(OpenedChapter::Created(ChapterCreation {
-                    path,
-                    text: String::new(),
-                    changes,
-                })))
-            }
-        }
-    }
-
-    fn planned_chapter_path(&self, current: &Path, title: &str) -> Result<PathBuf> {
+    fn planned_chapter_path(&self, folder: &Path, title: &str) -> Result<PathBuf> {
         let stem = title.replace(['/', '\\'], " - ");
         let stem = visible_path(&stem)
             .ok()
             .and_then(Path::to_str)
             .unwrap_or("Chapter");
-        let folder = current.parent().unwrap_or(Path::new(""));
         let wanted = folder.join(format!("{stem}.md"));
         let folder = if Kind::detect(&wanted, "") == Kind::Text {
             folder
@@ -1930,39 +1779,6 @@ impl Vault {
         Ok(markdown_link(&entry.title, &relative_url(from, to)))
     }
 
-    pub fn split_text(
-        &mut self,
-        path: &Path,
-        head: String,
-        tail: String,
-    ) -> Result<ChapterCreation> {
-        let title = &self
-            .entries
-            .get(path)
-            .context("The text file is missing")?
-            .title;
-        let folder = path.parent().unwrap_or(Path::new(""));
-        let next = (2..)
-            .map(|part| folder.join(format!("{title} - {part}.md")))
-            .find(|candidate| {
-                !self.entries.contains_key(candidate) && !self.root.join(candidate).exists()
-            })
-            .context("No free name for the continuation")?;
-        self.create_file(&next, tail.clone())?;
-        if let Err(error) = self.save(path, head.clone()) {
-            return self.recover_new_file(&next, error);
-        }
-        Ok(ChapterCreation {
-            path: next,
-            changes: vec![ChapterChange {
-                path: path.to_owned(),
-                before: format!("{head}{tail}"),
-                after: head,
-            }],
-            text: tail,
-        })
-    }
-
     pub fn split_chapter(
         &mut self,
         manuscript: &Path,
@@ -2295,6 +2111,7 @@ pub(crate) fn markdown(text: &str) -> impl Iterator<Item = (Event<'_>, Range<usi
 }
 
 pub(crate) fn written_links(text: &str) -> Vec<Link> {
+    let in_math = math_intersections(text);
     let mut links = Vec::new();
     let mut current: Option<Link> = None;
     for (event, span) in markdown(text) {
@@ -2303,7 +2120,7 @@ pub(crate) fn written_links(text: &str) -> Vec<Link> {
                 link_type,
                 dest_url,
                 ..
-            }) => {
+            }) if !in_math(span.start..span.start + 1) => {
                 current = Some(Link {
                     label_span: span.start..span.start,
                     span,
@@ -2326,6 +2143,34 @@ pub(crate) fn written_links(text: &str) -> Vec<Link> {
         }
     }
     links
+}
+
+pub(crate) fn math_spans(source: &str) -> Vec<Range<usize>> {
+    fn collect(node: &Node, spans: &mut Vec<Range<usize>>) {
+        if matches!(node, Node::InlineMath(_) | Node::Math(_)) {
+            spans.push(node.position().clone());
+        }
+        for child in node.children().into_iter().flatten() {
+            collect(child, spans);
+        }
+    }
+
+    let mut spans = Vec::new();
+    if source.contains('$') || source.contains(r"\(") || source.contains(r"\[") {
+        collect(&markdown_tree(source), &mut spans);
+    }
+    spans
+}
+
+fn math_intersections(text: &str) -> impl Fn(Range<usize>) -> bool {
+    let formulas = OnceCell::new();
+    move |span| {
+        let formulas = formulas.get_or_init(|| math_spans(text));
+        let next = formulas.partition_point(|formula| formula.end <= span.start);
+        formulas
+            .get(next)
+            .is_some_and(|formula| formula.start < span.end)
+    }
 }
 
 fn explicit_links(text: &str) -> Vec<Link> {

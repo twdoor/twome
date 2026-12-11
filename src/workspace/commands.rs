@@ -59,6 +59,7 @@ enum Target {
     MoveDocument,
     ApplyOutlineOrder,
     ImportOutlineChapters,
+    SplitChapter,
 }
 
 struct CommandRow {
@@ -238,6 +239,13 @@ impl Workspace {
                             Target::Form(Form::Attach(None)),
                         );
                         if !vault.is_export(path) {
+                            if self.manuscript_editor(slot).is_some() {
+                                add(
+                                    "Split chapter at caret",
+                                    IconName::FilePlus,
+                                    Target::SplitChapter,
+                                );
+                            }
                             add(
                                 "Duplicate manuscript with chapters",
                                 IconName::FilePlus,
@@ -374,6 +382,7 @@ impl Workspace {
             Target::ImportOutlineChapters => {
                 self.update_manuscript_from_outline(slot, true, window, cx)
             }
+            Target::SplitChapter => self.split_current_chapter(slot, window, cx),
             Target::Rename => {
                 if let Some(path) = self.panes[slot].document().map(ToOwned::to_owned) {
                     let title = self.vault.as_ref().unwrap().entries[&path].title.clone();

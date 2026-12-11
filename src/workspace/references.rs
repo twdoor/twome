@@ -4,7 +4,7 @@ use ely_core::{
     forms::Checkbox,
     theme::{ActiveTheme, Palette, TextSize},
 };
-use ely_documents::{Inline, MarkdownBlock, MarkdownRenderer, Style};
+use ely_documents::{Inline, Latex, MarkdownBlock, MarkdownRenderer, Style};
 use gpui::prelude::*;
 use gpui::{
     AbsoluteLength, AnyElement, App, Bounds, ElementId, FontStyle, FontWeight, HighlightStyle,
@@ -92,16 +92,18 @@ pub(super) fn render_blocks(
     tasks: Vec<usize>,
     cx: &App,
 ) -> MarkdownRenderer {
+    let theme = cx.theme();
+    let math_scale = math_font_scale(cx, &theme.font_family);
     let mut replacements = Vec::new();
     substitute(
         &mut blocks,
         &mut replacements,
         handlers.point.is_some() || handlers.visual.is_some(),
+        math_scale,
         &mut tasks.into_iter(),
         0,
         false,
     );
-    let theme = cx.theme();
     Rc::new(Drawing {
         body_size: theme.text_size(layout.size),
         colors: theme.colors.clone(),
@@ -288,6 +290,7 @@ fn substitute(
     blocks: &mut [MarkdownBlock],
     replacements: &mut Vec<Replacement>,
     pointable: bool,
+    math_scale: f32,
     tasks: &mut impl Iterator<Item = usize>,
     depth: usize,
     inside_task_list: bool,
@@ -295,9 +298,7 @@ fn substitute(
     for block in blocks {
         let is_heading = matches!(block, MarkdownBlock::Heading(..));
         let replacement = match block {
-            MarkdownBlock::Heading(_, inline) | MarkdownBlock::Paragraph(inline)
-                if is_heading || pointable || !inline.links.is_empty() =>
-            {
+            MarkdownBlock::Heading(_, inline) | MarkdownBlock::Paragraph(inline) => {
                 if inline.styles.iter().any(|(_, style)| *style == Style::Math) {
                     // Keep Ely's formula layout for inline math.
                     for (range, style) in &mut inline.styles {
@@ -310,9 +311,24 @@ fn substitute(
                             *style = Style::Underline;
                         }
                     }
+                    scale_inline_math(inline, math_scale);
+                    continue;
+                }
+                if !is_heading && !pointable && inline.links.is_empty() {
                     continue;
                 }
                 Replacement::Block(block.clone())
+            }
+            MarkdownBlock::Math(tex) => {
+                if let Some(scaled) = scaled_tex(tex, math_scale) {
+                    *tex = scaled;
+                }
+                continue;
+            }
+            MarkdownBlock::Code { language, text, .. } if language.as_deref() == Some("math") => {
+                let tex = scaled_tex(text, math_scale).unwrap_or_else(|| std::mem::take(text));
+                *block = MarkdownBlock::Math(tex);
+                continue;
             }
             MarkdownBlock::Code { language, .. }
                 if language.as_deref() == Some(REFERENCE_BLOCK) =>
@@ -327,6 +343,7 @@ fn substitute(
                     body,
                     replacements,
                     pointable,
+                    math_scale,
                     tasks,
                     depth,
                     inside_task_list,
@@ -336,7 +353,15 @@ fn substitute(
             MarkdownBlock::List { start, items } => {
                 if !inside_task_list && items.iter().all(|(checked, _)| checked.is_none()) {
                     for (_, body) in items {
-                        substitute(body, replacements, pointable, tasks, depth + 1, false);
+                        substitute(
+                            body,
+                            replacements,
+                            pointable,
+                            math_scale,
+                            tasks,
+                            depth + 1,
+                            false,
+                        );
                     }
                     continue;
                 }
@@ -344,7 +369,15 @@ fn substitute(
                     .into_iter()
                     .map(|(checked, mut blocks)| {
                         let marker = checked.and_then(|_| tasks.next());
-                        substitute(&mut blocks, replacements, pointable, tasks, depth + 1, true);
+                        substitute(
+                            &mut blocks,
+                            replacements,
+                            pointable,
+                            math_scale,
+                            tasks,
+                            depth + 1,
+                            true,
+                        );
                         ListItem {
                             checked,
                             marker,
@@ -364,6 +397,7 @@ fn substitute(
                         cell,
                         replacements,
                         pointable,
+                        math_scale,
                         tasks,
                         depth,
                         inside_task_list,
@@ -380,6 +414,81 @@ fn substitute(
         };
         replacements.push(replacement);
     }
+}
+
+fn math_font_scale(cx: &App, family: &gpui::SharedString) -> f32 {
+    const TEX_X_HEIGHT: f32 = 0.431;
+    let text_system = cx.text_system();
+    let font = text_system.resolve_font(&gpui::font(family.clone()));
+    let x_height = text_system.x_height(font, px(1.)).as_f32();
+    if x_height.is_finite() && x_height > 0. {
+        x_height / TEX_X_HEIGHT
+    } else {
+        1.2 // The default writing font, DejaVu Serif, has an x-height of about 0.52 em.
+    }
+}
+
+fn scaled_tex(tex: &str, scale: f32) -> Option<String> {
+    // Ely already passes the writing size to RaTeX. Scale the formula's ink to match the prose.
+    // RaTeX's font-size wrapper preserves display style and all relative script sizes.
+    let scaled = format!("\\htmlStyle{{font-size:{scale:.3}em}}{{{tex}\n}}");
+    Latex::parse("scaled-formula", &scaled).ok()?;
+    Some(scaled)
+}
+
+fn scale_inline_math(inline: &mut Inline, scale: f32) {
+    let mut formulas: Vec<_> = inline
+        .styles
+        .iter()
+        .filter(|(range, style)| *style == Style::Math && !range.is_empty())
+        .map(|(range, _)| range.clone())
+        .collect();
+    formulas.sort_unstable_by_key(|range| range.start);
+    for range in formulas.into_iter().rev() {
+        let Some(scaled) = scaled_tex(&inline.text[range.clone()], scale) else {
+            continue;
+        };
+        let extra = scaled.len() - range.len();
+        let end = range.end;
+        inline.text.replace_range(range, &scaled);
+        for at in inline
+            .styles
+            .iter_mut()
+            .map(|(range, _)| range)
+            .chain(inline.links.iter_mut().map(|(range, _)| range))
+            .flat_map(|range| [&mut range.start, &mut range.end])
+            .chain(inline.sources.iter_mut().map(|(start, ..)| start))
+        {
+            if *at >= end {
+                *at += extra;
+            }
+        }
+    }
+}
+
+#[test]
+fn scaling_inline_math_keeps_neighboring_styles_and_formula_links() {
+    let source = "[$x$](https://example.com) then $y$ and **bold**";
+    let tree = ely_documents::markdown_tree(source);
+    let reader = ely_documents::MarkdownReader::joined(source, &tree);
+    let mut blocks = Vec::new();
+    reader.block(&tree.children().unwrap()[0], &mut blocks);
+    let [MarkdownBlock::Paragraph(inline)] = blocks.as_mut_slice() else {
+        panic!("expected a paragraph");
+    };
+    scale_inline_math(inline, 1.2);
+    let x = scaled_tex("x", 1.2).unwrap();
+    let y = scaled_tex("y", 1.2).unwrap();
+    assert_eq!(inline.text, format!("{x} then {y} and bold"));
+    let [(range, url)] = inline.links.as_slice() else {
+        panic!("expected the formula link");
+    };
+    assert_eq!(&inline.text[range.clone()], x);
+    assert_eq!(url, "https://example.com");
+    assert!(inline.styles.iter().any(|(range, style)| {
+        *style == Style::Strong && &inline.text[range.clone()] == "bold"
+    }));
+    assert!(scaled_tex("x^{", 1.2).is_none());
 }
 
 #[derive(Clone, Copy)]

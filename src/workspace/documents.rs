@@ -24,7 +24,9 @@ use super::{
     references,
     view::{button, column, icon_button, row, small_label},
 };
-use crate::vault::{Chapter, Kind, Vault, file_title, text_title_end, word_count};
+use crate::vault::{Chapter, Kind, ManuscriptItem, Vault, file_title, text_title_end, word_count};
+
+pub(super) const DOCUMENT_STATUS_HEIGHT: f32 = 28.;
 
 fn visible_text_range(
     input: &TextInput,
@@ -41,15 +43,15 @@ fn visible_text_range(
     start..end
 }
 
-fn with_prose_shortcuts(
+fn with_manuscript_shortcuts(
     surface: Stateful<Div>,
     slot: usize,
     cx: &Context<Workspace>,
 ) -> Stateful<Div> {
     surface
-        .key_context("TwomeProse")
+        .key_context("TwomeManuscript")
         .capture_key_down(cx.listener(move |view, event, window, cx| {
-            view.handle_editor_key(slot, event, window, cx)
+            view.handle_manuscript_key(slot, event, window, cx)
         }))
 }
 
@@ -301,7 +303,6 @@ impl Workspace {
                 let start = text.len() - body.len();
                 if raw {
                     self.live_editor(slot, &pane.editors[path], start, markdown_style, cx)
-                        .when(prose, |surface| with_prose_shortcuts(surface, slot, cx))
                         .into_any_element()
                 } else {
                     let mode = if prose {
@@ -320,6 +321,7 @@ impl Workspace {
         };
 
         column()
+            .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
@@ -339,7 +341,7 @@ impl Workspace {
             .child(
                 row()
                     .px_4()
-                    .h(px(28.))
+                    .h(px(DOCUMENT_STATUS_HEIGHT))
                     .flex_shrink_0()
                     .gap_2()
                     .text_size(px(11.))
@@ -351,6 +353,9 @@ impl Workspace {
                         format!("{words} {}", if words == 1 { "word" } else { "words" })
                     })),
             )
+            .when(manuscript && !raw && !vault.is_export(path), |pane| {
+                pane.child(self.manuscript_add_edge(slot, cx))
+            })
             .into_any_element()
     }
 
@@ -409,73 +414,187 @@ impl Workspace {
     ) -> Div {
         let colors = &cx.theme().colors;
         let pane = &self.panes[slot];
+        let book = pane.document().unwrap();
         let manuscript_style = &templates::builtin(Kind::Manuscript).style;
         let mut shown = BTreeSet::new();
         column()
             .gap_6()
-            .when(chapters.is_empty(), |body| {
+            .when(chapters.is_empty() && vault.is_export(book), |body| {
                 body.child(
-                    div().text_color(colors.fg_muted).child(
-                        "Create a chapter or attach an existing text to start this manuscript.",
-                    ),
+                    div()
+                        .text_color(colors.fg_muted)
+                        .child("No chapters found."),
                 )
             })
-            .children(chapters.into_iter().enumerate().map(|(index, chapter)| {
-                let Some(path) = chapter.path else {
-                    return div()
-                        .text_color(colors.danger)
-                        .child(format!("Missing chapter: {}", chapter.title))
-                        .into_any_element();
-                };
-                let first = shown.insert(path.clone());
-                let editor = pane.editors.get(&path);
-                let shared = self.other_editor(slot, &path);
-                let entry = &vault.entries[&path];
-                let saved = &entry.text;
-                let style = self.templates.renderer(entry).1.markdown(manuscript_style);
-                let text = editor.or(shared).map_or_else(
-                    || templates::without_binding(saved),
-                    |editor| editor.input.read(cx).text(),
-                );
-                let body = body_without_title(text, &[&chapter.title, &file_title(&path)]);
-                let start = text.len() - body.len();
-                let child = column()
-                    .id(("chapter", index))
-                    .gap_3()
-                    .pt_3()
-                    .child(self.editable_document_title(slot, &path, &chapter.title, false, cx))
-                    .child(
-                        if let Some(editor) = editor.filter(|editor| {
-                            first && editor.input.read(cx).focus().is_focused(window)
-                        }) {
-                            with_prose_shortcuts(
-                                self.live_editor(slot, editor, start, style, cx),
+            .children(
+                vault
+                    .manuscript_items(book, &chapters)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(position, item)| {
+                        let index = match item {
+                            ManuscriptItem::Section(title) => {
+                                let selector = format!("manuscript-section-{title}");
+                                return row()
+                                    .id(("manuscript-section", position))
+                                    .debug_selector(move || selector)
+                                    .gap_3()
+                                    .pt_3()
+                                    .child(small_label(title.to_uppercase(), colors.fg_muted))
+                                    .child(div().flex_1().border_t_1().border_color(colors.border))
+                                    .into_any_element();
+                            }
+                            ManuscriptItem::Planned(planned) => {
+                                let book = book.to_owned();
+                                let title = planned.title.clone();
+                                let has_draft = planned.attachment.as_ref().is_some_and(|path| {
+                                    let entry = &vault.entries[path];
+                                    let text = templates::without_binding(&entry.text);
+                                    !body_without_title(text, &[&entry.title, &file_title(path)])
+                                        .trim()
+                                        .is_empty()
+                                });
+                                return column()
+                                    .gap_2()
+                                    .pt_3()
+                                    .child(div().text_color(colors.fg_muted).child(title.clone()))
+                                    .child(self.manuscript_placeholder(
+                                        (slot, position),
+                                        &title,
+                                        if has_draft {
+                                            "Draft available"
+                                        } else {
+                                            "Not written yet"
+                                        },
+                                        if has_draft {
+                                            "Add draft"
+                                        } else {
+                                            "Start writing"
+                                        },
+                                        move |view, window, cx| {
+                                            view.start_outline_chapter(
+                                                slot, &book, &planned, window, cx,
+                                            );
+                                        },
+                                        cx,
+                                    ))
+                                    .into_any_element();
+                            }
+                            ManuscriptItem::Chapter(index) => index,
+                        };
+                        let chapter = &chapters[index];
+                        let Some(path) = &chapter.path else {
+                            return div()
+                                .text_color(colors.danger)
+                                .child(format!("Missing chapter: {}", chapter.title))
+                                .into_any_element();
+                        };
+                        let first = shown.insert(path.clone());
+                        let editor = pane.editors.get(path);
+                        let shared = self.other_editor(slot, path);
+                        let entry = &vault.entries[path];
+                        let saved = &entry.text;
+                        let style = self.templates.renderer(entry).1.markdown(manuscript_style);
+                        let text = editor.or(shared).map_or_else(
+                            || templates::without_binding(saved),
+                            |editor| editor.input.read(cx).text(),
+                        );
+                        let body = body_without_title(text, &[&chapter.title, &file_title(path)]);
+                        let start = text.len() - body.len();
+                        let child = column()
+                            .id(("chapter", index))
+                            .gap_3()
+                            .pt_3()
+                            .child(self.editable_document_title(
                                 slot,
+                                path,
+                                &chapter.title,
+                                false,
                                 cx,
-                            )
-                            .into_any_element()
-                        } else {
-                            let body = self.reading_view(
-                                slot,
-                                &path,
-                                body,
-                                ReadingMode::ClickToEdit {
-                                    start,
-                                    chapter: true,
+                            ))
+                            .child(
+                                if let Some(editor) = editor.filter(|editor| {
+                                    first && editor.input.read(cx).focus().is_focused(window)
+                                }) {
+                                    with_manuscript_shortcuts(
+                                        self.live_editor(slot, editor, start, style, cx),
+                                        slot,
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else if body.trim().is_empty() {
+                                    let path = path.clone();
+                                    self.manuscript_placeholder(
+                                        (slot, position),
+                                        &chapter.title,
+                                        "Not written yet",
+                                        "Start writing",
+                                        move |view, window, cx| {
+                                            view.start_editor(
+                                                slot,
+                                                path.clone(),
+                                                Some(start),
+                                                window,
+                                                cx,
+                                            );
+                                        },
+                                        cx,
+                                    )
+                                    .into_any_element()
+                                } else {
+                                    let body = self.reading_view(
+                                        slot,
+                                        path,
+                                        body,
+                                        ReadingMode::ClickToEdit {
+                                            start,
+                                            chapter: true,
+                                        },
+                                        style,
+                                        cx,
+                                    );
+                                    self.click_to_edit(slot, path, body, cx)
                                 },
-                                style,
-                                cx,
-                            );
-                            self.click_to_edit(slot, &path, body, cx)
-                        },
-                    )
-                    .into_any_element();
-                VisibleChapter {
-                    child,
-                    selected: first && pane.selected_editor.as_ref() == Some(&path),
-                }
-                .into_any_element()
-            }))
+                            )
+                            .into_any_element();
+                        VisibleChapter {
+                            child,
+                            selected: first && pane.selected_editor.as_ref() == Some(path),
+                        }
+                        .into_any_element()
+                    }),
+            )
+    }
+
+    fn manuscript_placeholder(
+        &self,
+        (slot, position): (usize, usize),
+        title: &str,
+        message: &'static str,
+        label: &'static str,
+        on_click: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &Context<Self>,
+    ) -> Div {
+        let colors = &cx.theme().colors;
+        let selector = format!("manuscript-start-{title}");
+        row()
+            .gap_2()
+            .flex_wrap()
+            .child(div().italic().text_color(colors.fg_muted).child(message))
+            .child(
+                div()
+                    .id(SharedString::from(format!(
+                        "manuscript-start-{slot}-{position}"
+                    )))
+                    .debug_selector(move || selector)
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .text_color(colors.accent)
+                    .underline()
+                    .child(label)
+                    .on_click(cx.listener(move |view, _, window, cx| on_click(view, window, cx))),
+            )
     }
 
     fn click_to_edit(

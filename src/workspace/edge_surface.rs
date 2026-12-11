@@ -18,6 +18,7 @@ pub(super) enum PanelEdge {
     Left,
     #[default]
     Right,
+    Bottom,
 }
 
 pub(super) fn full_height_edge_surface(side: PanelEdge, cx: &App) -> impl IntoElement + use<> {
@@ -39,7 +40,7 @@ fn paint_edge(side: Option<PanelEdge>, cx: &App, full_height: bool) -> impl Into
     gpui::canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            let (width, height) = if side.is_some() {
+            let (width, height) = if matches!(side, Some(PanelEdge::Left | PanelEdge::Right)) {
                 (bounds.size.width, bounds.size.height)
             } else {
                 (bounds.size.height, bounds.size.width)
@@ -53,6 +54,7 @@ fn paint_edge(side: Option<PanelEdge>, cx: &App, full_height: bool) -> impl Into
                     + match side {
                         Some(PanelEdge::Left) => gpui::point(x, y),
                         Some(PanelEdge::Right) => gpui::point(width - x, y),
+                        Some(PanelEdge::Bottom) => gpui::point(y, width - x),
                         None => gpui::point(y, x),
                     }
             };
