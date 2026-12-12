@@ -1,3 +1,5 @@
+pub mod keybinds;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -36,6 +38,7 @@ pub enum Preference {
     Measure,
     Sidebar,
     CornerRadius,
+    ReduceMotion,
     Background,
     SidebarColor,
     Surface,
@@ -68,6 +71,7 @@ impl Preference {
             Self::Measure => "Writing width",
             Self::Sidebar => "Sidebar width",
             Self::CornerRadius => "Corner radius",
+            Self::ReduceMotion => "Reduce motion",
             Self::Background => "Background",
             Self::SidebarColor => "Pane background",
             Self::Surface => "Surface",
@@ -88,6 +92,7 @@ impl Preference {
             Self::Measure => ("layout", "writing_width"),
             Self::Sidebar => ("layout", "sidebar_width"),
             Self::CornerRadius => ("layout", "corner_radius"),
+            Self::ReduceMotion => ("layout", "reduce_motion"),
             Self::Background => ("colors", "background"),
             Self::SidebarColor => ("colors", "sidebar"),
             Self::Surface => ("colors", "surface"),
@@ -132,6 +137,7 @@ impl Typography {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Layout {
+    pub reduce_motion: bool,
     pub corner_radius: f32,
     pub sidebar_width: f32,
     pub writing_width: f32,
@@ -250,6 +256,7 @@ impl Appearance {
     }
 
     pub fn apply(&self, previous: Option<&Self>, cx: &mut App) {
+        cx.set_reduce_motion(self.layout.reduce_motion);
         let (mode, mut palette) = match self.mode {
             ColorMode::Light => (Mode::Light, Palette::light(false)),
             ColorMode::Dark => (Mode::Dark, Palette::dark(false)),
@@ -289,6 +296,7 @@ impl Appearance {
             theme.colors = palette;
             theme.radius_scale = self.layout.corner_radius / ELY_MEDIUM_RADIUS_PX;
             theme.font_family = font_family;
+            // Keep the text editor's caret steady even when panel motion is enabled.
             theme.reduced_motion = true;
         });
     }
@@ -352,6 +360,16 @@ fn merge(base: &mut Table, layer: Table) {
     }
 }
 
+pub fn preferences(directory: &Path) -> (Result<Appearance>, Result<keybinds::Keybinds>) {
+    let path = directory.join("config.toml");
+    let config = match read_toml(&path, true) {
+        Ok(config) => config,
+        Err(error) => return (Err(anyhow::anyhow!("{error:#}")), Err(error)),
+    };
+    let keys = keybinds::Keybinds::from_config(config.as_ref());
+    (Appearance::load_config(&path, config), keys)
+}
+
 fn read_toml(path: &Path, optional: bool) -> Result<Option<Table>> {
     match fs::read_to_string(path) {
         Ok(content) => Ok(Some(
@@ -401,10 +419,12 @@ pub fn initialize(directory: &Path) -> Result<()> {
     fs::create_dir_all(directory)?;
     let path = directory.join("config.toml");
     match fs::read_to_string(&path) {
-        Ok(content) if content == LEGACY_DEFAULT => write_toml(directory, &path, DEFAULT, true)?,
+        Ok(content) if content == LEGACY_DEFAULT => {
+            write_toml(directory, &path, &keybinds::initial_config(), true)?
+        }
         Ok(_) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            write_toml(directory, &path, DEFAULT, false)?
+            write_toml(directory, &path, &keybinds::initial_config(), false)?
         }
         Err(error) => return Err(error.into()),
     }
@@ -674,6 +694,7 @@ pub fn write_preference(
     let (table, key) = preference.key();
     let mut minimum_line_height = None;
     let value = match preference {
+        Preference::ReduceMotion => toml_edit::value(input.parse::<bool>()?),
         Preference::Font => {
             ensure!(!input.is_empty(), "Enter a font family");
             toml_edit::value(input)

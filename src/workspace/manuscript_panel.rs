@@ -1,7 +1,4 @@
-use std::{
-    path::Path,
-    time::{Duration, Instant},
-};
+use std::{path::Path, time::Duration};
 
 use gpui::{
     App, Bounds, Context, Div, MouseButton, MouseMoveEvent, Pixels, Point, ScrollHandle, Task,
@@ -11,7 +8,7 @@ use gpui::{
 use super::{
     Form, Workspace,
     documents::SidePanel,
-    edge_surface::{Cutout, PanelOrigin, ease, page_radius, progress},
+    edge_surface::{Cutout, PanelOrigin, Reveal, content_opacity, page_radius},
     view::{PAGE_INSET, WRITING_TOOLS_HEIGHT, column},
 };
 use crate::vault::{Chapter, Vault};
@@ -50,40 +47,25 @@ impl gpui::Render for PanelFrame {
 #[derive(Default)]
 pub(super) struct ManuscriptPanel {
     edge: PanelOrigin,
-    open: bool,
+    reveal: Reveal,
     add_hovered: bool,
-    transition: Option<(Instant, f32)>,
     anchor: Option<ChapterAnchor>,
     pending: Option<(Point<Pixels>, Task<()>)>,
     leave: Option<Task<()>>,
     pub(super) scroll: ScrollHandle,
     pub(super) selected: usize,
-    pub(super) options: bool,
     pub(super) return_to_list: bool,
     closing: Option<Form>,
 }
 
 impl ManuscriptPanel {
-    fn position(&self, now: Instant) -> (f32, bool) {
-        let target = if self.open { 1. } else { 0. };
-        let Some((started, from)) = self.transition else {
-            return (target, false);
-        };
-        let progress = progress(started, now);
-        (
-            from + (target - from) * ease(progress),
-            progress < 1. && from != target,
-        )
-    }
-
-    fn set(&mut self, open: bool, cx: &App) -> bool {
-        if self.open == open {
-            return false;
+    pub(super) fn dismiss(&mut self, closing: Option<Form>, cx: &App) {
+        self.pending = None;
+        self.leave = None;
+        self.add_hovered = false;
+        if self.reveal.set(false, cx) {
+            self.closing = closing;
         }
-        let now = cx.background_executor().now();
-        self.transition = (!cx.reduce_motion()).then(|| (now, self.position(now).0));
-        self.open = open;
-        true
     }
 
     fn enter(&mut self, edge: PanelOrigin, anchor: Option<ChapterAnchor>, cx: &App) -> bool {
@@ -97,10 +79,10 @@ impl ManuscriptPanel {
                 ..Self::default()
             };
         }
-        if !self.open && !self.position(cx.background_executor().now()).1 {
+        if !self.reveal.open && !self.reveal.position(cx).1 {
             self.anchor = anchor;
         }
-        self.set(true, cx)
+        self.reveal.set(true, cx)
     }
 
     pub(super) fn select(&mut self, index: usize) {
@@ -201,12 +183,8 @@ impl Workspace {
         if pane.panel == Some(SidePanel::Chapters) {
             pane.panel = None;
         }
-        let motion = &mut pane.manuscript_panel;
-        motion.pending = None;
-        motion.leave = None;
-        if motion.set(false, cx) {
-            motion.closing = closing.map(|(_, form)| form);
-        }
+        pane.manuscript_panel
+            .dismiss(closing.map(|(_, form)| form), cx);
         cx.notify();
     }
 
@@ -232,7 +210,7 @@ impl Workspace {
         let hovered = self
             .panes
             .iter()
-            .position(|pane| pane.manuscript_panel.open);
+            .position(|pane| pane.manuscript_panel.reveal.open);
         if let Some(slot) = hovered {
             if self.panes[slot].panel == Some(SidePanel::Chapters) {
                 self.close_chapters(slot, window, cx);
@@ -269,7 +247,7 @@ impl Workspace {
         let position = event.position;
         let panel = &mut self.panes[slot].manuscript_panel;
         panel.leave = None;
-        if panel.open
+        if panel.reveal.open
             || panel
                 .pending
                 .as_ref()
@@ -304,7 +282,7 @@ impl Workspace {
         let pane = &mut self.panes[slot];
         let motion = &mut pane.manuscript_panel;
         motion.pending = None;
-        if !motion.open
+        if !motion.reveal.open
             || motion.edge != PanelOrigin::Left
             || pane.panel.is_some()
             || cx.has_active_drag()
@@ -334,8 +312,8 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let pane = &self.panes[slot];
         let motion = &pane.manuscript_panel;
-        let (position, animating) = motion.position(cx.background_executor().now());
-        let visible = motion.edge == PanelOrigin::Left && (motion.open || animating);
+        let (position, animating) = motion.reveal.position(cx);
+        let visible = motion.edge == PanelOrigin::Left && (motion.reveal.open || animating);
         let pinned = pane.panel == Some(SidePanel::Chapters);
         let gutter = if slot == 0 { PAGE_INSET } else { 0. };
         let edge = column()
@@ -439,7 +417,7 @@ impl Workspace {
                 Cutout::tracked(
                     PanelOrigin::Left,
                     position,
-                    !motion.open,
+                    !motion.reveal.open,
                     column()
                         .w_full()
                         .max_h(px(inset + available - top))
@@ -447,7 +425,7 @@ impl Workspace {
                         .overflow_hidden()
                         .debug_selector(move || format!("manuscript-panel-{slot}"))
                         .py(page_radius(cx))
-                        .child(panel),
+                        .child(panel.opacity(content_opacity(position))),
                 )
                 .in_pane(slot, self.split),
             )
@@ -460,9 +438,9 @@ impl Workspace {
 
     pub(super) fn manuscript_add_edge(&self, slot: usize, cx: &Context<Self>) -> Div {
         let motion = &self.panes[slot].manuscript_panel;
-        let (position, animating) = motion.position(cx.background_executor().now());
+        let (position, animating) = motion.reveal.position(cx);
         let bottom = motion.edge == PanelOrigin::Bottom;
-        let open = bottom && motion.open;
+        let open = bottom && motion.reveal.open;
         let visible = bottom && self.can_open_manuscript_add(slot) && (open || animating);
         let edge = column()
             .id(("manuscript-add-edge", slot))
@@ -486,14 +464,14 @@ impl Workspace {
                 if *hovered && allowed {
                     motion.enter(PanelOrigin::Bottom, None, cx);
                 } else if !hovered && motion.edge == PanelOrigin::Bottom {
-                    motion.set(false, cx);
+                    motion.reveal.set(false, cx);
                 }
                 cx.notify();
             }))
             .on_mouse_exit(cx.listener(move |view, _, _, cx| {
                 let panel = &mut view.panes[slot].manuscript_panel;
                 panel.add_hovered = false;
-                if panel.edge == PanelOrigin::Bottom && panel.set(false, cx) {
+                if panel.edge == PanelOrigin::Bottom && panel.reveal.set(false, cx) {
                     cx.notify();
                 }
             }))
@@ -512,7 +490,10 @@ impl Workspace {
                         .px_3()
                         .pt_2()
                         .debug_selector(move || format!("manuscript-add-popup-{slot}"))
-                        .child(self.chapter_buttons(slot, true, cx)),
+                        .child(
+                            self.chapter_buttons(slot, true, cx)
+                                .opacity(content_opacity(position)),
+                        ),
                 ))
             });
         div()
@@ -569,7 +550,7 @@ impl Workspace {
                             let changed = if close {
                                 !allowed
                                     && panel.edge == PanelOrigin::Bottom
-                                    && panel.set(false, cx)
+                                    && panel.reveal.set(false, cx)
                             } else {
                                 allowed
                                     && panel.add_hovered

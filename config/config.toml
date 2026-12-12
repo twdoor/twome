@@ -11,6 +11,7 @@ writing_size = 17.0
 line_height = 29.0
 
 [appearance.layout]
+reduce_motion = false
 corner_radius = 6.0
 sidebar_width = 224.0
 writing_width = 710.0
@@ -28,3 +29,22 @@ error = "#f19898"
 
 [updates]
 include_prereleases = false
+
+# One shortcut per key. Repeat the action to give it more shortcuts.
+[keybinds]
+"Ctrl+Space" = "open palette"
+"Ctrl+," = "settings"
+"Ctrl+Shift+B" = "toggle sidebar"
+"Ctrl+N" = "new text"
+"Ctrl+O" = "open vault by path"
+"Ctrl+S" = "save changes"
+"Ctrl+J" = "show chapters"
+"Ctrl+K" = "insert link"
+"Ctrl+B" = "bold"
+"Ctrl+I" = "italic"
+"Ctrl+Shift+X" = "strikethrough"
+"Ctrl+Shift+H" = "highlight"
+"Ctrl+E" = "inline code"
+"Ctrl+Z" = "undo"
+"Ctrl+Shift+Z" = "redo"
+"Ctrl+Y" = "redo"

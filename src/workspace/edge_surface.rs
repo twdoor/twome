@@ -3,21 +3,78 @@ use std::time::{Duration, Instant};
 use ely_core::theme::ActiveTheme;
 use gpui::{
     AnyElement, App, Bounds, BoxShadow, ContentMask, Div, Element, ElementId, GlobalElementId,
-    HitboxBehavior, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Pixels, Point, Rems,
-    Styled, Window, anchored, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px,
-    size,
+    HitboxBehavior, Hsla, InspectorElementId, IntoElement, LayoutId, MouseDownEvent, Pixels, Point,
+    Rems, ScrollHandle, Styled, Window, anchored, canvas, div, fill, linear_color_stop,
+    linear_gradient, point, prelude::*, px, size,
 };
 
 use crate::config::corner_radius;
 
-const DURATION: Duration = Duration::from_millis(110);
+const ENTER: Duration = Duration::from_millis(140);
+const EXIT: Duration = Duration::from_millis(105);
 
 pub(super) fn progress(start: Instant, now: Instant) -> f32 {
-    (now.saturating_duration_since(start).as_secs_f32() / DURATION.as_secs_f32()).min(1.)
+    (now.saturating_duration_since(start).as_secs_f32() / ENTER.as_secs_f32()).min(1.)
 }
 
-pub(super) fn ease(progress: f32) -> f32 {
-    progress * progress * (3. - 2. * progress)
+pub(super) fn exit_fraction(start: Instant, now: Instant) -> f32 {
+    let t = (now.saturating_duration_since(start).as_secs_f32() / EXIT.as_secs_f32()).min(1.);
+    t * t * (3. - 2. * t)
+}
+
+pub(super) fn ease(t: f32) -> f32 {
+    // Respond to the first frame of input, then settle without overshooting.
+    1. - (1. - t).powi(3)
+}
+
+/// Retarget from the current frame when a gesture reverses in flight.
+#[derive(Default)]
+pub(super) struct Reveal {
+    pub open: bool,
+    transition: Option<(Instant, f32)>,
+}
+
+impl Reveal {
+    pub fn position(&self, cx: &App) -> (f32, bool) {
+        let target = if self.open { 1. } else { 0. };
+        let Some((started, from)) = self.transition else {
+            return (target, false);
+        };
+        let now = cx.background_executor().now();
+        let fraction = if self.open {
+            ease(progress(started, now))
+        } else {
+            exit_fraction(started, now)
+        };
+        if fraction >= 1. || cx.reduce_motion() || from == target {
+            return (target, false);
+        }
+        (from + (target - from) * fraction, true)
+    }
+
+    pub fn set(&mut self, open: bool, cx: &App) -> bool {
+        if self.open == open {
+            return false;
+        }
+        self.transition =
+            (!cx.reduce_motion()).then(|| (cx.background_executor().now(), self.position(cx).0));
+        self.open = open;
+        true
+    }
+
+    pub fn animate(&mut self, open: bool, window: &mut Window, cx: &App) -> f32 {
+        self.set(open, cx);
+        let (amount, moving) = self.position(cx);
+        if moving {
+            window.request_animation_frame();
+        }
+        amount
+    }
+}
+
+pub(super) fn content_opacity(amount: f32) -> f32 {
+    // Let the paper open before lettering comes into focus.
+    ((amount - 0.32) / 0.68).clamp(0., 1.)
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -51,6 +108,45 @@ impl PanelOrigin {
 
 pub(super) fn page_radius(cx: &App) -> Rems {
     corner_radius(cx) * 2.
+}
+
+// Paint only where more content follows, using the final scroll position for this frame.
+// In the editor the top edge follows the toolbar without shifting the text.
+pub(super) fn scroll_edges(
+    scroll: &ScrollHandle,
+    paper: Hsla,
+    toolbar: Option<(Pixels, f32)>,
+) -> impl IntoElement + Styled + use<> {
+    let scroll = scroll.clone();
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| {
+            let fade = px(21.).min(bounds.size.height / 2.);
+            if fade <= px(0.) || bounds.size.width <= px(0.) {
+                return;
+            }
+            let offset = -scroll.offset().y;
+            let remaining = scroll.max_offset().y - offset;
+            let mut edge = |y, angle, opacity: f32| {
+                if opacity <= 0. {
+                    return;
+                }
+                let band = Bounds::new(point(bounds.left(), y), size(bounds.size.width, fade));
+                let ink = linear_gradient(
+                    angle,
+                    linear_color_stop(paper.opacity(opacity.min(1.)), 0.),
+                    linear_color_stop(paper.alpha(0.), 1.),
+                );
+                window.paint_quad(fill(band, ink));
+            };
+            let (height, tools) = toolbar.unwrap_or_default();
+            edge(bounds.top(), 180., (offset / fade).min(1.) * (1. - tools));
+            edge(bounds.top() + height, 180., (offset / fade).min(1.) * tools);
+            edge(bounds.bottom() - fade, 0., remaining / fade);
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 pub(super) fn side_panel(cx: &App) -> Div {

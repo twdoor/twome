@@ -1,0 +1,379 @@
+use std::path::{Path, PathBuf};
+
+use ely_core::{
+    buttons::{Button, ButtonVariant},
+    forms::TextInput,
+    primitives::IconName,
+    theme::{ActiveTheme, ControlSize},
+};
+use gpui::{App, Context, Div, Entity, FocusHandle, Keystroke, Window, div, prelude::*, px};
+
+use super::{
+    Form, Workspace,
+    tooltip::Tooltip,
+    view::{Field, button, column, icon, kind_icon, row},
+};
+use crate::{
+    config::corner_radius,
+    templates::TemplateKey,
+    vault::{Kind, Vault, wiki_root},
+};
+
+mod picker;
+use picker::{Pick, Picker};
+
+#[derive(Default)]
+pub(super) struct CreationFields {
+    pub destination: Option<PathBuf>,
+    pub outline: Option<PathBuf>,
+    pub initial: Option<Entity<TextInput>>,
+    pub picker: Option<Picker>,
+    pub from_files: bool,
+    pub focus: Option<FocusHandle>,
+    folder_chosen: bool,
+    expanded: bool,
+}
+
+impl Form {
+    pub(super) fn file_creation(self) -> bool {
+        matches!(
+            self,
+            Self::New(_)
+                | Self::NewChapter
+                | Self::NewOutlineChapter(_)
+                | Self::NewWiki
+                | Self::NewCategory
+        )
+    }
+}
+
+fn folder_label(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        "Vault root".into()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+
+impl Workspace {
+    pub(super) fn creation_fields(
+        &self,
+        slot: usize,
+        form: Form,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> CreationFields {
+        if !form.file_creation() {
+            return CreationFields::default();
+        }
+        let destination = match form {
+            Form::New(key) => Some(self.document_folder(slot, key)),
+            Form::NewChapter => self.panes[slot].document().map(Vault::chapter_folder),
+            Form::NewOutlineChapter(_) => Some(Path::new(Kind::Text.folder())),
+            _ => None,
+        }
+        .map(Path::to_owned);
+        let initial = cx.new(|cx| {
+            TextInput::new(window, cx)
+                .multi_line(3, 5)
+                .label("Starting text")
+                .placeholder(if form == Form::new_document(Kind::Outline) {
+                    "- First section"
+                } else {
+                    "Write here…"
+                })
+        });
+        CreationFields {
+            destination,
+            initial: Some(initial),
+            focus: Some(cx.focus_handle()),
+            ..Default::default()
+        }
+    }
+
+    pub(super) fn creation_options(&self, fallback: &Path, cx: &App) -> (PathBuf, String) {
+        let Some((_, form)) = self.form else {
+            return (fallback.to_owned(), String::new());
+        };
+        let fields = &self.creation_fields;
+        let folder = fields.destination.as_deref().unwrap_or(fallback);
+        // Keep a draft intact while trying different templates. A manuscript
+        // stores chapter links, so it never consumes the optional text field.
+        let initial = if form == Form::new_document(Kind::Manuscript) {
+            String::new()
+        } else {
+            fields
+                .initial
+                .as_ref()
+                .map(|input| input.read(cx).text().to_owned())
+                .unwrap_or_default()
+        };
+        (folder.to_owned(), initial)
+    }
+
+    pub(super) fn new_file_here(
+        &mut self,
+        slot: usize,
+        folder: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = if wiki_root(&folder).is_some() {
+            Kind::Wiki
+        } else {
+            Kind::Text
+        };
+        self.show_form(slot, Form::new_document(kind), window, cx);
+        if self.form == Some((slot, Form::new_document(kind))) {
+            self.creation_fields.destination = Some(folder);
+            self.creation_fields.folder_chosen = true;
+            self.creation_fields.from_files = true;
+        }
+    }
+
+    pub(super) fn creation_key(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some((_, form)) = self.form else {
+            return false;
+        };
+        if !form.file_creation() {
+            return false;
+        }
+        if self.creation_fields.picker.is_some() {
+            return self.creation_picker_key(key, window, cx);
+        }
+        if key.key == "enter"
+            && key.modifiers.secondary(cx)
+            && !key.modifiers.shift
+            && !key.modifiers.alt
+        {
+            self.submit_form(window, cx);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn creation_heading(&self, key: TemplateKey, cx: &Context<Self>) -> Div {
+        let template = self.templates.get(key);
+        let colors = &cx.theme().colors;
+        self.creation_trigger(
+            Pick::Template,
+            template.action_label("New"),
+            cx,
+            row()
+                .min_w_0()
+                .gap_2()
+                .py_1()
+                .child(icon(kind_icon(template.view.kind()), colors.accent))
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(px(16.))
+                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                        .child(template.action_label("New")),
+                )
+                .child(icon(IconName::ChevronDown, colors.fg_muted)),
+        )
+        .min_w_0()
+    }
+
+    pub(super) fn creation_body(&self, form: Form, compact: bool, cx: &Context<Self>) -> Div {
+        let colors = &cx.theme().colors;
+        let fields = &self.creation_fields;
+        let mut body = column().min_h_0().gap_2().child(
+            div()
+                .debug_selector(|| "creation-title".into())
+                .child(Field::new(&self.form_input).large()),
+        );
+        if let Some(folder) = &fields.destination {
+            body =
+                body.child(self.creation_selector(Pick::Folder, folder_label(folder), compact, cx));
+        }
+        if form == Form::new_document(Kind::Manuscript) {
+            let selected = fields
+                .outline
+                .as_ref()
+                .and_then(|path| self.vault.as_ref()?.entries.get(path));
+            let label = selected.map_or_else(|| "No outline".into(), |entry| entry.title.clone());
+            body = body.child(self.creation_selector(Pick::Outline, label, compact, cx));
+            if fields
+                .initial
+                .as_ref()
+                .is_some_and(|field| !field.read(cx).is_empty())
+            {
+                body = body.child(div().text_size(px(12.)).text_color(colors.fg_muted).child(
+                    "Manuscripts only link chapters. Switch back to keep your starting text.",
+                ));
+            }
+        } else if let Some(initial) = &fields.initial {
+            let initial_label = match form {
+                Form::NewWiki | Form::NewCategory => "Description",
+                Form::New(TemplateKey::Builtin(Kind::Outline)) => "Starting sections",
+                _ => "Starting text",
+            };
+            let expanded = fields.expanded;
+            let toggle = button(
+                "creation-initial",
+                initial_label,
+                if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::Plus
+                },
+                cx,
+                move |view, window, cx| {
+                    view.creation_fields.expanded = !expanded;
+                    let field = if expanded {
+                        &view.form_input
+                    } else {
+                        view.creation_fields.initial.as_ref().unwrap()
+                    };
+                    window.focus(&field.read(cx).focus().clone(), cx);
+                    cx.notify();
+                },
+            );
+            body = body
+                .child(
+                    row().child(
+                        div()
+                            .debug_selector(|| "creation-initial".into())
+                            .child(toggle),
+                    ),
+                )
+                .when(expanded, |body| body.child(Field::new(initial)));
+        }
+        body.child(self.creation_footer(form, compact, cx))
+    }
+
+    fn creation_footer(&self, form: Form, compact: bool, cx: &Context<Self>) -> Div {
+        let colors = &cx.theme().colors;
+        let fields = &self.creation_fields;
+        let title = self.form_input.read(cx).text().trim();
+        let kind = match form {
+            Form::New(key) => self.templates.get(key).view.kind(),
+            _ => Kind::Text,
+        };
+        let path = fields
+            .destination
+            .as_ref()
+            .zip(self.vault.as_ref())
+            .filter(|_| !title.is_empty())
+            .map(|(folder, vault)| vault.document_path(kind, folder, title));
+        let error = self
+            .form_error
+            .clone()
+            .or_else(|| path.as_ref()?.as_ref().err().map(ToString::to_string));
+        let disabled = title.is_empty() || path.as_ref().is_some_and(Result::is_err);
+        row()
+            .pt_2()
+            .gap_2()
+            .justify_end()
+            .when(compact, |footer| footer.flex_col().items_end())
+            .when_some(error, |footer, message| {
+                footer.child(
+                    div()
+                        .min_w_0()
+                        .when_else(compact, |d| d.w_full(), |d| d.flex_1())
+                        .text_size(px(12.))
+                        .text_color(colors.danger)
+                        .child(message),
+                )
+            })
+            .when(self.form_error.is_none(), |footer| {
+                footer.when_some(path.and_then(Result::ok), |footer, path| {
+                    let label = path.display().to_string();
+                    footer.child(
+                        row()
+                            .min_w_0()
+                            .gap_1()
+                            .when_else(compact, |r| r.w_full(), |r| r.flex_1())
+                            .id("creation-preview")
+                            .debug_selector(|| "creation-preview".into())
+                            .tooltip(Tooltip::text(label.clone()))
+                            .child(icon(IconName::FileText, colors.fg_muted))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .min_w_0()
+                                    .text_size(px(12.))
+                                    .text_color(colors.fg_muted)
+                                    .child(label),
+                            ),
+                    )
+                })
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .debug_selector(|| "creation-submit".into())
+                    .child(
+                        Button::new(
+                            "submit-popup",
+                            if compact { "Create chapter" } else { "Create" },
+                        )
+                        .disabled(disabled)
+                        .size(ControlSize::Md)
+                        .variant(ButtonVariant::Primary)
+                        .on_click(cx.listener(|view, _, window, cx| view.submit_form(window, cx))),
+                    ),
+            )
+    }
+
+    fn creation_selector(
+        &self,
+        pick: Pick,
+        value: String,
+        compact: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let colors = &cx.theme().colors;
+        let label = pick.label();
+        let glyph = if pick == Pick::Outline {
+            IconName::List
+        } else {
+            IconName::Folder
+        };
+        let detail = self
+            .creation_fields
+            .outline
+            .as_ref()
+            .filter(|_| pick == Pick::Outline)
+            .map(|path| path.display().to_string());
+        let tooltip = detail.clone().unwrap_or_else(|| value.clone());
+        let control = row()
+            .w_full()
+            .h(px(if detail.is_some() { 48. } else { 36. }))
+            .gap_2()
+            .px_2()
+            .rounded(corner_radius(cx))
+            .child(icon(glyph, colors.fg_muted))
+            .when(!compact, |row| {
+                row.child(div().w(px(65.)).text_color(colors.fg_muted).child(label))
+            })
+            .child(
+                column()
+                    .min_w_0()
+                    .flex_1()
+                    .when(pick == Pick::Outline && detail.is_none(), |v| {
+                        v.text_color(colors.fg_muted)
+                    })
+                    .child(div().truncate().child(value))
+                    .when_some(detail, |c, path| {
+                        c.child(
+                            div()
+                                .truncate()
+                                .text_size(px(12.))
+                                .text_color(colors.fg_muted)
+                                .child(path),
+                        )
+                    }),
+            )
+            .child(icon(IconName::ChevronDown, colors.fg_muted));
+        self.creation_trigger(pick, format!("{label}  {tooltip}"), cx, control)
+            .w_full()
+    }
+}

@@ -43,11 +43,11 @@ To package locally, run `scripts/build-appimage.sh target/release/twome APPIMAGE
 
 The library displays opened vaults as books. Use **Add vault** to open a Markdown folder or create a vault. Click **New shelf** to add a shelf with its name selected for editing. Double-click an existing shelf title to rename it. Drag books between shelves, or right-click a book to move it or pick a cover color. Twome saves shelf assignments, book order, and cover colors. Removing a shelf returns its books to the first shelf. **Remove from library** removes the vault from this device’s shelves and keeps its files and vault session.
 
-The vault overview shows recent documents, creation shortcuts, collections and writing progress. Choose **Continue writing** in the library to restore the most recent vault, document and typing position, including the active chapter of a manuscript. Inside a vault, the same action resumes its latest document. Back and forward restore the cursor for each file. Twome centers the restored cursor line when resuming partway through a draft. Use the refresh button to pick up outside changes.
+The vault overview shows recent documents, creation shortcuts, collections and writing progress. The ribbon on a library book marks the vault you can resume. Choose **Continue writing** to restore the most recent vault, document and typing position, including the active chapter of a manuscript. Inside a vault, the same action shows the chapter you left off in and resumes its draft. Back and forward restore the cursor for each file. Twome centers the restored cursor line when resuming partway through a draft. Use the refresh button to pick up outside changes.
 
 The project sidebar groups documents by collection. Click a heading to collapse a group or the **+** beside it to create a document. Click a document to open it in the active pane, or Ctrl-click to open it beside your work. **Overview** and **Files** are available above the groups.
 
-In texts and manuscripts, the toolbar and word count fade as you write. Move the pointer to the top edge of the window or press **Esc** to bring the controls back. **Ctrl+B** (**Command+B** on macOS) toggles the project sidebar. **Chapters** opens manuscript navigation and **Links** shows connections. Panels grow from the page edges and leave your lines in place. Tooltips and menus open from the center. Typing in the draft hides the panels. The toolbar stays available while you browse the library, vault overview, or wiki.
+In texts and manuscripts, the toolbar and word count fade as you write. Move the pointer to the top edge of the window or press **Esc** to bring the controls back. **Ctrl+Shift+B** (**Command+Shift+B** on macOS) toggles the project sidebar. **Chapters** opens manuscript navigation and **Links** shows connections. Panels grow from the page edges and leave your lines in place. Tooltips and menus open from the center. Typing in the draft hides the panels. The toolbar stays available while you browse the library, vault overview, or wiki.
 
 The bottom of the overview shows consecutive local calendar days with saved work and the time the vault is open in the focused Twome window. Click **Set daily goal** to start tracking net words added through saved edits. Click **Words left** to change your target. Progress resets at local midnight. Each vault has its own totals and target.
 
@@ -73,11 +73,41 @@ Use **Ctrl+Enter**, **Ctrl-click**, or a file result’s **Open beside** button 
 
 Right-click a file, folder, wiki sidebar item, collection card, outline section, or manuscript chapter for actions on that item. For example, right-click a wiki category and choose **New entry here**, or right-click a selected file and choose **Move to folder** to move the selection.
 
-Use **Ctrl+N** to create a text, **Ctrl+O** for a vault folder path, **Ctrl+S** to save, and **Ctrl+K** to insert a local link while editing. On macOS, use Command for those four shortcuts. Mouse-wheel steps ease through the writing pane, and trackpad gestures use their native pixel deltas. The creation panels can set a vault-relative folder and include starter Markdown for texts, chapters, outlines, and wiki entries. A new manuscript can link to an existing outline, and new wikis and categories can start with a description.
+Use **Ctrl+N** to start a new text, **Ctrl+O** for a vault folder path, **Ctrl+S** to save, and **Ctrl+K** to insert a local link while editing. On macOS, use Command for those shortcuts. Mouse-wheel steps ease through the writing pane, and trackpad gestures use their native pixel deltas.
 
-Open **Files** from the vault home or use **Browse files** in the Command panel. Click to select a file and double-click to open it. Ctrl-click (Command-click on macOS) adds or removes a file from the selection, and Shift-click selects a range in the current sort order. Drag a file or a selection onto a folder to move it. Pause over a folder, the `..` parent folder row, or the vault root shortcut to open that location mid-drag. Drop inside the file list to move into the current folder. You can also use **Move to folder** from a file’s context menu. **New folder** accepts a vault-relative path such as `Books/Sangu`. Twome updates links that would break or change targets after the move. Convert compiled BYOK manuscripts to links before moving them. **Delete file** and **Delete folder** ask for confirmation, then move the item and any contents to the vault’s hidden `.twome/trash` folder. Each deleted copy keeps its original relative path inside a unique trash directory so it can be restored manually.
+### Keyboard shortcuts
 
-Top-level outline sections with subsections appear as dividers in the manuscript. Click **Start writing** on an empty chapter or a planned outline entry to begin drafting. Scroll to the end of the manuscript and hover over the bottom center of the pane to open **New chapter** and **Add existing file**.
+Open **Settings → Shortcuts** with the toolbar gear or **Ctrl+,**. Search by action or key. Click **+** to add another shortcut, or click an existing shortcut to replace or remove it. Press the keys together and choose **Save**. If another action uses that shortcut, Twome names it before you choose **Reassign**. **Esc** cancels recording. **Reset all** restores the built-in shortcuts after confirmation.
+
+Select text and press **Ctrl+B** for bold, **Ctrl+I** for italic, **Ctrl+Shift+X** for strikethrough, **Ctrl+Shift+H** for highlight, or **Ctrl+E** for inline code. Press the same shortcut again to remove the formatting. With no selection, type between the inserted marks and press the shortcut again to continue outside them. **Block quote** and **Bulleted list** work on whole lines. Find them in the command panel or assign your own keys. On macOS, the default editing shortcuts use Command in place of Ctrl.
+
+You can also edit the `[keybinds]` table in [config.toml](config/config.toml). The folder icon in Settings reveals your copy. Each shortcut has one action, and multiple shortcuts can share an action. For example, these lines give the palette two shortcuts.
+
+```toml
+[keybinds]
+"Ctrl+Space" = "open palette"
+"Ctrl+P" = "open palette"
+"Ctrl+B" = "bold"
+"Ctrl+Shift+B" = "toggle sidebar"
+```
+
+Add lines to the existing table to keep your other shortcuts. A missing table uses the defaults. An empty table clears all app shortcuts. Twome reloads changes while running and keeps the last working shortcuts if an edit is invalid. The first edit in Settings writes the complete table for older configs. Generated themes stay separate.
+
+Use the lowercase action labels from Settings. For a local template, use `new template` followed by its ID, such as `new template local.character-sheet`. Shortcuts need Ctrl, Alt, or Super (Command on macOS), or a function key from F1 through F24. Shift can be added to any of them. Escape stays available for closing panels.
+
+### Files and folders
+
+Type a title and press Enter to create a file in its default folder. The panel shows the final path before saving. To change the file type, open the menu beside the panel title. Your title and any compatible folder you picked stay in place.
+
+- **Folder** lists destinations in the vault. Search by name or path, choose **Vault root**, or type a new path such as `Drafts/Act One`. Hover over a folder and click its folder-plus icon to start a subfolder there. Twome creates new folders when you create the file.
+- **Outline** lets you link an existing outline to a new manuscript. Search by title or path and check the path under each result. Choose **No outline** to clear the selection.
+- Use the arrow keys and Enter to select a result. Escape closes the list and keeps the title. Press Enter in the title field to create the file. When adding optional starting text, sections, or a description, use **Ctrl+Enter** (**Command+Enter** on macOS) to create it.
+
+Open **Files** from the vault home or use **Browse files** in the Command panel. Choose **New file** or press **Ctrl+N** to create a file in the current folder. You can also right-click a folder and choose **New file here**. Click to select a file and double-click to open it. Ctrl-click (Command-click on macOS) adds or removes a file from the selection, and Shift-click selects a range in the current sort order. Drag a file or a selection onto a folder to move it. Pause over a folder, the `..` parent folder row, or the vault root shortcut to open that location mid-drag. Drop inside the file list to move into the current folder. You can also use **Move to folder** from a file’s context menu. **New folder** accepts a vault-relative path such as `Books/Sangu`. Twome updates links that would break or change targets after the move. Convert compiled BYOK manuscripts to links before moving them. **Delete file** and **Delete folder** ask for confirmation, then move the item and any contents to the vault’s hidden `.twome/trash` folder. Each deleted copy keeps its original relative path inside a unique trash directory so it can be restored manually.
+
+### Writing a manuscript
+
+Top-level outline sections with subsections appear as dividers in the manuscript. Click **Start writing** on an empty chapter or a planned outline entry to begin drafting. Scroll to the end of the manuscript and hover over the bottom center of the pane to open **New chapter** and **Attach file**.
 
 Pause at the **left edge** of a manuscript pane to see the full chapter list. Move away to hide it, or use **Chapters** in the header to keep it open. The right edge stays free for scrolling. Click a title to jump to it. Press **Ctrl+J** (**Command+J** on macOS) to search by title or chapter number, then use **↑/↓** and **Enter** to jump. **Esc** returns to the draft.
 
@@ -234,6 +264,8 @@ Click any value or **Add value** to edit the Markdown in place. Ordinary lists a
 ## Theme Twome
 
 Twome starts with a dark theme. **Settings** changes the base theme, palette, font family, font size, line height, writing width, default sidebar width, and corner radius. The corner radius slider defaults to 6 px and ranges from 0 px for square corners to 12 px. The writing page and the curves where panels meet it use twice that radius. The `writing_font` family applies to prose. Controls use a separate sans-serif font. Writing font size applies to document content across texts, manuscripts, outlines, and wikis. On Linux, it uses `$XDG_CONFIG_HOME/twome/config.toml` with `~/.config` as the default config home. The optional `theme.toml` next to [config.toml](config/config.toml) overrides matching keys. Appearance changes reload while the app runs.
+
+The writing sample in **Settings** previews your font, size and line height together. Enable **Reduce motion** to open and dismiss panels immediately, keep books still on hover and turn off mouse-wheel easing. This setting is stored as `reduce_motion` under `[appearance.layout]`.
 
 For Noctalia, install the [palette template](config/noctalia.toml.in) and register it in Noctalia's theme configuration.
 

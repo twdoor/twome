@@ -567,7 +567,6 @@ impl Workspace {
                 break;
             }
             let backspace = key.key == "backspace" && !key.modifiers.modified();
-            let history_key = key.key == "z" && key.modifiers.secondary(cx) && !key.modifiers.alt;
             if backspace {
                 if self.undo_enter(slot, window, cx) || self.remove_empty_chapter(slot, window, cx)
                 {
@@ -575,9 +574,6 @@ impl Workspace {
                 }
             } else {
                 self.panes[slot].chapter_history.backspace = false;
-                if history_key && self.step_chapter_history(slot, key.modifiers.shift, window, cx) {
-                    return true;
-                }
             }
             if key.key != "enter" || key.modifiers.modified() {
                 self.panes[slot].enter = None;

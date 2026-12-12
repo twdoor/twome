@@ -19,6 +19,7 @@ use crate::config::corner_radius;
 
 use super::{
     Form, Page, Workspace,
+    cover::Cover,
     tooltip::Tooltip,
     view::{button, column, display_name, icon, icon_button, kind_icon, row, small_label},
 };
@@ -188,6 +189,11 @@ impl Workspace {
             .iter()
             .all(|collection| collection.paths.is_empty());
         let words = format_count(catalog.draft_words as u64);
+        let draft_label = if catalog.draft_words == 1 {
+            "draft word"
+        } else {
+            "draft words"
+        };
         let entries = format_count(catalog.wiki_total as u64);
         let wiki_label = if catalog.wiki_total == 1 {
             "wiki entry"
@@ -219,8 +225,10 @@ impl Workspace {
                                     .child(div().truncate().text_color(colors.fg_muted)
                                         .text_size(px(13.)).child(if empty {
                                             "Choose a format to start writing.".to_owned()
+                                        } else if catalog.wiki_total == 0 {
+                                            format!("{words} {draft_label}")
                                         } else {
-                                            format!("{words} draft words   ·   {entries} {wiki_label}")
+                                            format!("{words} {draft_label}   ·   {entries} {wiki_label}")
                                         })),
                             )
                             .when_else(pane_width >= 420., |header| {
@@ -233,7 +241,7 @@ impl Workspace {
                             }),
                     )
                     .when(!recent.is_empty(), |body| {
-                        body.child(self.resume_card(slot, vault, &recent, wide, cx))
+                        body.child(self.resume_card(slot, vault, &recent, pane_width, cx))
                     })
                     .child(
                         div()
@@ -369,6 +377,7 @@ impl Workspace {
                     .child(activity_metric(
                         format_count(goal.saturating_sub(words)),
                         "Words left",
+                        IconName::Target,
                         cx,
                     ))
                     .child(
@@ -383,7 +392,8 @@ impl Workspace {
             .when(goal.is_none(), |tile| {
                 tile.justify_center().child(
                     row()
-                        .gap_1()
+                        .justify_center()
+                        .gap_2()
                         .child(icon(IconName::Target, colors.accent))
                         .child("Set daily goal"),
                 )
@@ -394,11 +404,11 @@ impl Workspace {
 
         div()
             .grid()
-            .grid_cols(if pane_width < 360. { 2 } else { 3 })
+            .grid_cols(if pane_width < 490. { 1 } else { 3 })
             .gap_3()
             .pt_4()
-            .child(activity_metric(day_label, "Writing streak", cx).py_2())
-            .child(activity_metric(time, "Focused time", cx).py_2())
+            .child(activity_metric(day_label, "Writing streak", IconName::CalendarDays, cx).py_2())
+            .child(activity_metric(time, "Focused time", IconName::Clock, cx).py_2())
             .child(goal_tile)
     }
 
@@ -407,13 +417,38 @@ impl Workspace {
         slot: usize,
         vault: &Vault,
         recent: &[PathBuf],
-        wide: bool,
+        pane_width: f32,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let colors = &cx.theme().colors;
         let path = &recent[0];
         let entry = &vault.entries[path];
         let resume = path.clone();
+        let wide = pane_width >= 740.;
+        let history = self.active_vault_history();
+        let cover = Cover::new(&vault.root, history.and_then(|h| h.cover_color()), cx);
+        let (title, caption) = match entry.kind {
+            Kind::Manuscript => {
+                let chapters = vault.chapters(path);
+                let current = history.and_then(|h| h.cursor(path)).and_then(|cursor| {
+                    chapters
+                        .iter()
+                        .position(|chapter| chapter.path.as_ref() == Some(&cursor.editor))
+                });
+                current.map_or_else(
+                    || (entry.title.clone(), chapter_count(chapters.len())),
+                    |i| {
+                        (
+                            chapters[i].title.clone(),
+                            format!("{}   ·   Chapter {}", entry.title, i + 1),
+                        )
+                    },
+                )
+            }
+            Kind::Text => (entry.title.clone(), word_count(entry.draft_words)),
+            other => (entry.title.clone(), other.label().to_owned()),
+        };
+        let paper = colors.sunken.blend(colors.accent.opacity(0.085));
         div()
             .flex()
             .gap_3()
@@ -425,33 +460,63 @@ impl Workspace {
                     .role(gpui::Role::Button)
                     .tab_index(0)
                     .min_w_0()
-                    .min_h(px(82.))
+                    .group("resume")
+                    .justify_between()
+                    .relative()
+                    .min_h(px(104.))
                     .flex_1()
                     .gap_3()
-                    .px_4()
+                    .px_5()
                     .py_3()
-                    .rounded(corner_radius(cx))
-                    .bg(colors.accent.opacity(0.08))
-                    .hover(|style| style.bg(colors.active))
-                    .focus_visible(|style| style.bg(colors.accent.opacity(0.22)))
+                    .rounded(super::edge_surface::page_radius(cx))
+                    .bg(paper)
+                    .focus_visible(|style| style.bg(colors.active))
                     .cursor_pointer()
-                    .child(home_glyph(entry.kind, cx))
+                    .when(pane_width >= 480., |card| {
+                        card.child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .bottom_0()
+                                .h(px(96.))
+                                .w(gpui::relative(0.48))
+                                .max_w(px(354.))
+                                .opacity(0.78)
+                                .group_hover("resume", |s| s.opacity(1.))
+                                .child(cover.banner(paper, cx)),
+                        )
+                    })
                     .child(
                         column()
                             .flex_1()
                             .min_w_0()
+                            .when(pane_width >= 480., |text| text.max_w(gpui::relative(0.64)))
                             .gap_1()
-                            .child(small_label("Continue writing", colors.accent))
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(icon(kind_icon(entry.kind), colors.accent))
+                                    .child(small_label("Continue writing", colors.accent)),
+                            )
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(18.))
+                                    .font_family(cx.theme().font_family.clone())
+                                    .text_size(px(20.))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child(entry.title.clone()),
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .text_color(colors.fg_muted)
+                                    .child(caption),
                             ),
                     )
                     .child(
                         row()
+                            .flex_none()
                             .justify_center()
                             .size(px(30.))
                             .rounded_full()
@@ -561,10 +626,10 @@ impl Workspace {
         let (path, title, kind, details) = match page {
             Page::Document(path) => {
                 let entry = &vault.entries[path];
-                let details = if entry.kind == Kind::Text {
-                    format!("{} words", format_count(entry.draft_words as u64))
-                } else {
-                    entry.kind.label().to_owned()
+                let details = match entry.kind {
+                    Kind::Text => word_count(entry.draft_words),
+                    Kind::Manuscript => chapter_count(vault.chapters(path).len()),
+                    other => other.label().to_owned(),
                 };
                 (path, entry.title.clone(), entry.kind, details)
             }
@@ -648,22 +713,37 @@ fn section_title(label: &'static str) -> Div {
         .child(label)
 }
 
-fn activity_metric(value: String, label: &'static str, cx: &App) -> Div {
+fn word_count(count: usize) -> String {
+    let unit = if count == 1 { "word" } else { "words" };
+    format!("{} {unit}", format_count(count as u64))
+}
+
+fn chapter_count(count: usize) -> String {
+    let unit = if count == 1 { "chapter" } else { "chapters" };
+    format!("{} {unit}", format_count(count as u64))
+}
+
+fn activity_metric(value: String, label: &'static str, glyph: IconName, cx: &App) -> Div {
     let colors = &cx.theme().colors;
-    column()
+    row()
         .min_w_0()
-        .gap_1()
+        .gap_3()
+        .child(icon(glyph, colors.fg_muted))
         .child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(value),
-        )
-        .child(
-            div()
-                .text_size(px(12.))
-                .text_color(colors.fg_muted)
-                .child(label),
+            column()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(value),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors.fg_muted)
+                        .child(label),
+                ),
         )
 }
 

@@ -2,8 +2,9 @@ use std::{borrow::Cow, path::Path, rc::Rc};
 
 use ely_core::{
     buttons::{Button, ButtonVariant},
-    forms::{Slider, TextInput, hex},
-    primitives::{Icon, IconName},
+    forms::{Slider, Switch, TextInput, hex},
+    layout::ScrollArea,
+    primitives::{FocusScope, Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use ely_documents::{MarkdownBlock, MarkdownReader, MarkdownRenderer, markdown_tree, mdast};
@@ -16,13 +17,16 @@ use gpui::{
 use super::{
     Form, HoverTarget, Page, Workspace,
     documents::DOCUMENT_STATUS_HEIGHT,
-    edge_surface::{Cutout, PanelOrigin, ease, page_radius, paper_shadows, progress, side_panel},
+    edge_surface::{
+        Cutout, PanelOrigin, content_opacity, ease, exit_fraction, page_radius, paper_shadows,
+        progress, side_panel,
+    },
     references,
     tooltip::IconButton,
 };
 use crate::{
+    actions::Action,
     config::{self, Preference, corner_radius},
-    templates::TemplateKey,
     vault::{Kind, Vault, body_without_title, file_title, wiki_body, wiki_title},
 };
 
@@ -66,7 +70,7 @@ fn paper(cx: &App) -> Div {
         .shadow(paper_shadows(cx).into())
 }
 
-fn pane_surface(background: Div, content: impl IntoElement, dim: bool, cx: &App) -> Div {
+fn pane_surface(background: Div, content: impl IntoElement, dim: f32, cx: &App) -> Div {
     column()
         .relative()
         .flex_1()
@@ -74,13 +78,13 @@ fn pane_surface(background: Div, content: impl IntoElement, dim: bool, cx: &App)
         .min_h_0()
         .child(background)
         .child(content)
-        .when(dim, |page| {
+        .when(dim > 0., |page| {
             page.child(
                 div().absolute().inset_0().rounded(page_radius(cx)).bg(cx
                     .theme()
                     .colors
                     .sunken
-                    .opacity(0.72)),
+                    .opacity(0.65 * dim)),
             )
         })
 }
@@ -103,6 +107,11 @@ impl Field {
             size: ControlSize::Md,
             clearable: false,
         }
+    }
+
+    pub(super) fn large(mut self) -> Self {
+        self.size = ControlSize::Lg;
+        self
     }
 
     pub(super) fn compact(mut self) -> Self {
@@ -270,7 +279,7 @@ impl Render for Workspace {
         let now = cx.background_executor().now();
         if self
             .closing_form
-            .is_some_and(|exit| cx.reduce_motion() || progress(exit.started, now) >= 1.)
+            .is_some_and(|exit| cx.reduce_motion() || exit_fraction(exit.started, now) >= 1.)
         {
             self.closing_form = None;
             self.creation_fields = Default::default();
@@ -292,6 +301,15 @@ impl Render for Workspace {
         let compact = self.compact_sidebar(width);
         if !compact {
             self.sidebar.drawer = false;
+            self.sidebar.reveal = Default::default();
+        }
+        let drawer = self.sidebar.reveal.animate(self.sidebar.drawer, window, cx);
+        for pane in &mut self.panes {
+            pane.links_reveal.animate(
+                pane.panel == Some(super::documents::SidePanel::Connections),
+                window,
+                cx,
+            );
         }
         let visible = self.sidebar.visible(compact);
         let docked_width = if visible && !compact {
@@ -307,6 +325,7 @@ impl Render for Workspace {
         column()
             .key_context("Twome")
             .track_focus(&self.focus)
+            .capture_key_down(cx.listener(Self::dispatch_shortcut))
             .when(settings_open, |root| {
                 root.on_key_down(cx.listener(Self::workspace_key))
             })
@@ -327,7 +346,7 @@ impl Render for Workspace {
                     .visible_panes()
                     .iter()
                     .any(|pane| pane.page == Page::Home && pane.picker.is_none());
-                let catalog = if visible || home {
+                let catalog = if visible || drawer > 0. || home {
                     self.catalog(vault, home)
                 } else {
                     Default::default()
@@ -341,7 +360,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .when(visible && !compact, |body| {
-                        body.child(self.project_sidebar(vault, &catalog, cx))
+                        body.child(self.project_sidebar(vault, &catalog, false, cx))
                     })
                     .child(self.pane(
                         0,
@@ -403,14 +422,16 @@ impl Render for Workspace {
                             cx,
                         ))
                     })
-                    .when(visible && compact, |body| {
-                        body.child(div().absolute().inset_0().occlude().on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, _, _, cx| {
-                                view.sidebar.drawer = false;
-                                cx.notify();
-                            }),
-                        ))
+                    .when(compact && (visible || drawer > 0.), |body| {
+                        body.when(visible, |body| {
+                            body.child(div().absolute().inset_0().occlude().on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|view, _, _, cx| {
+                                    view.sidebar.drawer = false;
+                                    cx.notify();
+                                }),
+                            ))
+                        })
                         .child(
                             column()
                                 .absolute()
@@ -422,26 +443,23 @@ impl Render for Workspace {
                                     PANE_HEADER_HEIGHT
                                 }))
                                 .bottom(px(PAGE_INSET + DOCUMENT_STATUS_HEIGHT))
-                                .child(Cutout::new(
-                                    "project-drawer",
+                                .child(Cutout::tracked(
                                     PanelOrigin::Left,
+                                    drawer,
+                                    !visible,
                                     side_panel(cx)
+                                        .opacity(content_opacity(drawer))
                                         .debug_selector(|| "project-drawer".into())
-                                        .child(self.project_sidebar(vault, &catalog, cx)),
+                                        .child(self.project_sidebar(vault, &catalog, true, cx)),
                                 )),
                         )
                     })
                     .into_any_element()
             } else {
-                pane_surface(
-                    paper(cx),
-                    self.library(cx),
-                    self.toolbar_popup().is_some(),
-                    cx,
-                )
-                .mx_3()
-                .mb_3()
-                .into_any_element()
+                pane_surface(paper(cx), self.library(cx), self.toolbar_amount(cx), cx)
+                    .mx_3()
+                    .mb_3()
+                    .into_any_element()
             })
             .when(writing, |root| {
                 let vault = self.vault.as_ref().unwrap();
@@ -525,6 +543,7 @@ impl Render for Workspace {
                         })
                     }))
                     .or(self.theme_error.as_ref())
+                    .or(self.binding_error.as_ref())
                     .into_iter()
                     .chain(self.template_error.as_ref())
                     .map(|error| {
@@ -546,6 +565,7 @@ impl Render for Workspace {
                 }
             }))
             .children(self.settings_picker_view(window, cx))
+            .children(self.creation_picker_view(window, cx))
             .children(self.image_preview_view(cx))
             .children(self.context_menu_view(cx))
     }
@@ -558,21 +578,27 @@ impl Workspace {
             .filter(|&(slot, form)| form.is_popup() && !self.is_chapter_form(slot, form))
     }
 
-    pub(super) fn grow_from_toolbar(&self, panel: impl IntoElement, cx: &App) -> Div {
+    fn toolbar_amount(&self, cx: &App) -> f32 {
+        if self.toolbar_popup().is_none() {
+            return 0.;
+        }
         let now = cx.background_executor().now();
-        let closing = self.form.is_none();
-        let amount = if cx.reduce_motion() {
+        if cx.reduce_motion() {
             1.
         } else if let Some(exit) = self.closing_form {
-            exit.from * (1. - ease(progress(exit.started, now)))
+            exit.from * (1. - exit_fraction(exit.started, now))
         } else {
             ease(progress(self.form_opened_at, now))
-        };
+        }
+    }
+
+    pub(super) fn grow_from_toolbar(&self, panel: impl IntoElement + Styled, cx: &App) -> Div {
+        let amount = self.toolbar_amount(cx);
         column().w_full().items_center().child(Cutout::tracked(
             PanelOrigin::Top,
             amount,
-            closing,
-            panel,
+            self.form.is_none(),
+            panel.opacity(content_opacity(amount)),
         ))
     }
 
@@ -581,8 +607,14 @@ impl Workspace {
         let modifiers = event.keystroke.modifiers;
         if key == "escape" && !modifiers.modified() && self.context_menu.take().is_some() {
             cx.notify();
+        } else if key == "escape" && !modifiers.modified() && self.creation_fields.picker.is_some()
+        {
+            self.close_creation_picker(window, cx);
         } else if key == "escape" && !modifiers.modified() && self.settings_picker.is_some() {
             self.close_settings_picker(window, cx);
+        } else if key == "escape" && !modifiers.modified() && self.cancel_shortcut_edit(window, cx)
+        {
+            // Stay in the shortcuts list.
         } else if key == "escape" && !modifiers.modified() && self.form.is_some() {
             self.dismiss_popup(window, cx);
         } else if key == "escape" && !modifiers.modified() && self.sidebar.drawer {
@@ -598,30 +630,8 @@ impl Workspace {
             cx.notify();
         } else if key == "escape" && !modifiers.modified() && self.tools.writing && !event.is_held {
             self.toggle_writing_tools(cx);
-        } else if !modifiers.secondary(cx) || modifiers.alt || modifiers.shift || event.is_held {
-            return;
         } else {
-            let slot = self.active;
-            match key {
-                "b" if self.vault.is_some() && self.form.is_none() => {
-                    self.toggle_sidebar(window, cx)
-                }
-                "," => self.show_form(slot, Form::Settings, window, cx),
-                "s" => {
-                    self.flush(cx);
-                }
-                "o" => self.show_form(slot, Form::Folder, window, cx),
-                "n" if self.vault.is_some() => {
-                    self.show_form(slot, Form::new_document(Kind::Text), window, cx)
-                }
-                "j" if self.form.is_none() && self.is_manuscript(slot) => {
-                    self.show_form(slot, Form::Contents, window, cx)
-                }
-                "k" if self.panes[slot].writing_input().is_some() => {
-                    self.show_form(slot, Form::InsertLink, window, cx)
-                }
-                _ => return,
-            }
+            return;
         }
         cx.stop_propagation();
     }
@@ -652,7 +662,7 @@ impl Workspace {
                     bar.child(
                         icon_button(
                             "swap-panes",
-                            "Swap panes",
+                            self.keybinds.hint(&Action::Swap, "Swap panes"),
                             IconName::Repeat,
                             cx,
                             |view, window, cx| view.swap_panes(window, cx),
@@ -663,7 +673,8 @@ impl Workspace {
                 .child(
                     icon_button(
                         "refresh",
-                        "Refresh vault from disk",
+                        self.keybinds
+                            .hint(&Action::Refresh, "Refresh vault from disk"),
                         IconName::RotateCw,
                         cx,
                         |view, window, cx| view.refresh(window, cx),
@@ -674,7 +685,7 @@ impl Workspace {
             .child(
                 icon_button(
                     "settings",
-                    "Settings",
+                    self.keybinds.hint(&Action::Settings, "Settings"),
                     IconName::Settings,
                     cx,
                     |view, window, cx| view.show_form(view.active, Form::Settings, window, cx),
@@ -707,11 +718,14 @@ impl Workspace {
                             div().debug_selector(|| "toggle-sidebar".into()).child(
                                 icon_button(
                                     "toggle-sidebar",
-                                    if visible {
-                                        "Hide sidebar (Ctrl+B)"
-                                    } else {
-                                        "Show sidebar (Ctrl+B)"
-                                    },
+                                    self.keybinds.hint(
+                                        &Action::Sidebar,
+                                        if visible {
+                                            "Hide sidebar"
+                                        } else {
+                                            "Show sidebar"
+                                        },
+                                    ),
                                     IconName::PanelLeft,
                                     cx,
                                     |view, window, cx| view.toggle_sidebar(window, cx),
@@ -756,7 +770,10 @@ impl Workspace {
                     .debug_selector(|| "command-panel-toggle".into())
                     .role(gpui::Role::Button)
                     .tab_index(0)
-                    .aria_label("Search files and commands (Ctrl+Space)")
+                    .aria_label(
+                        self.keybinds
+                            .hint(&Action::Palette, "Search files and commands"),
+                    )
                     .cursor_pointer()
                     .rounded(corner_radius(cx))
                     .gap_2()
@@ -779,13 +796,18 @@ impl Workspace {
                                     "Search commands"
                                 },
                             ))
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .px_1()
-                                    .rounded(px(4.))
-                                    .bg(colors.bg)
-                                    .child("Ctrl Space"),
+                            .when_some(
+                                self.keybinds.for_action(&Action::Palette).next(),
+                                |search, key| {
+                                    search.child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .px_1()
+                                            .rounded(px(4.))
+                                            .bg(colors.bg)
+                                            .child(key.to_owned()),
+                                    )
+                                },
                             )
                     })
                     .on_click(
@@ -837,11 +859,13 @@ impl Workspace {
                 }
             }
         };
-        let drawer_overlaps = self.sidebar.drawer && slot == 0 && !self.tools.writing;
-        let dim = self.toolbar_popup().is_some() || drawer_overlaps;
+        let mut dim = self.toolbar_amount(cx);
+        if slot == 0 && !self.tools.writing {
+            dim = dim.max(self.sidebar.reveal.position(cx).0);
+        }
         // The wiki rail sits outside the paper. Keep its resize handle on the
         // actual sheet edge, including when a split puts it on the right.
-        let background = paper(cx).when(wiki.is_some() && !dim, |sheet| {
+        let background = paper(cx).when(wiki.is_some() && dim == 0., |sheet| {
             let width = self.wiki_rail_width(slot, pane_width);
             if width == 0. {
                 sheet
@@ -1178,6 +1202,9 @@ impl Workspace {
                     self.close_form(window, cx);
                 }
             }
+            Some((slot, Form::New(_))) if self.creation_fields.from_files => {
+                self.show_form(slot, Form::Files, window, cx);
+            }
             Some((slot, Form::NewFolder | Form::MoveFiles)) => {
                 self.cancel_file_form(slot, window, cx)
             }
@@ -1304,8 +1331,12 @@ impl Workspace {
         let choice = matches!(form, Form::Files | Form::AssignOutlineRow(_));
         let body = column().px_5().py_4().gap_3();
         let body = match form {
-            Form::Settings => body.child(self.settings_view(
-                (f32::from(window.viewport_size().height) - 176.).max(120.),
+            Form::Settings if self.shortcuts.active => body.pt_1().pb_3().child(self.shortcuts_view(
+                (f32::from(window.viewport_size().height) - 154.).max(120.),
+                cx,
+            )),
+            Form::Settings => body.pt_1().pb_3().child(self.settings_view(
+                (f32::from(window.viewport_size().height) - 154.).max(120.),
                 cx,
             )),
             Form::Contents | Form::AssignOutlineRow(_) => unreachable!("shown in the chapter navigator"),
@@ -1335,21 +1366,12 @@ impl Workspace {
                         "The file will move to .twome/trash in this vault. Links to the file may stop working."
                     },
                 )),
-            Form::New(_) | Form::NewChapter | Form::NewOutlineChapter(_) | Form::NewWiki | Form::NewCategory => {
-                let initial_label = match form {
-                    Form::New(TemplateKey::Builtin(Kind::Manuscript)) => "Outline (optional)",
-                    Form::New(TemplateKey::Builtin(Kind::Outline)) => "Starting sections (optional)",
-                    Form::NewWiki | Form::NewCategory => "Description (optional)",
-                    _ => "Starting text (optional)",
-                };
-                body.child(column().gap_1().child("Name").child(Field::new(&self.form_input)))
-                    .children(self.creation_fields.destination.as_ref().map(|field| {
-                        column().gap_1().child("Folder inside the vault").child(Field::new(field))
-                    }))
-                    .children(self.creation_fields.initial.as_ref().map(|field| {
-                        column().gap_1().child(initial_label).child(Field::new(field))
-                    }))
-            }
+            _ if form.file_creation() => body.pt_1().child(
+                ScrollArea::new("creation-body")
+                    .vertical()
+                    .max_h(px((f32::from(window.viewport_size().height) - 154.).max(96.)))
+                    .child(self.creation_body(form, false, cx)),
+            ),
             _ => body
                 .when(form == Form::LinkOutline, |body| body.child(
                     div().text_color(colors.fg_muted).child("Chapters attached to this outline will be added to the manuscript.")
@@ -1394,17 +1416,19 @@ impl Workspace {
                             .px_5()
                             .py_3()
                             .justify_between()
-                            .child(
-                                div()
+                            .child(match form {
+                                Form::Settings => self.settings_tabs(cx),
+                                Form::New(key) => self.creation_heading(key, cx),
+                                _ => div()
                                     .text_size(px(16.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(title),
-                            )
+                            })
                             .child(
                                 row()
                                     .gap_2()
                                     .when(settings, |actions| {
-                                        actions.child(button(
+                                        actions.child(icon_button(
                                             "config-file",
                                             "Show config",
                                             IconName::FolderOpen,
@@ -1426,13 +1450,17 @@ impl Workspace {
                     )
                     .child(
                         body.children(
-                            self.form_error.as_ref().map(|message| {
-                                div().text_color(colors.danger).child(message.clone())
-                            }),
+                            self.form_error
+                                .as_ref()
+                                .filter(|_| !form.file_creation())
+                                .map(|message| {
+                                    div().text_color(colors.danger).child(message.clone())
+                                }),
                         ),
                     )
                     .when(
                         !settings
+                            && !form.file_creation()
                             && !picker
                             && !choice
                             && !matches!(form, Form::Contents | Form::DailyGoal),
@@ -1493,7 +1521,16 @@ impl Workspace {
                             )
                         },
                     );
-                self.grow_from_toolbar(panel, cx)
+                let popup = self.grow_from_toolbar(panel, cx);
+                if let Some(focus) = &self.creation_fields.focus {
+                    FocusScope::new(focus)
+                        .w_full()
+                        .trap()
+                        .child(popup)
+                        .into_any_element()
+                } else {
+                    popup.into_any_element()
+                }
             })
             .into_any_element()
     }
@@ -1534,11 +1571,11 @@ impl Workspace {
 
     fn settings_view(&self, max_height: f32, cx: &Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;
+        let workspace = cx.weak_entity();
+        let typography = &self.appearance.typography;
         let settings = column()
-            .id("appearance-settings")
-            .max_h(px(max_height))
-            .overflow_y_scroll()
-            .pr_2()
+            .pr_3()
+            .pb_2()
             .gap_4()
             .child(
                 row()
@@ -1549,7 +1586,8 @@ impl Workspace {
                             .gap_1()
                             .children([("Dark", true), ("Light", false)].map(|(label, dark)| {
                                 Button::new(label, label)
-                                    .size(ControlSize::Sm)
+                                    .icon(if dark { IconName::Moon } else { IconName::Sun })
+                                    .size(ControlSize::Md)
                                     .variant(if self.appearance.is_dark() == dark {
                                         ButtonVariant::Subtle
                                     } else {
@@ -1571,32 +1609,33 @@ impl Workspace {
             .child(
                 column()
                     .gap_2()
-                    .child(small_label("Typography and layout", colors.fg_muted))
                     .child(
                         row()
                             .justify_between()
                             .gap_2()
                             .child(Preference::Font.label())
                             .child(
-                                div().w(px(224.)).min_w_0().child(
-                                    column()
-                                        .gap_2()
-                                        .child(self.settings_trigger(Preference::Font, cx))
-                                        .child(
-                                            div()
-                                                .font_family(
-                                                    self.appearance.typography.writing_font.clone(),
-                                                )
-                                                .text_size(cx.theme().text_size(TextSize::Lg))
-                                                .text_color(colors.fg_muted)
-                                                .child(ely_core::i18n::text(
-                                                    cx,
-                                                    "theme.size.sample",
-                                                    &[],
-                                                )),
-                                        ),
-                                ),
+                                div()
+                                    .w(px(224.))
+                                    .min_w_0()
+                                    .child(self.settings_trigger(Preference::Font, cx)),
                             ),
+                    )
+                    .child(
+                        column()
+                            .debug_selector(|| "writing-sample".into())
+                            .rounded(corner_radius(cx))
+                            .bg(colors.sunken)
+                            .px_4()
+                            .h(px(92.))
+                            .flex_none()
+                            .justify_center()
+                            .overflow_hidden()
+                            .font_family(cx.theme().font_family.clone())
+                            .text_size(px(typography.writing_size))
+                            .line_height(px(typography.line_height))
+                            .child(div().truncate().child("The last train came at dusk."))
+                            .child(div().truncate().child("Its windows held the sky.")),
                     )
                     .children(
                         [
@@ -1671,34 +1710,60 @@ impl Workspace {
                     ),
             )
             .child(
-                column()
-                    .gap_1()
-                    .child(small_label("Palette", colors.fg_muted))
-                    .children(
-                        Preference::PALETTE.map(|preference| self.palette_setting(preference, cx)),
+                div()
+                    .debug_selector(|| "settings-reduce-motion".into())
+                    .child(
+                        Switch::new("reduce-motion", self.appearance.layout.reduce_motion)
+                            .label(Preference::ReduceMotion.label())
+                            .on_change(move |on, _, cx| {
+                                let _ = workspace.update(cx, |view, cx| {
+                                    view.save_preference(
+                                        Preference::ReduceMotion,
+                                        &on.to_string(),
+                                        cx,
+                                    );
+                                });
+                            }),
                     ),
             )
             .child(
-                div()
-                    .text_color(colors.fg_muted)
-                    .child("Included theme files can override these preferences."),
+                column()
+                    .gap_2()
+                    .child(small_label("Palette", colors.fg_muted))
+                    .child(div().grid().grid_cols(2).gap_x_5().gap_y_1().children(
+                        Preference::PALETTE.map(|preference| self.palette_setting(preference, cx)),
+                    ))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(colors.fg_muted)
+                            .child("Included theme files can override these preferences."),
+                    ),
             );
         #[cfg(target_os = "linux")]
         let settings = settings.child(self.update_settings(cx));
-        settings
+        ScrollArea::new("appearance-settings")
+            .vertical()
+            .shadows()
+            .max_h(px(max_height))
+            .child(settings)
     }
     fn palette_setting(&self, preference: Preference, cx: &Context<Self>) -> Div {
         let color = self.appearance.palette_color(preference);
         row()
             .justify_between()
+            .gap_1()
+            .min_w_0()
+            .text_size(px(13.))
             .debug_selector(move || format!("settings-color-{}", preference.label()))
-            .child(preference.label())
+            .child(div().min_w_0().truncate().child(preference.label()))
             .child(
                 row()
                     .gap_2()
                     .child(
                         div()
                             .text_color(cx.theme().colors.fg_muted)
+                            .text_size(px(12.))
                             .child(hex(color.to_rgb())),
                     )
                     .child(self.settings_trigger(preference, cx)),

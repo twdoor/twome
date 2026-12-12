@@ -1,7 +1,4 @@
-use std::{
-    hash::{DefaultHasher, Hash, Hasher},
-    path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use anyhow::{Result, ensure};
 use ely_core::{
@@ -11,20 +8,19 @@ use ely_core::{
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    AnyElement, App, ClickEvent, Context, CursorStyle, Div, FontWeight, IntoElement, MouseButton,
+    AnyElement, ClickEvent, Context, CursorStyle, Div, FontWeight, IntoElement, MouseButton,
     Render, SharedString, Window, div, prelude::*, px, rgb,
 };
 
 use super::{
     Form, Workspace, context_menu,
+    cover::{BOOK_HEIGHT, BOOK_WIDTH, Book, Cover},
     home::home_title,
     tooltip::{IconButton, Tooltip},
     view::{button, column, display_name, icon, row, small_label},
 };
 use crate::config::{Shelf, corner_radius};
 
-const BOOK_WIDTH: f32 = 144.;
-const BOOK_HEIGHT: f32 = 191.;
 const COVER_COLORS: [(&str, u32); 6] = [
     ("Rose", 0xc36a78),
     ("Amber", 0xca9455),
@@ -42,7 +38,7 @@ struct VaultDrag {
 
 impl Render for VaultDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        book_cover(&self.path, self.color, cx).shadow_lg()
+        Book::new(&self.path, self.color, false, cx).face(1., cx)
     }
 }
 
@@ -81,16 +77,20 @@ impl Workspace {
                             )
                             .when(!self.session.vaults.is_empty(), |header| {
                                 header.child(
-                                    div().debug_selector(|| "continue-writing".into()).child(
-                                        button(
-                                            "continue",
-                                            "Continue writing",
-                                            IconName::ArrowRight,
-                                            cx,
-                                            |view, window, cx| view.continue_writing(window, cx),
-                                        )
-                                        .variant(ButtonVariant::Primary)
-                                        .size(ControlSize::Lg),
+                                    row().gap_3().child(self.add_vault_control(cx)).child(
+                                        div().debug_selector(|| "continue-writing".into()).child(
+                                            button(
+                                                "continue",
+                                                "Continue writing",
+                                                IconName::ArrowRight,
+                                                cx,
+                                                |view, window, cx| {
+                                                    view.continue_writing(window, cx)
+                                                },
+                                            )
+                                            .variant(ButtonVariant::Primary)
+                                            .size(ControlSize::Lg),
+                                        ),
                                     ),
                                 )
                             }),
@@ -174,8 +174,8 @@ impl Workspace {
                     .flex()
                     .flex_wrap()
                     .items_end()
-                    .gap_x(px(18.))
-                    .gap_y(px(16.))
+                    .gap_x(px(22.))
+                    .gap_y(px(24.))
                     .pb_2()
                     .border_b_2()
                     .border_color(colors.border)
@@ -185,31 +185,24 @@ impl Workspace {
                             .iter()
                             .map(|path| self.vault_book(index, path, cx)),
                     )
-                    .when(index == 0, |shelf| {
-                        shelf.child(self.add_vault_tile(cx)).when(
-                            self.session.vaults.is_empty(),
-                            |shelf| {
-                                shelf.child(
-                                    div()
-                                        .py_5()
-                                        .text_color(colors.fg_muted)
-                                        .child("Open a Markdown folder or create a vault."),
-                                )
-                            },
-                        )
+                    .when(index == 0 && self.session.vaults.is_empty(), |shelf| {
+                        shelf.child(self.add_vault_control(cx))
                     })
-                    .when(index != 0 && shelf.vaults.is_empty(), |shelf| {
-                        shelf.child(
-                            row()
-                                .w_full()
-                                .h(px(BOOK_HEIGHT))
-                                .justify_center()
-                                .rounded(corner_radius(cx))
-                                .bg(colors.surface)
-                                .text_color(colors.fg_muted)
-                                .child("Drop vaults here"),
-                        )
-                    }),
+                    .when(
+                        shelf.vaults.is_empty() && (index != 0 || !self.session.vaults.is_empty()),
+                        |shelf| {
+                            shelf.child(
+                                row()
+                                    .w_full()
+                                    .h(px(BOOK_HEIGHT))
+                                    .justify_center()
+                                    .rounded(corner_radius(cx))
+                                    .bg(colors.surface)
+                                    .text_color(colors.fg_muted)
+                                    .child("Drop vaults here"),
+                            )
+                        },
+                    ),
             )
     }
 
@@ -246,7 +239,15 @@ impl Workspace {
             .find(|history| history.path == path)
             .and_then(|history| history.cover_color());
         let menu_path = path.to_owned();
-        book_cover(path, color, cx)
+        let current =
+            self.session.vaults.first().is_some_and(|history| {
+                history.path == path && !history.recent_documents().is_empty()
+            });
+        div()
+            .w(px(BOOK_WIDTH))
+            .h(px(BOOK_HEIGHT))
+            .rounded(corner_radius(cx))
+            .child(Book::new(path, color, current, cx))
             .id(SharedString::from(id.clone()))
             .debug_selector(move || id.clone())
             .role(gpui::Role::Button)
@@ -254,11 +255,16 @@ impl Workspace {
             .tab_index(0)
             .tooltip(Tooltip::text(path.to_string_lossy().into_owned()))
             .cursor(CursorStyle::OpenHand)
-            .hover(|style| style.shadow_md())
-            .focus_visible(|style| style.bg(colors.surface.blend(colors.focus.opacity(0.18))))
+            .focus_visible(|style| {
+                style.shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(0.), colors.focus).spread_radius(px(2.)),
+                ])
+            })
             .drag_over::<VaultDrag>(|style, _, _, cx| {
                 let colors = &cx.theme().colors;
-                style.bg(colors.surface.blend(colors.selection))
+                style.shadow(vec![
+                    gpui::BoxShadow::new(px(0.), px(0.), colors.accent).spread_radius(px(3.)),
+                ])
             })
             .on_drop(cx.listener(move |view, drag: &VaultDrag, _, cx| {
                 cx.stop_propagation();
@@ -288,26 +294,65 @@ impl Workspace {
             }))
     }
 
-    fn add_vault_tile(&self, cx: &Context<Self>) -> impl IntoElement {
+    fn add_vault_control(&self, cx: &Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        column()
+        let empty = self.session.vaults.is_empty();
+        row()
             .id("add-vault-tile")
             .debug_selector(|| "add-vault-tile".into())
             .role(gpui::Role::Button)
+            .aria_label("Add vault")
             .tab_index(0)
-            .w(px(BOOK_WIDTH))
-            .h(px(BOOK_HEIGHT))
-            .items_center()
-            .justify_center()
-            .gap_2()
+            .cursor_pointer()
             .rounded(corner_radius(cx))
-            .bg(colors.surface)
-            .text_color(colors.fg)
+            .gap_2()
+            .when_else(
+                empty,
+                |item| {
+                    item.relative()
+                        .w_full()
+                        .h(px(BOOK_HEIGHT))
+                        .px_6()
+                        .bg(colors.surface)
+                        .child(
+                            div()
+                                .absolute()
+                                .right_0()
+                                .bottom_0()
+                                .w(gpui::relative(0.42))
+                                .h(px(148.))
+                                .child(
+                                    Cover::new(Path::new("Library"), None, cx)
+                                        .banner(colors.surface, cx),
+                                ),
+                        )
+                        .child(
+                            column()
+                                .gap_3()
+                                .max_w(gpui::relative(0.55))
+                                .child(
+                                    row()
+                                        .gap_2()
+                                        .text_color(colors.accent)
+                                        .child(icon(IconName::Plus, colors.accent))
+                                        .child("Add vault"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(colors.fg_muted)
+                                        .child("Open a Markdown folder or create a vault."),
+                                ),
+                        )
+                },
+                |item| {
+                    item.h(px(32.))
+                        .px_3()
+                        .child(icon(IconName::Plus, colors.accent))
+                        .child("Add vault")
+                },
+            )
             .hover(|style| style.bg(colors.surface.blend(colors.hover)))
             .focus_visible(|style| style.bg(colors.surface.blend(colors.focus.opacity(0.18))))
-            .cursor_pointer()
-            .child(icon(IconName::Plus, colors.accent).size(ely_core::theme::IconSize::Lg))
-            .child("Add vault")
             .on_click(cx.listener(|view, event: &ClickEvent, window, cx| {
                 view.show_library_menu(LibraryMenu::AddVault, event.position(), window, cx);
             }))
@@ -637,76 +682,4 @@ fn shelf_neighbors(
     ]
     .into_iter()
     .flatten()
-}
-
-fn book_cover(path: &Path, color: Option<u32>, cx: &App) -> Div {
-    let theme = cx.theme();
-    let colors = &theme.colors;
-    let ink = color.map_or_else(
-        || {
-            let mut hash = DefaultHasher::new();
-            path.hash(&mut hash);
-            let mut ink = colors.accent;
-            ink.h =
-                (ink.h + [0.0, 0.11, 0.32, 0.50, 0.68, 0.85][(hash.finish() % 6) as usize]) % 1.;
-            ink
-        },
-        |color| rgb(color).into(),
-    );
-    let binding = ink.opacity(0.28);
-    column()
-        .relative()
-        .w(px(BOOK_WIDTH))
-        .h(px(BOOK_HEIGHT))
-        .overflow_hidden()
-        .rounded(corner_radius(cx))
-        .rounded_l(corner_radius(cx) / 2.)
-        .bg(colors.surface)
-        .shadow_sm()
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .bg(ink.opacity(if color.is_some() { 0.38 } else { 0.16 })),
-        )
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(px(10.))
-                .bg(binding)
-                .border_r_1()
-                .border_color(ink.opacity(0.33)),
-        )
-        .child(
-            column()
-                .relative()
-                .size_full()
-                .pl(px(22.))
-                .pr_3()
-                .pt(px(25.))
-                .pb_4()
-                .child(div().w(px(25.)).h(px(2.)).bg(ink).flex_none())
-                .child(
-                    div()
-                        .mt_4()
-                        .font_family(theme.font_family.clone())
-                        .text_size(px(19.))
-                        .line_height(px(23.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .overflow_hidden()
-                        .line_clamp(3)
-                        .child(display_name(path)),
-                )
-                .child(div().flex_1())
-                .child(
-                    row()
-                        .pt_2()
-                        .border_t_1()
-                        .border_color(binding)
-                        .child(icon(IconName::BookOpen, colors.fg_muted)),
-                ),
-        )
 }

@@ -1,11 +1,8 @@
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use gpui::{Context, Task, Window};
 
-use super::{
-    Workspace,
-    edge_surface::{ease, progress},
-};
+use super::{Workspace, edge_surface::Reveal};
 use crate::templates::DocumentView;
 
 #[derive(Default)]
@@ -13,7 +10,7 @@ pub(super) struct WritingTools {
     pub writing: bool,
     pub opacity: f32,
     shown: bool,
-    fade: Option<(Instant, f32)>,
+    fade: Reveal,
     idle: Option<Task<()>>,
 }
 
@@ -45,7 +42,9 @@ impl Workspace {
                 opacity: 1.,
                 ..Default::default()
             };
+            self.tools.fade.open = true;
             self.sidebar.drawer = false;
+            self.sidebar.reveal = Default::default();
             if writing {
                 self.delay_hiding_tools(Duration::from_millis(1800), cx);
             }
@@ -57,33 +56,16 @@ impl Workspace {
                 .panes
                 .iter()
                 .any(|pane| pane.panel == Some(super::documents::SidePanel::Connections));
-        let target = if !writing || pinned || self.tools.shown {
-            1.
-        } else {
-            0.
-        };
-        if pinned || cx.reduce_motion() {
-            self.tools.fade = None;
-        }
-        self.tools.opacity = if let Some((start, from)) = self.tools.fade {
-            let progress = progress(start, cx.background_executor().now());
-            if progress < 1. {
-                window.request_animation_frame();
-                from + (target - from) * ease(progress)
-            } else {
-                self.tools.fade = None;
-                target
-            }
-        } else {
-            target
-        };
+        self.tools.opacity =
+            self.tools
+                .fade
+                .animate(!writing || pinned || self.tools.shown, window, cx);
     }
 
     pub(super) fn set_tools_visible(&mut self, shown: bool, cx: &mut Context<Self>) {
         self.tools.idle = None;
         if self.tools.shown != shown {
             self.tools.shown = shown;
-            self.tools.fade = Some((cx.background_executor().now(), self.tools.opacity));
             cx.notify();
         }
     }
@@ -104,7 +86,7 @@ impl Workspace {
             self.sidebar.drawer = false;
             for pane in &mut self.panes {
                 pane.panel = None;
-                pane.manuscript_panel = Default::default();
+                pane.manuscript_panel.dismiss(None, cx);
             }
             self.set_tools_visible(false, cx);
             cx.notify();

@@ -20,7 +20,7 @@ use crate::{
 
 use super::{
     Form, HoverTarget, LinkHover, Workspace,
-    edge_surface::{Cutout, PanelOrigin, side_panel},
+    edge_surface::{Cutout, PanelOrigin, content_opacity, scroll_edges, side_panel},
     markdown_view::ReadingMode,
     references,
     tooltip::{IconButton, Tooltip},
@@ -303,7 +303,9 @@ impl Workspace {
                 pane.panel != Some(SidePanel::Connections) && !popup && !self.sidebar.drawer
             })
             .map(|chapters| self.manuscript_panel(slot, path, chapters, vault, cx));
-        let panel = (pane.panel == Some(SidePanel::Connections) && !popup)
+        let links = pane.links_reveal.position(cx).0;
+        let connections_open = pane.panel == Some(SidePanel::Connections);
+        let panel = ((connections_open || links > 0.) && !popup)
             .then(|| self.connections(slot, path, vault, cx).into_any_element());
         let chapter_title = chapter.map(|editor| {
             chapters
@@ -325,11 +327,14 @@ impl Workspace {
         });
         let measure = style.width.unwrap_or(self.appearance.layout.writing_width);
         let margin = (pane_width - measure).max(0.) / 2. + PAGE_PADDING;
-        let overlaps_text = (panel.is_some() && margin < PANEL_WIDTH)
-            || (self.tools.writing
-                && self.sidebar.drawer
-                && slot == 0
-                && margin < self.appearance.layout.sidebar_width);
+        let mut dim = if panel.is_some() && margin < PANEL_WIDTH {
+            links
+        } else {
+            0.
+        };
+        if self.tools.writing && slot == 0 && margin < self.appearance.layout.sidebar_width {
+            dim = dim.max(self.sidebar.reveal.position(cx).0);
+        }
         let body = match (view, raw) {
             (DocumentView::Manuscript, false) => {
                 let mut bounds = div().size_full();
@@ -397,12 +402,27 @@ impl Workspace {
                     .relative()
                     .flex_1()
                     .min_h_0()
-                    .when(overlaps_text, |page| page.opacity(0.28))
+                    .when(dim > 0., |page| page.opacity(1. - dim * 0.65))
                     .child(if manuscript && !raw {
                         div().absolute().inset_0().child(body).into_any_element()
                     } else {
                         self.writing_surface(slot, path, vault, body, cx)
                     })
+                    .when(
+                        self.tools.writing && view != DocumentView::Outline,
+                        |page| {
+                            // Keep the fade inside the page margins and clear of the scrollbar.
+                            page.child(
+                                scroll_edges(
+                                    &pane.scroll,
+                                    cx.theme().colors.sunken,
+                                    Some((px(WRITING_TOOLS_HEIGHT), self.tools.opacity)),
+                                )
+                                .left(px(PAGE_PADDING / 2.))
+                                .right(px(PAGE_PADDING / 2.)),
+                            )
+                        },
+                    )
                     .children(manuscript_panel),
             )
             .child(
@@ -451,7 +471,7 @@ impl Workspace {
             .flex_1()
             .min_h_0()
             .items_stretch()
-            .child(document.when(panel.is_some(), |doc| {
+            .child(document.when(connections_open, |doc| {
                 doc.on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |view, _, _, cx| {
@@ -475,10 +495,12 @@ impl Workspace {
                         .w(px(PANEL_WIDTH))
                         .max_w(gpui::relative(0.94))
                         .child(
-                            Cutout::new(
-                                ("document-panel", slot),
+                            Cutout::tracked(
                                 PanelOrigin::Right,
+                                links,
+                                !connections_open,
                                 side_panel(cx)
+                                    .opacity(content_opacity(links))
                                     .debug_selector(move || format!("document-panel-{slot}"))
                                     .child(panel),
                             )

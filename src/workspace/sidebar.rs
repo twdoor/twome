@@ -1,10 +1,12 @@
 use ely_core::{layout::ScrollArea, primitives::IconName, theme::ActiveTheme};
 use gpui::{
-    ClickEvent, Context, Div, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px,
+    ClickEvent, Context, Div, FontWeight, MouseButton, ScrollHandle, SharedString, Window, div,
+    prelude::*, px,
 };
 
 use super::{
     Form, Page, Workspace,
+    edge_surface::{Reveal, scroll_edges},
     home::{Catalog, Collection, CollectionId},
     tooltip::Tooltip,
     view::{column, display_name, icon, icon_button, kind_icon, row},
@@ -15,12 +17,16 @@ use crate::{config::corner_radius, vault::Vault};
 pub(super) struct Sidebar {
     hidden: bool,
     pub drawer: bool,
+    pub reveal: Reveal,
+    scroll: ScrollHandle,
     collapsed: Vec<CollectionId>,
 }
 
 impl Sidebar {
     pub fn reset(&mut self) {
         self.drawer = false;
+        self.reveal = Default::default();
+        self.scroll = ScrollHandle::new();
         self.collapsed.clear();
     }
 
@@ -55,6 +61,7 @@ impl Workspace {
         &self,
         vault: &Vault,
         catalog: &Catalog,
+        drawer: bool,
         cx: &Context<Self>,
     ) -> Div {
         let colors = &cx.theme().colors;
@@ -64,7 +71,8 @@ impl Workspace {
             .debug_selector(|| "project-sidebar".into())
             .w(px(self.appearance.layout.sidebar_width))
             .max_w_full()
-            .when(!self.sidebar.drawer, |sidebar| sidebar.flex_shrink_0())
+            .when(!drawer, |sidebar| sidebar.flex_shrink_0())
+            .when(drawer, |sidebar| sidebar.pb_2())
             .min_h_0()
             .pr_3()
             .pt_2()
@@ -109,22 +117,28 @@ impl Workspace {
                 }),
             )
             .child(
-                ScrollArea::new("project-scroll")
-                    .vertical()
+                column()
+                    .relative()
                     .mt_3()
-                    .when(!self.sidebar.drawer, |scroll| scroll.flex_1())
+                    .when(!drawer, |area| area.flex_1())
                     .min_h_0()
                     .child(
-                        column().gap_3().pb_4().children(
-                            catalog
-                                .collections
-                                .iter()
-                                .enumerate()
-                                .map(|(i, collection)| {
-                                    self.project_group(i, vault, collection, cx)
-                                }),
-                        ),
-                    ),
+                        ScrollArea::new("project-scroll")
+                            .vertical()
+                            .track_scroll(&self.sidebar.scroll)
+                            .when(!drawer, |scroll| scroll.flex_1())
+                            .min_h_0()
+                            .child(
+                                column().gap_3().pb_4().children(
+                                    catalog.collections.iter().enumerate().map(
+                                        |(i, collection)| {
+                                            self.project_group(i, vault, collection, cx)
+                                        },
+                                    ),
+                                ),
+                            ),
+                    )
+                    .child(scroll_edges(&self.sidebar.scroll, colors.bg, None).right(px(8.))),
             )
     }
 

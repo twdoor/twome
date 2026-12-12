@@ -1,9 +1,8 @@
 use std::path::PathBuf;
 
 use ely_core::{
-    buttons::{Button, ButtonVariant},
     layout::Scrollbar,
-    primitives::IconName,
+    primitives::{FocusScope, IconName},
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
@@ -400,11 +399,8 @@ impl Workspace {
                         .debug_selector(move || format!("find-chapter-{slot}"))
                         .child(icon_button(
                             ("find-chapter", slot),
-                            if cfg!(target_os = "macos") {
-                                "Find a chapter (⌘J)"
-                            } else {
-                                "Find a chapter (Ctrl+J)"
-                            },
+                            self.keybinds
+                                .hint(&crate::actions::Action::Chapters, "Find a chapter"),
                             IconName::Search,
                             cx,
                             move |view, window, cx| {
@@ -444,15 +440,19 @@ impl Workspace {
             )
             .min_h_0()
             .child(header)
-            .when_some(form.and(self.form_error.as_ref()), |body, error| {
-                body.child(
-                    div()
-                        .px_2()
-                        .text_size(px(12.))
-                        .text_color(colors.danger)
-                        .child(error.clone()),
-                )
-            });
+            .when_some(
+                form.filter(|f| *f != Form::NewChapter)
+                    .and(self.form_error.as_ref()),
+                |body, error| {
+                    body.child(
+                        div()
+                            .px_2()
+                            .text_size(px(12.))
+                            .text_color(colors.danger)
+                            .child(error.clone()),
+                    )
+                },
+            );
         if form == Some(Form::NewChapter) {
             return body.child(self.new_chapter_view(slot, cx));
         }
@@ -624,8 +624,6 @@ impl Workspace {
     }
 
     fn new_chapter_view(&self, slot: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
-        let colors = &cx.theme().colors;
-        let expanded = self.panes[slot].manuscript_panel.options;
         column()
             .id(("new-chapter-form", slot))
             .debug_selector(move || format!("new-chapter-form-{slot}"))
@@ -633,53 +631,14 @@ impl Workspace {
             .overflow_y_scroll()
             .pb_4()
             .px_1()
-            .gap_3()
-            .child(Field::new(&self.form_input))
-            .child(button(
-                ("chapter-options", slot),
-                if expanded {
-                    "Hide options"
+            .child({
+                let body = self.creation_body(Form::NewChapter, true, cx);
+                if let Some(focus) = &self.creation_fields.focus {
+                    FocusScope::new(focus).trap().child(body).into_any_element()
                 } else {
-                    "Folder and initial text"
-                },
-                if expanded {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                },
-                cx,
-                move |view, _, cx| {
-                    view.panes[slot].manuscript_panel.options = !expanded;
-                    cx.notify();
-                },
-            ))
-            .when(expanded, |content| {
-                content
-                    .when_some(self.creation_fields.destination.as_ref(), |body, field| {
-                        body.child(
-                            column()
-                                .gap_1()
-                                .child(small_label("Folder", colors.fg_muted))
-                                .child(Field::new(field).compact()),
-                        )
-                    })
-                    .when_some(self.creation_fields.initial.as_ref(), |body, field| {
-                        body.child(
-                            column()
-                                .gap_1()
-                                .child(small_label("Initial text", colors.fg_muted))
-                                .child(Field::new(field)),
-                        )
-                    })
+                    body.into_any_element()
+                }
             })
-            .child(
-                row().justify_end().child(
-                    Button::new(("create-chapter", slot), "Create chapter")
-                        .size(ControlSize::Sm)
-                        .variant(ButtonVariant::Primary)
-                        .on_click(cx.listener(|view, _, window, cx| view.submit_form(window, cx))),
-                ),
-            )
     }
 
     fn chapter_row(

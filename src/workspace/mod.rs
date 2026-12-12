@@ -2,11 +2,14 @@ mod activity;
 mod chapter_navigator;
 mod commands;
 mod context_menu;
+mod cover;
+mod creation;
 mod documents;
 mod drop_cap;
 mod edge_surface;
 mod editor;
 mod files;
+mod formatting;
 mod home;
 mod image_actions;
 mod library;
@@ -21,6 +24,7 @@ mod pairs;
 mod references;
 mod search;
 mod settings_picker;
+mod shortcuts;
 mod sidebar;
 mod smooth_scroll;
 mod split_picker;
@@ -54,12 +58,13 @@ use gpui::{
 };
 
 use crate::{
-    config::{self, Appearance, Session},
+    config::{self, Appearance, Session, keybinds::Keybinds},
     outline::Outline,
     templates::{TemplateKey, TemplateRegistry},
     vault::{Kind, Vault, internal_path, text_title_end},
 };
 use commands::CommandPanel;
+use creation::CreationFields;
 use editor::{ChapterHistory, Editor, EnterSequence};
 
 const AUTOSAVE: Duration = Duration::from_millis(550);
@@ -110,12 +115,6 @@ struct ClosingForm {
     form: Form,
     started: std::time::Instant,
     from: f32,
-}
-
-#[derive(Default)]
-struct CreationFields {
-    destination: Option<Entity<TextInput>>,
-    initial: Option<Entity<TextInput>>,
 }
 
 impl Form {
@@ -228,6 +227,7 @@ struct Pane {
     enter: Option<EnterSequence>,
     chapter_history: ChapterHistory,
     manuscript_panel: manuscript_panel::ManuscriptPanel,
+    links_reveal: edge_surface::Reveal,
     panel: Option<documents::SidePanel>,
     scroll: ScrollHandle,
     markdown_anchor: Option<(PathBuf, String)>,
@@ -274,6 +274,10 @@ pub struct Workspace {
     tools: writing_tools::WritingTools,
     appearance: Appearance,
     theme_error: Option<String>,
+    keybinds: Keybinds,
+    pending_shortcut: Option<crate::actions::Action>,
+    binding_error: Option<String>,
+    shortcuts: shortcuts::ShortcutSettings,
     templates: TemplateRegistry,
     template_error: Option<String>,
     vault: Option<Vault>,
@@ -335,7 +339,12 @@ impl Workspace {
         let mut status = config::initialize(&config_dir)
             .err()
             .map(|error| format!("{error:#}"));
-        let (appearance, theme_error) = match Appearance::load(&config_dir) {
+        let (appearance, keybinds) = config::preferences(&config_dir);
+        let (keybinds, binding_error) = match keybinds {
+            Ok(keys) => (keys, None),
+            Err(error) => (Keybinds::default(), Some(format!("{error:#}"))),
+        };
+        let (appearance, theme_error) = match appearance {
             Ok(appearance) => (appearance, None),
             Err(error) => (Appearance::defaults(), Some(format!("{error:#}"))),
         };
@@ -382,6 +391,7 @@ impl Workspace {
         }
 
         let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let command_panel = CommandPanel::new(cx.focus_handle());
         let form_input = cx.new(|cx| TextInput::new(window, cx));
         let wiki_search = std::array::from_fn(|_| {
@@ -394,9 +404,16 @@ impl Workspace {
             Some("TwomeManuscript > ElyInput"),
         )]);
         let weak_keys = cx.weak_entity();
+        let owner = window.window_handle();
         let mut subscriptions = vec![cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() != owner {
+                return;
+            }
             let _ = weak_keys.update(cx, |view, cx| {
-                if view.intercept_workspace_key(&event.keystroke, window, cx)
+                view.pending_shortcut = None;
+                if view.record_shortcut(&event.keystroke, window, cx)
+                    || (event.input_preference == gpui::InputPreference::KeyBindings
+                        && view.intercept_workspace_key(&event.keystroke, window, cx))
                     || view.link_completion_key(&event.keystroke, window, cx)
                     || view.editor_keystroke(&event.keystroke, window, cx)
                 {
@@ -453,12 +470,15 @@ impl Workspace {
                     .timer(Duration::from_millis(200))
                     .await;
                 let directory = theme_directory.clone();
-                let appearance = cx
+                let (appearance, keybinds) = cx
                     .background_executor()
-                    .spawn(async move { Appearance::load(&directory) })
+                    .spawn(async move { config::preferences(&directory) })
                     .await;
                 if view
-                    .update(cx, |view, cx| view.update_theme(appearance, cx))
+                    .update(cx, |view, cx| {
+                        view.update_theme(appearance, cx);
+                        view.update_keybinds(keybinds, cx);
+                    })
                     .is_err()
                 {
                     break;
@@ -491,6 +511,10 @@ impl Workspace {
             tools: Default::default(),
             appearance,
             theme_error,
+            keybinds,
+            pending_shortcut: None,
+            binding_error,
+            shortcuts: Default::default(),
             templates,
             template_error,
             vault,
@@ -994,6 +1018,7 @@ impl Workspace {
         pane.page = page;
         pane.picker = None;
         pane.manuscript_panel = Default::default();
+        pane.links_reveal = Default::default();
         pane.close_editor();
         pane.panel = None;
         pane.relation_open = [false; 3];
@@ -1094,12 +1119,12 @@ impl Workspace {
         self.context_menu = None;
         self.image_preview = None;
         self.settings_picker = None;
+        self.shortcuts = Default::default();
         if self.is_chapter_form(slot, form) {
             let from_list = self.panes[slot].panel == Some(documents::SidePanel::Chapters);
             self.pin_chapters(slot, cx);
             self.panes[slot].manuscript_panel.return_to_list = from_list;
             let panel = &mut self.panes[slot].manuscript_panel;
-            panel.options = false;
             if form != Form::Contents {
                 panel.select(0);
             }
@@ -1119,7 +1144,9 @@ impl Workspace {
             Form::MoveFiles => "Destination folder path",
             Form::DuplicateManuscript => "New manuscript name",
             Form::New(TemplateKey::Builtin(Kind::Wiki)) => "Entry name",
-            Form::New(_) => "Document name",
+            Form::New(TemplateKey::Builtin(Kind::Manuscript)) => "Manuscript title",
+            Form::New(TemplateKey::Builtin(Kind::Outline)) => "Outline title",
+            Form::New(_) => "Title",
             Form::NewWiki => "Wiki name",
             Form::NewCategory => "Category name",
             Form::NewChapter | Form::NewOutlineChapter(_) => "Chapter name",
@@ -1248,6 +1275,11 @@ impl Workspace {
                 if *input != view.form_input {
                     return;
                 }
+                if *event == InputEvent::Changed
+                    && view.form.is_some_and(|(_, form)| form.file_creation())
+                {
+                    view.form_error = None;
+                }
                 if let Some((slot, Form::CategoryDescription)) = view.form {
                     if *event == InputEvent::Changed {
                         view.save_category_description(slot, cx);
@@ -1256,6 +1288,8 @@ impl Workspace {
                     && *event == InputEvent::Changed
                 {
                     view.command_panel.reset();
+                } else if view.shortcuts.active && *event == InputEvent::Changed {
+                    view.shortcuts.scroll.set_offset(Default::default());
                 } else if let Some((slot, _)) = view.chapter_form()
                     && *event == InputEvent::Changed
                 {
@@ -1289,55 +1323,6 @@ impl Workspace {
         cx.notify();
     }
 
-    fn creation_fields(
-        &self,
-        slot: usize,
-        form: Form,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> CreationFields {
-        let folder = match form {
-            Form::New(template) => Some(self.document_folder(slot, template)),
-            Form::NewChapter => self.panes[slot].document().map(Vault::chapter_folder),
-            Form::NewOutlineChapter(_) => Some(Path::new(Kind::Text.folder())),
-            _ => None,
-        };
-        let description = matches!(form, Form::NewWiki | Form::NewCategory);
-        if folder.is_none() && !description {
-            return CreationFields::default();
-        }
-        let destination = folder.map(|folder| {
-            cx.new(|cx| {
-                let mut field = TextInput::new(window, cx).placeholder(".");
-                field.set_text(
-                    if folder.as_os_str().is_empty() {
-                        "."
-                    } else {
-                        folder.to_str().unwrap_or(".")
-                    },
-                    cx,
-                );
-                field
-            })
-        });
-        let initial = cx.new(|cx| {
-            let field = TextInput::new(window, cx);
-            match form {
-                Form::New(TemplateKey::Builtin(Kind::Manuscript)) => {
-                    field.placeholder("Outline name or vault-relative path")
-                }
-                Form::New(TemplateKey::Builtin(Kind::Outline)) => {
-                    field.multi_line(3, 5).placeholder("- First section")
-                }
-                _ => field.multi_line(3, 5).placeholder("Markdown"),
-            }
-        });
-        CreationFields {
-            destination,
-            initial: Some(initial),
-        }
-    }
-
     fn document_folder(&self, slot: usize, key: TemplateKey) -> &Path {
         let template = self.templates.get(key);
         if template.view.kind() == Kind::Wiki
@@ -1349,30 +1334,8 @@ impl Workspace {
         }
     }
 
-    fn creation_options(&self, fallback: &Path, cx: &Context<Self>) -> Result<(PathBuf, String)> {
-        if self.form.is_none() {
-            return Ok((fallback.to_owned(), String::new()));
-        }
-
-        let requested = self
-            .creation_fields
-            .destination
-            .as_ref()
-            .map(|field| field.read(cx).text().trim());
-        let initial = self
-            .creation_fields
-            .initial
-            .as_ref()
-            .map_or_else(String::new, |field| field.read(cx).text().to_owned());
-        let path = match requested {
-            None | Some("") => fallback.to_owned(),
-            Some(".") => PathBuf::new(),
-            Some(path) => crate::vault::visible_path(path)?.to_owned(),
-        };
-        Ok((path, initial))
-    }
-
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.creation_fields.picker = None;
         self.settings_picker = None;
         self.context_menu = None;
         self.pending_document = None;
@@ -1603,6 +1566,9 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let modifiers = key.modifiers;
+        if self.creation_key(key, window, cx) {
+            return true;
+        }
         if let Some((slot, form)) = self.chapter_form()
             && self.context_menu.is_none()
             && self.chapter_key(slot, form, key, window, cx)
@@ -1627,23 +1593,7 @@ impl Workspace {
         {
             return true;
         }
-        let history_key = key.key == "z" && modifiers.secondary(cx) && !modifiers.alt;
-        if history_key && self.form.is_none() {
-            let slot = self.active;
-            if self.focus.is_focused(window)
-                && self.step_chapter_history(slot, modifiers.shift, window, cx)
-            {
-                return true;
-            }
-        }
-        if matches!(key.key.as_str(), "space" | " ")
-            && modifiers
-                == (gpui::Modifiers {
-                    control: true,
-                    ..Default::default()
-                })
-        {
-            self.toggle_command_panel(window, cx);
+        if self.intercept_shortcut(key, window, cx) {
             return true;
         }
         if let Some((slot, Form::Commands)) = self.form {
@@ -1836,19 +1786,14 @@ impl Workspace {
         }
         let template = self.templates.get(key);
         let view = template.view;
-        let options = self.creation_options(self.document_folder(slot, key), cx);
-        let Some(vault) = &mut self.vault else { return };
-        let result = options.and_then(|(folder, initial)| {
-            let path = vault.create_from_template(template, &folder, name, &initial)?;
-            let words = if view.kind() == Kind::Manuscript {
-                0
-            } else {
-                activity::writing_words(&initial)
-            };
-            Ok((path, words))
+        let (folder, initial) = self.creation_options(self.document_folder(slot, key), cx);
+        let outline = self.creation_fields.outline.as_deref().filter(|_| {
+            self.form == Some((slot, Form::New(key))) && view.kind() == Kind::Manuscript
         });
-        match result {
-            Ok((path, words)) => {
+        let Some(vault) = &mut self.vault else { return };
+        match vault.create_from_template(template, &folder, name, &initial, outline) {
+            Ok(path) => {
+                let words = activity::writing_words(&initial);
                 let caret = vault.editor_text(&path, &vault.entries[&path].text).len();
                 self.status = None;
                 self.record_vault_work(words, cx);
@@ -1882,17 +1827,16 @@ impl Workspace {
             || Vault::chapter_folder(document),
             |_| Path::new(Kind::Text.folder()),
         );
-        let options = self.creation_options(folder, cx);
+        let (folder, initial) = self.creation_options(folder, cx);
         let Some(vault) = &mut self.vault else { return };
-        match options.and_then(|(folder, initial)| {
-            let path = if let Some(row) = row {
-                vault.create_outline_chapter(document, row, &folder, title, &initial)?
-            } else {
-                vault.create_chapter(document, &folder, title, &initial)?
-            };
-            Ok((path, activity::writing_words(&initial)))
-        }) {
-            Ok((chapter, words)) => {
+        let result = if let Some(row) = row {
+            vault.create_outline_chapter(document, row, &folder, title, &initial)
+        } else {
+            vault.create_chapter(document, &folder, title, &initial)
+        };
+        match result {
+            Ok(chapter) => {
+                let words = activity::writing_words(&initial);
                 let caret = vault.entries[&chapter].text.len();
                 self.status = None;
                 self.record_vault_work(words, cx);

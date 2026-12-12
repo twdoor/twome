@@ -1,0 +1,103 @@
+use ely_core::primitives::IconName;
+
+// Keep the action names used in TOML independent of the current pane, translated
+// labels, and the order in which the user installed local templates.
+macro_rules! actions {
+    ($($group:literal { $($variant:ident => $name:literal, $icon:ident;)* })*) => {
+        #[derive(Clone, Debug, PartialEq, Eq)]
+        pub(crate) enum Action {
+            $($($variant,)*)*
+            Template(String),
+        }
+
+        impl Action {
+            pub const ALL: &[Self] = &[$($(Self::$variant,)*)*];
+
+            pub fn parse(name: &str) -> Option<Self> {
+                match name.trim() {
+                    $($($name => Some(Self::$variant),)*)*
+                    other => other.strip_prefix("new template ")
+                        .filter(|id| !id.is_empty())
+                        .map(|id| Self::Template(id.into())),
+                }
+            }
+
+            pub fn name(&self) -> String {
+                match self {
+                    $($(Self::$variant => $name.into(),)*)*
+                    Self::Template(id) => format!("new template {id}"),
+                }
+            }
+
+            pub fn group(&self) -> &'static str {
+                match self {
+                    $($(Self::$variant => $group,)*)*
+                    Self::Template(_) => "Local templates",
+                }
+            }
+
+            pub fn icon(&self) -> IconName {
+                match self {
+                    $($(Self::$variant => IconName::$icon,)*)*
+                    Self::Template(_) => IconName::FileText,
+                }
+            }
+        }
+    };
+}
+
+actions! {
+    "Workspace" {
+        Palette => "open palette", Search;
+        Settings => "settings", Settings;
+        Sidebar => "toggle sidebar", PanelLeft;
+        Split => "split view", Columns2;
+        Swap => "swap panes", Repeat;
+        Back => "go back", ArrowLeft;
+        Forward => "go forward", ArrowRight;
+    }
+    "Writing" {
+        Bold => "bold", Bold;
+        Italic => "italic", Italic;
+        Strike => "strikethrough", Strikethrough;
+        Highlight => "highlight", PenLine;
+        Code => "inline code", Code;
+        Quote => "block quote", Quote;
+        Bullets => "bulleted list", List;
+        Link => "insert link", Link;
+        Undo => "undo", Undo2;
+        Redo => "redo", Redo2;
+    }
+    "Vault" {
+        Browse => "open vault folder", FolderOpen;
+        Open => "open vault by path", Folder;
+        NewVault => "new vault", FolderPlus;
+        Save => "save changes", Save;
+        Files => "browse files", FolderOpen;
+        Refresh => "refresh vault from disk", RotateCw;
+        Home => "go to vault home", Folder;
+        Library => "return to library", Library;
+    }
+    "Files" {
+        NewText => "new text", FileText;
+        NewManuscript => "new manuscript", BookOpen;
+        NewOutline => "new outline", List;
+        NewEntry => "new wiki entry", Globe;
+        NewWiki => "new wiki", Globe;
+        NewFolder => "new folder", FolderPlus;
+        NewCategory => "new wiki category", FolderPlus;
+        Rename => "rename document", Pencil;
+        Move => "move file to folder", Folder;
+    }
+    "Manuscripts and outlines" {
+        Chapters => "show chapters", List;
+        NewChapter => "new chapter", FilePlus;
+        Attach => "attach chapter", Link;
+        SplitChapter => "split chapter at caret", FilePlus;
+        Duplicate => "duplicate manuscript with chapters", FilePlus;
+        ApplyOrder => "apply outline order", List;
+        Import => "import chapters from outline", List;
+        LinkOutline => "link outline", List;
+        NewSection => "new outline section", Plus;
+    }
+}

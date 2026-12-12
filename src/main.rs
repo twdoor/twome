@@ -1,3 +1,4 @@
+mod actions;
 mod config;
 #[cfg(target_os = "linux")]
 mod desktop;

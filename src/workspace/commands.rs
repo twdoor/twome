@@ -9,7 +9,11 @@ use gpui::{
     ScrollHandle, SharedString, Styled, Window, div, prelude::*, px,
 };
 
-use crate::config::corner_radius;
+use crate::{
+    actions::Action,
+    config::{corner_radius, keybinds::shortcut},
+    vault::Kind,
+};
 
 use super::{
     Form, Workspace,
@@ -19,7 +23,6 @@ use super::{
         Field, TOOLBAR_HEIGHT, column, icon, kind_icon, row, toolbar_panel, toolbar_panel_overlay,
     },
 };
-use crate::{templates::TemplateKey, vault::Kind};
 
 pub(super) struct CommandPanel {
     focus: FocusHandle,
@@ -45,21 +48,7 @@ impl CommandPanel {
 #[derive(Clone)]
 enum Target {
     Document(PathBuf),
-    Form(Form),
-    Browse,
-    Save,
-    Refresh,
-    VaultHome,
-    Library,
-    ToggleSplit,
-    SwapPanes,
-    History { forward: bool },
-    Rename,
-    NewFolder,
-    MoveDocument,
-    ApplyOutlineOrder,
-    ImportOutlineChapters,
-    SplitChapter,
+    Action(Action),
 }
 
 struct CommandRow {
@@ -110,176 +99,35 @@ impl Workspace {
             }));
         }
 
-        let mut add = |label: &str, icon, target| {
-            if let Some(rank) = match_rank(label, &query) {
-                let template = match target {
-                    Target::Form(Form::New(key @ TemplateKey::Local(_))) => {
-                        Some(self.templates.get(key))
-                    }
-                    _ => None,
-                };
-                results.push((
-                    (rank, 0),
-                    CommandRow {
-                        id: template
-                            .map_or_else(
-                                || format!("command/{label}"),
-                                |template| format!("command-template/{}", template.id),
-                            )
-                            .into(),
-                        label: label.to_owned().into(),
-                        detail: template.map(|template| template.id.to_string().into()),
-                        icon,
-                        target,
-                    },
-                ));
+        for action in self.actions() {
+            if action == Action::Palette || !self.action_available(slot, &action) {
+                continue;
             }
-        };
-        let pane = &self.panes[slot];
-        add("Open vault folder", IconName::FolderOpen, Target::Browse);
-        add(
-            "Open vault by path",
-            IconName::Folder,
-            Target::Form(Form::Folder),
-        );
-        add(
-            "New vault",
-            IconName::FolderPlus,
-            Target::Form(Form::NewVault),
-        );
-        add("Settings", IconName::Settings, Target::Form(Form::Settings));
-        if let Some(vault) = &self.vault {
-            add("Save changes", IconName::Save, Target::Save);
-            add(
-                "Browse files",
-                IconName::FolderOpen,
-                Target::Form(Form::Files),
-            );
-
-            add(
-                "Refresh vault from disk",
-                IconName::RotateCw,
-                Target::Refresh,
-            );
-            add("Go to vault home", IconName::Folder, Target::VaultHome);
-            add("Return to library", IconName::Library, Target::Library);
-            add(
-                if self.split {
-                    "Switch to single pane"
-                } else {
-                    "Split view"
+            let label = if self.split && action == Action::Split {
+                "Switch to single pane".to_owned()
+            } else {
+                self.action_label(&action)
+            };
+            let Some(rank) = match_rank(&label, &query) else {
+                continue;
+            };
+            let mut details: Vec<_> = self.keybinds.for_action(&action).collect();
+            let id = if let Action::Template(id) = &action {
+                details.insert(0, id);
+                format!("command-template/{id}")
+            } else {
+                format!("command/{label}")
+            };
+            results.push((
+                (rank, 0),
+                CommandRow {
+                    id: id.into(),
+                    label: label.into(),
+                    detail: (!details.is_empty()).then(|| details.join("  ").into()),
+                    icon: action.icon(),
+                    target: Target::Action(action),
                 },
-                IconName::Columns2,
-                Target::ToggleSplit,
-            );
-            if self.split {
-                add("Swap panes", IconName::Repeat, Target::SwapPanes);
-            }
-            if !pane.history.is_empty() {
-                add(
-                    "Go back",
-                    IconName::ArrowLeft,
-                    Target::History { forward: false },
-                );
-            }
-            if !pane.forward.is_empty() {
-                add(
-                    "Go forward",
-                    IconName::ArrowRight,
-                    Target::History { forward: true },
-                );
-            }
-            for (key, template) in self.templates.iter() {
-                add(
-                    &template.action_label("New"),
-                    kind_icon(template.view.kind()),
-                    Target::Form(Form::New(key)),
-                );
-            }
-            add("New wiki", IconName::Globe, Target::Form(Form::NewWiki));
-            add("New folder", IconName::FolderPlus, Target::NewFolder);
-            if self.wiki_context(slot).is_some() {
-                add(
-                    "New wiki category",
-                    IconName::FolderPlus,
-                    Target::Form(Form::NewCategory),
-                );
-            }
-            if pane.writing_input().is_some() {
-                add(
-                    "Insert link",
-                    IconName::Link,
-                    Target::Form(Form::InsertLink),
-                );
-            }
-            if let Some(path) = pane.document() {
-                add("Rename document", IconName::Pencil, Target::Rename);
-                if !vault.is_export(path) {
-                    add(
-                        "Move file to folder",
-                        IconName::Folder,
-                        Target::MoveDocument,
-                    );
-                }
-                match vault.entries[path].kind {
-                    Kind::Manuscript => {
-                        add(
-                            "Show chapters",
-                            IconName::List,
-                            Target::Form(Form::Contents),
-                        );
-                        if !vault.is_export(path) {
-                            add(
-                                "New chapter",
-                                IconName::FilePlus,
-                                Target::Form(Form::NewChapter),
-                            );
-                            add(
-                                "Attach chapter",
-                                IconName::Link,
-                                Target::Form(Form::Attach(None)),
-                            );
-                            if self.manuscript_editor(slot).is_some() {
-                                add(
-                                    "Split chapter at caret",
-                                    IconName::FilePlus,
-                                    Target::SplitChapter,
-                                );
-                            }
-                            add(
-                                "Duplicate manuscript with chapters",
-                                IconName::FilePlus,
-                                Target::Form(Form::DuplicateManuscript),
-                            );
-                            if vault.outline(path).is_some() {
-                                add(
-                                    "Apply outline order",
-                                    IconName::List,
-                                    Target::ApplyOutlineOrder,
-                                );
-                                add(
-                                    "Import chapters from outline",
-                                    IconName::List,
-                                    Target::ImportOutlineChapters,
-                                );
-                            }
-                            add(
-                                "Link outline",
-                                IconName::List,
-                                Target::Form(Form::LinkOutline),
-                            );
-                        }
-                    }
-                    Kind::Outline if !pane.editors.contains_key(path) => {
-                        add(
-                            "New outline section",
-                            IconName::Plus,
-                            Target::Form(Form::OutlineAdd(None)),
-                        );
-                    }
-                    _ => {}
-                }
-            }
+            ));
         }
         results.sort_by_key(|(rank, _)| *rank);
         results.into_iter().map(|(_, row)| row).collect()
@@ -364,30 +212,211 @@ impl Workspace {
                     self.open_link(slot, path, beside, window, cx);
                 }
             }
-            Target::Form(form) => self.show_form(slot, form, window, cx),
-            Target::Browse => self.browse(window, cx),
-            Target::Save => {
+            Target::Action(action) => self.run_action(slot, action, window, cx),
+        }
+    }
+
+    pub(super) fn actions(&self) -> impl Iterator<Item = Action> + '_ {
+        Action::ALL.iter().cloned().chain(
+            self.templates
+                .local()
+                .map(|(_, template)| Action::Template(template.id.to_string())),
+        )
+    }
+
+    pub(super) fn action_label(&self, action: &Action) -> String {
+        if let Action::Template(id) = action
+            && let Some((_, template)) = self
+                .templates
+                .local()
+                .find(|(_, template)| template.id == *id)
+        {
+            return template.action_label("New");
+        }
+        let mut label = action.name();
+        label[..1].make_ascii_uppercase();
+        label
+    }
+
+    fn action_available(&self, slot: usize, action: &Action) -> bool {
+        use Action::*;
+        let Some(vault) = &self.vault else {
+            return matches!(action, Palette | Settings | Browse | Open | NewVault);
+        };
+        let pane = &self.panes[slot];
+        match action {
+            Palette | Settings | Browse | Open | NewVault | Sidebar | Split | Save | Files
+            | Refresh | Home | Library | NewText | NewManuscript | NewOutline | NewEntry
+            | NewWiki | NewFolder => true,
+            Template(id) => self.templates.local().any(|(_, t)| t.id == *id),
+            Swap => self.split,
+            Back => !pane.history.is_empty(),
+            Forward => !pane.forward.is_empty(),
+            NewCategory => self.wiki_context(slot).is_some(),
+            Bold | Italic | Strike | Highlight | Code | Quote | Bullets | Link => {
+                pane.writing_input().is_some()
+            }
+            Undo | Redo => pane.writing_input().is_some() || self.is_manuscript(slot),
+            Rename => pane.document().is_some(),
+            Move => pane.document().is_some_and(|path| !vault.is_export(path)),
+            NewSection => pane.document().is_some_and(|path| {
+                vault.entries[path].kind == Kind::Outline && !pane.editors.contains_key(path)
+            }),
+            Chapters => self.is_manuscript(slot),
+            NewChapter | Attach | SplitChapter | Duplicate | ApplyOrder | Import | LinkOutline => {
+                self.is_manuscript(slot)
+                    && pane.document().is_some_and(|path| {
+                        !vault.is_export(path)
+                            && match action {
+                                SplitChapter => self.manuscript_editor(slot).is_some(),
+                                ApplyOrder | Import => vault.outline(path).is_some(),
+                                _ => true,
+                            }
+                    })
+            }
+        }
+    }
+
+    pub(super) fn intercept_shortcut(
+        &mut self,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let m = key.modifiers;
+        if !(m.control || m.alt || m.platform || (key.key.len() > 1 && key.key.starts_with('f'))) {
+            return false;
+        }
+        let Ok(stroke) = shortcut(key) else {
+            return false;
+        };
+        let slot = self.active;
+        let editor_focused = self.form.is_none()
+            && (self.focus.is_focused(window)
+                || self.panes[slot]
+                    .writing_input()
+                    .is_some_and(|input| input.read(cx).focus().is_focused(window)));
+        let Some(action) = self.keybinds.get(&stroke) else {
+            // In writing panes the user's unbind also overrides Ely's built-in history keys.
+            return editor_focused
+                && m.secondary(cx)
+                && !m.alt
+                && (key.key == "z" || (!cfg!(target_os = "macos") && key.key == "y" && !m.shift));
+        };
+        let allowed = match action {
+            Action::Palette | Action::Settings | Action::Save | Action::Open => true,
+            Action::NewText => !self.form.is_some_and(|(_, form)| form.file_creation()),
+            Action::Bold
+            | Action::Italic
+            | Action::Strike
+            | Action::Highlight
+            | Action::Code
+            | Action::Quote
+            | Action::Bullets
+            | Action::Link
+            | Action::Undo
+            | Action::Redo => editor_focused && self.context_menu.is_none(),
+            _ => self.form.is_none() && self.context_menu.is_none(),
+        };
+        if !allowed || !self.action_available(slot, action) {
+            return false;
+        }
+        // Intercept before Ely handles native shortcuts. GPUI supplies the
+        // repeat flag on the following raw key-down event only.
+        self.pending_shortcut = Some(action.clone());
+        true
+    }
+
+    pub(super) fn dispatch_shortcut(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(action) = self.pending_shortcut.take() {
+            if !event.is_held || matches!(action, Action::Undo | Action::Redo) {
+                self.run_action(self.active, action, window, cx);
+            }
+            cx.stop_propagation();
+        }
+    }
+
+    fn run_action(
+        &mut self,
+        slot: usize,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use Action::*;
+        match action {
+            Palette => self.toggle_command_panel(window, cx),
+            Settings => self.show_form(slot, Form::Settings, window, cx),
+            Sidebar => self.toggle_sidebar(window, cx),
+            Split => self.toggle_split(window, cx),
+            Swap => self.swap_panes(window, cx),
+            Back | Forward => self.travel(slot, action == Forward, window, cx),
+            Bold | Italic | Strike | Highlight | Code | Quote | Bullets => {
+                self.format_text(slot, &action, window, cx)
+            }
+            Link => self.show_form(slot, Form::InsertLink, window, cx),
+            Undo | Redo => {
+                if !self.step_chapter_history(slot, action == Redo, window, cx)
+                    && self.panes[slot].writing_input().is_some()
+                {
+                    self.focus_pane(slot, window, cx);
+                    if action == Redo {
+                        window.dispatch_action(Box::new(ely_core::forms::Redo), cx);
+                    } else {
+                        window.dispatch_action(Box::new(ely_core::forms::Undo), cx);
+                    }
+                }
+            }
+            Browse => self.browse(window, cx),
+            Open => self.show_form(slot, Form::Folder, window, cx),
+            NewVault => self.show_form(slot, Form::NewVault, window, cx),
+            Save => {
                 self.flush(cx);
             }
-            Target::Refresh => self.refresh(window, cx),
-            Target::VaultHome => self.vault_home_only(window, cx),
-            Target::Library => self.close_vault(window, cx),
-            Target::ToggleSplit => self.toggle_split(window, cx),
-            Target::SwapPanes => self.swap_panes(window, cx),
-            Target::History { forward } => self.travel(slot, forward, window, cx),
-            Target::NewFolder => self.show_new_vault_folder(slot, false, window, cx),
-            Target::MoveDocument => self.move_current_document(slot, window, cx),
-            Target::ApplyOutlineOrder => {
-                self.update_manuscript_from_outline(slot, false, window, cx)
+            Files => self.show_form(slot, Form::Files, window, cx),
+            Refresh => self.refresh(window, cx),
+            Home => self.vault_home_only(window, cx),
+            Library => self.close_vault(window, cx),
+            NewText if self.form == Some((slot, Form::Files)) => {
+                self.new_file_here(slot, self.file_browser.folder.clone(), window, cx)
             }
-            Target::ImportOutlineChapters => {
-                self.update_manuscript_from_outline(slot, true, window, cx)
-            }
-            Target::SplitChapter => self.split_current_chapter(slot, window, cx),
-            Target::Rename => {
+            NewText => self.show_form(slot, Form::new_document(Kind::Text), window, cx),
+            NewManuscript => self.show_form(slot, Form::new_document(Kind::Manuscript), window, cx),
+            NewOutline => self.show_form(slot, Form::new_document(Kind::Outline), window, cx),
+            NewEntry => self.show_form(slot, Form::new_document(Kind::Wiki), window, cx),
+            NewWiki => self.show_form(slot, Form::NewWiki, window, cx),
+            NewFolder => self.show_new_vault_folder(slot, false, window, cx),
+            NewCategory => self.show_form(slot, Form::NewCategory, window, cx),
+            Rename => {
                 if let Some(path) = self.panes[slot].document().map(ToOwned::to_owned) {
                     let title = self.vault.as_ref().unwrap().entries[&path].title.clone();
                     self.show_document_rename(slot, path, &title, window, cx);
+                }
+            }
+            Move => self.move_current_document(slot, window, cx),
+            Chapters => self.show_form(slot, Form::Contents, window, cx),
+            NewChapter => self.show_form(slot, Form::NewChapter, window, cx),
+            Attach => self.show_form(slot, Form::Attach(None), window, cx),
+            SplitChapter => self.split_current_chapter(slot, window, cx),
+            Duplicate => self.show_form(slot, Form::DuplicateManuscript, window, cx),
+            ApplyOrder | Import => {
+                self.update_manuscript_from_outline(slot, action == Import, window, cx)
+            }
+            LinkOutline => self.show_form(slot, Form::LinkOutline, window, cx),
+            NewSection => self.show_form(slot, Form::OutlineAdd(None), window, cx),
+            Template(id) => {
+                let key = self
+                    .templates
+                    .local()
+                    .find(|(_, template)| template.id == id)
+                    .map(|(key, _)| key);
+                if let Some(key) = key {
+                    self.show_form(slot, Form::New(key), window, cx);
                 }
             }
         }

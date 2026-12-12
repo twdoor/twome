@@ -1104,7 +1104,14 @@ impl Vault {
                 chapters.push(Chapter {
                     title: target
                         .as_ref()
-                        .and_then(|path| text_title(&self.entries[path].text))
+                        .and_then(|path| {
+                            let entry = &self.entries[path];
+                            if link.wiki && link.label == link.target {
+                                Some(entry.title.clone())
+                            } else {
+                                text_title(&entry.text)
+                            }
+                        })
                         .unwrap_or(link.label),
                     path: target,
                     line: line_span,
@@ -1202,7 +1209,24 @@ impl Vault {
         name: &str,
         initial: &str,
     ) -> Result<PathBuf> {
-        self.create_from_template(templates::builtin(kind), directory, name, initial)
+        self.create_from_template(templates::builtin(kind), directory, name, initial, None)
+    }
+
+    pub(crate) fn document_path(&self, kind: Kind, directory: &Path, name: &str) -> Result<PathBuf> {
+        let mut path = directory.join(visible_path(name)?);
+        if !is_markdown(&path) {
+            path = append_md(&path);
+        }
+        ensure!(
+            path.parent().and_then(wiki_root).is_none() || kind == Kind::Wiki,
+            "Only wiki entries can be created inside wiki folders"
+        );
+        ensure!(
+            !self.entries.contains_key(&path) && !self.folders.contains(&path),
+            "{} already exists",
+            path.display()
+        );
+        Ok(path)
     }
 
     pub(crate) fn create_from_template(
@@ -1211,12 +1235,10 @@ impl Vault {
         directory: &Path,
         name: &str,
         initial: &str,
+        outline: Option<&Path>,
     ) -> Result<PathBuf> {
-        let mut path = directory.join(visible_path(name)?);
-        if !is_markdown(&path) {
-            path = append_md(&path);
-        }
         let kind = template.view.kind();
+        let path = self.document_path(kind, directory, name)?;
         let mut text = template.start(&file_title(&path));
         if kind == Kind::Wiki
             && let Some(category) = path.parent().and_then(|folder| self.wiki_category(folder))
@@ -1232,25 +1254,22 @@ impl Vault {
                 text.insert_str(at, &format!("\n{facts}"));
             }
         }
-        ensure!(
-            path.parent().and_then(wiki_root).is_none() || kind == Kind::Wiki,
-            "Only wiki entries can be created inside wiki folders"
-        );
-        let mut linked_outline = None;
+        if let Some(outline) = outline {
+            ensure!(
+                kind == Kind::Manuscript
+                    && self
+                        .entries
+                        .get(outline)
+                        .is_some_and(|entry| entry.kind == Kind::Outline),
+                "Choose an existing outline"
+            );
+        }
         if !initial.trim().is_empty() {
-            if kind == Kind::Manuscript {
-                let outline = self
-                    .resolve(&path, initial.trim(), true)
-                    .filter(|outline| self.entries[outline].kind == Kind::Outline)
-                    .context("Enter the path or unique name of an existing outline")?;
-                linked_outline = Some(outline);
-            } else {
-                append_line(&mut text, initial.trim_end());
-            }
+            append_line(&mut text, initial.trim_end());
         }
         self.create_file(&path, kind.preserve_at(&path, text))?;
-        if let Some(outline) = linked_outline
-            && let Err(error) = self.link_manuscript_outline(&path, &outline)
+        if let Some(outline) = outline
+            && let Err(error) = self.link_manuscript_outline(&path, outline)
         {
             return self.recover_new_file(&path, error);
         }
@@ -2750,6 +2769,21 @@ fn word_char(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manuscript_uses_readable_titles_for_bare_paths_and_preserves_aliases() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut vault = Vault::open(directory.path()).unwrap();
+        let book = vault.create(Kind::Manuscript, "Book").unwrap();
+        vault.create(Kind::Text, "First Light").unwrap();
+        vault.create(Kind::Text, "Arrival").unwrap();
+        let source = "## Chapters\n- [[../Texts/First Light.md]]\n- [[../Texts/Arrival.md|Dawn]]\n- [[../Texts/Lost.md]]\n";
+        let chapters = vault.explicit_chapters_in(&book, source);
+        assert_eq!(chapters[0].title, "First Light");
+        assert_eq!(chapters[1].title, "Dawn");
+        assert_eq!(chapters[2].title, "../Texts/Lost.md");
+        assert!(chapters[2].path.is_none());
+    }
 
     #[test]
     fn wiki_prose_saves_keep_the_reference_index_and_offset_map() {

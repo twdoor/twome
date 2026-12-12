@@ -172,10 +172,18 @@ impl Workspace {
     fn folder_context_actions(&self, slot: usize, path: &Path) -> Vec<Action> {
         let open = path.to_owned();
         let create = open.clone();
+        let file = open.clone();
         let mut actions = vec![
             Action::new("Open folder", IconName::FolderOpen, move |view, _, cx| {
                 view.browse_folder(&open, cx);
             }),
+            Action::new(
+                "New file here",
+                IconName::FilePlus,
+                move |view, window, cx| {
+                    view.new_file_here(slot, file.clone(), window, cx);
+                },
+            ),
             Action::new(
                 "New folder here",
                 IconName::FolderPlus,
@@ -643,6 +651,7 @@ impl Workspace {
             .find(|path| vault.folders.contains(*path))
             .unwrap_or(Path::new(""));
         let parent = folder.parent().map(Path::to_owned);
+        let destination = folder.to_owned();
         let mut directories: Vec<_> = vault
             .folders
             .iter()
@@ -895,13 +904,27 @@ impl Workspace {
                     ),
             )
             .child(
-                row().gap_2().justify_end().child(
-                    Button::new("new-vault-folder", "New folder")
-                        .size(ControlSize::Sm)
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.show_new_vault_folder(slot, true, window, cx)
-                        })),
-                ),
+                row()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("new-vault-folder", "New folder")
+                            .size(ControlSize::Sm)
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.show_new_vault_folder(slot, true, window, cx)
+                            })),
+                    )
+                    .child(
+                        div().debug_selector(|| "new-file-here".into()).child(
+                            Button::new("new-file", "New file")
+                                .icon(IconName::FilePlus)
+                                .variant(ButtonVariant::Primary)
+                                .size(ControlSize::Sm)
+                                .on_click(cx.listener(move |view, _, window, cx| {
+                                    view.new_file_here(slot, destination.clone(), window, cx)
+                                })),
+                        ),
+                    ),
             )
     }
 }
