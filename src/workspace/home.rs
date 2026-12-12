@@ -1,20 +1,25 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 use chrono::Local;
 use ely_core::{
     buttons::{Button, ButtonVariant},
     layout::ScrollArea,
-    primitives::{IconName, Tooltip},
+    primitives::IconName,
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    AnyElement, App, Context, Div, FontWeight, Hsla, IntoElement, SharedString, div, prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, FontWeight, Hsla, IntoElement, SharedString, div,
+    prelude::*, px,
 };
 
 use crate::config::corner_radius;
 
 use super::{
     Form, Page, Workspace,
+    tooltip::Tooltip,
     view::{button, column, display_name, icon, icon_button, kind_icon, row, small_label},
 };
 use crate::{
@@ -22,26 +27,15 @@ use crate::{
     vault::{Kind, Vault, wiki_root},
 };
 
-const COLLECTIONS: [(Kind, &str, &str, Form); 4] = [
+const COLLECTIONS: [(Kind, &str, Form); 4] = [
     (
         Kind::Manuscript,
         "Manuscripts",
-        "New manuscript",
         Form::new_document(Kind::Manuscript),
     ),
-    (
-        Kind::Outline,
-        "Outlines",
-        "New outline",
-        Form::new_document(Kind::Outline),
-    ),
-    (Kind::Wiki, "Wikis", "New wiki", Form::NewWiki),
-    (
-        Kind::Text,
-        "Texts",
-        "New text",
-        Form::new_document(Kind::Text),
-    ),
+    (Kind::Outline, "Outlines", Form::new_document(Kind::Outline)),
+    (Kind::Wiki, "Wikis", Form::NewWiki),
+    (Kind::Text, "Texts", Form::new_document(Kind::Text)),
 ];
 
 #[derive(Clone, PartialEq, Eq)]
@@ -50,35 +44,47 @@ pub(super) enum CollectionId {
     Template(String),
 }
 
-struct Collection<'a> {
-    id: CollectionId,
-    label: &'a str,
-    pages: Vec<Page>,
+pub(super) struct Collection<'a> {
+    pub id: CollectionId,
+    pub label: &'a str,
+    pub form: Form,
+    pub kind: Kind,
+    pub paths: Vec<&'a PathBuf>,
+}
+
+impl Collection<'_> {
+    pub fn page(&self, path: &Path) -> Page {
+        if self.id == CollectionId::Builtin(Kind::Wiki) {
+            Page::Wiki(path.to_owned())
+        } else {
+            Page::Document(path.to_owned())
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Catalog<'a> {
+    pub collections: Vec<Collection<'a>>,
+    wiki_entries: BTreeMap<PathBuf, usize>,
+    wiki_total: usize,
+    draft_words: usize,
 }
 
 pub(super) fn home_title(title: impl Into<SharedString>) -> Div {
     div()
-        .text_size(px(40.))
-        .line_height(px(48.))
+        .text_size(px(30.))
+        .line_height(px(38.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(title.into())
 }
 
 impl Workspace {
-    pub(super) fn vault_home(
-        &self,
-        slot: usize,
-        vault: &Vault,
-        pane_width: f32,
-        cx: &Context<Self>,
-    ) -> AnyElement {
-        let colors = &cx.theme().colors;
-        let padding = if pane_width < 450. { 16. } else { 28. };
-        let mut groups: [Vec<Page>; 4] = Default::default();
+    pub(super) fn catalog<'a>(&'a self, vault: &'a Vault, home: bool) -> Catalog<'a> {
+        let mut groups: [Vec<&PathBuf>; 4] = Default::default();
         let mut plugin_groups: BTreeMap<_, _> = self
             .templates
             .local()
-            .map(|(_, template)| (template.id.as_ref(), (template.name(), Vec::new())))
+            .map(|(key, template)| (template.id.as_ref(), (key, template, Vec::new())))
             .collect();
         let mut wiki_entries = BTreeMap::new();
         let mut wiki_total = 0;
@@ -93,42 +99,66 @@ impl Workspace {
                 Kind::Outline => 1,
                 Kind::Wiki => {
                     wiki_total += 1;
-                    if let Some(root) = path.parent().and_then(wiki_root) {
+                    if home && let Some(root) = path.parent().and_then(wiki_root) {
                         *wiki_entries.entry(root).or_insert(0) += 1;
                     }
                     continue;
                 }
                 Kind::Text => {
-                    if let Some((id, _)) = templates::binding(&entry.text)
-                        && let Some((_, pages)) = plugin_groups.get_mut(id)
+                    if !plugin_groups.is_empty()
+                        && let Some((id, _)) = templates::binding(&entry.text)
+                        && let Some((_, _, pages)) = plugin_groups.get_mut(id)
                     {
-                        pages.push(Page::Document(path.clone()));
+                        pages.push(path);
                         continue;
                     }
                     3
                 }
             };
-            groups[index].push(Page::Document(path.clone()));
+            groups[index].push(path);
         }
-        groups[2].extend(vault.wikis().cloned().map(Page::Wiki));
+        groups[2].extend(vault.wikis());
         let collections: Vec<_> = COLLECTIONS
             .iter()
             .zip(groups)
-            .map(|(&(kind, label, _, _), pages)| Collection {
+            .map(|(&(kind, label, form), paths)| Collection {
                 id: CollectionId::Builtin(kind),
                 label,
-                pages,
+                kind,
+                form,
+                paths,
             })
             .chain(
                 plugin_groups
                     .into_iter()
-                    .map(|(id, (label, pages))| Collection {
+                    .map(|(id, (key, template, paths))| Collection {
                         id: CollectionId::Template(id.to_owned()),
-                        label,
-                        pages,
+                        label: template.name(),
+                        kind: template.view.kind(),
+                        form: Form::New(key),
+                        paths,
                     }),
             )
             .collect();
+        Catalog {
+            collections,
+            wiki_entries,
+            draft_words,
+            wiki_total,
+        }
+    }
+
+    pub(super) fn vault_home(
+        &self,
+        slot: usize,
+        vault: &Vault,
+        catalog: &Catalog,
+        pane_width: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let colors = &cx.theme().colors;
+        let padding = if pane_width < 450. { 16. } else { 28. };
+        let collections = &catalog.collections;
         let recent: Vec<_> = self
             .active_vault_history()
             .map_or_else(Vec::new, |history| history.recent_documents())
@@ -149,11 +179,21 @@ impl Workspace {
             .or_else(|| {
                 collections
                     .iter()
-                    .position(|collection| !collection.pages.is_empty())
+                    .position(|collection| !collection.paths.is_empty())
             })
             .unwrap_or(0);
         let current_collection = &collections[selected];
         let wide = pane_width >= 740.;
+        let empty = collections
+            .iter()
+            .all(|collection| collection.paths.is_empty());
+        let words = format_count(catalog.draft_words as u64);
+        let entries = format_count(catalog.wiki_total as u64);
+        let wiki_label = if catalog.wiki_total == 1 {
+            "wiki entry"
+        } else {
+            "wiki entries"
+        };
         ScrollArea::new(("vault-home", slot))
             .vertical()
             .track_scroll(&self.panes[slot].scroll)
@@ -162,135 +202,56 @@ impl Workspace {
             .child(
                 column()
                     .w_full()
-                    .max_w(px(1070.))
+                    .max_w(px(1010.))
                     .mx_auto()
                     .px(px(padding))
-                    .pt_4()
+                    .pt_3()
                     .pb_8()
                     .gap_6()
                     .child(
-                        row()
-                            .gap_3()
-                            .justify_between()
+                        row().gap_3().justify_between()
                             .child(
-                                column()
-                                    .min_w_0()
-                                    .gap_1()
-                                    .child(
-                                        home_title(display_name(&vault.root))
-                                            .truncate()
-                                            .when(pane_width < 450., |title| {
-                                                title.text_size(px(29.)).line_height(px(36.))
-                                            }),
-                                    )
-                                    .child(
-                                        div()
-                                            .truncate()
-                                            .text_color(colors.fg_muted)
-                                            .text_size(px(12.))
-                                            .child(vault.root.to_string_lossy().into_owned()),
-                                    ),
+                                column().min_w_0().flex_1().gap_1()
+                                    .child(home_title(display_name(&vault.root))
+                                        .font_family(cx.theme().font_family.clone())
+                                        .truncate()
+                                        .when(pane_width < 620., |title| title.text_size(px(24.))))
+                                    .child(div().truncate().text_color(colors.fg_muted)
+                                        .text_size(px(13.)).child(if empty {
+                                            "Choose a format to start writing.".to_owned()
+                                        } else {
+                                            format!("{words} draft words   ·   {entries} {wiki_label}")
+                                        })),
                             )
-                            .when(pane_width >= 350., |header| {
-                                header.child(button(
-                                    "browse-vault-files",
-                                    "Files",
-                                    IconName::FolderOpen,
-                                    cx,
-                                    move |view, window, cx| {
-                                        view.show_form(slot, Form::Files, window, cx);
-                                    },
-                                ))
-                            })
-                            .when(pane_width < 350., |header| {
-                                header.child(icon_button(
-                                    "browse-vault-files",
-                                    "Files",
-                                    IconName::FolderOpen,
-                                    cx,
-                                    move |view, window, cx| {
-                                        view.show_form(slot, Form::Files, window, cx);
-                                    },
-                                ))
+                            .when_else(pane_width >= 420., |header| {
+                                header.child(div().flex_shrink_0().child(button("browse-vault-files", "Browse files", IconName::FolderOpen, cx,
+                                    move |view, window, cx| view.show_form(slot, Form::Files, window, cx))
+                                    .size(ControlSize::Md)))
+                            }, |header| {
+                                header.child(icon_button("browse-vault-files", "Files", IconName::FolderOpen, cx,
+                                    move |view, window, cx| view.show_form(slot, Form::Files, window, cx)))
                             }),
                     )
+                    .when(!recent.is_empty(), |body| {
+                        body.child(self.resume_card(slot, vault, &recent, wide, cx))
+                    })
                     .child(
                         div()
-                            .flex()
-                            .when_else(wide, |area| area.items_stretch(), |area| area.flex_col())
-                            .gap_3()
-                            .child(
-                                column()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .p_4()
-                                    .gap_3()
-                                    .rounded(corner_radius(cx))
-                                    .bg(colors.accent.opacity(0.07))
-                                    .child(
-                                        row()
-                                            .gap_2()
-                                            .child(icon(IconName::BookOpen, colors.accent))
-                                            .child(section_title("Vault at a glance")),
-                                    )
-                                    .child(
-                                        div()
-                                            .grid()
-                                            .grid_cols(if pane_width < 410. { 2 } else { 4 })
-                                            .gap_3()
-                                            .child(metric("Draft words", draft_words, true, cx))
-                                            .child(metric(
-                                                "Manuscripts",
-                                                collections[0].pages.len(),
-                                                false,
-                                                cx,
-                                            ))
-                                            .child(metric(
-                                                "Outlines",
-                                                collections[1].pages.len(),
-                                                false,
-                                                cx,
-                                            ))
-                                            .child(metric("Wiki entries", wiki_total, false, cx)),
-                                    )
-                                    .child(self.activity_row(slot, pane_width, cx)),
-                            )
-                            .when(!recent.is_empty(), |area| {
-                                area.child(self.resume_card(slot, vault, &recent, wide, cx))
-                            }),
-                    )
-                    .child(
-                        column().gap_2().child(section_title("Create")).child(
-                            div()
-                                .grid()
-                                .grid_cols(if pane_width < 680. { 2 } else { 4 })
-                                .gap_2()
-                                .children(COLLECTIONS.map(|(kind, _, label, form)| {
-                                    self.creation_tile(
-                                        slot,
-                                        kind,
-                                        label,
-                                        form,
-                                        pane_width < 400.,
-                                        cx,
-                                    )
-                                }))
-                                .children(self.templates.local().map(|(key, template)| {
-                                    self.creation_tile(
-                                        slot,
-                                        template.view.kind(),
-                                        template.action_label("New"),
-                                        Form::New(key),
-                                        pane_width < 400.,
-                                        cx,
-                                    )
-                                })),
-                        ),
+                            .grid()
+                            .grid_cols(if pane_width < 380. { 1 } else if pane_width < 720. { 2 } else { 4 })
+                            .gap_2()
+                            .children(collections.iter().map(|collection| {
+                                let label = match collection.form {
+                                    Form::New(key) => self.templates.get(key).action_label("New"),
+                                    _ => "New wiki".to_owned(),
+                                };
+                                self.creation_tile(slot, collection.kind, label, collection.form, cx)
+                            })),
                     )
                     .child(
                         column()
                             .gap_3()
-                            .child(section_title("Collections"))
+                            .child(section_title("Documents"))
                             .child(row().flex_wrap().gap_1().children(
                                 collections.iter().enumerate().map(|(index, collection)| {
                                     let id = collection.id.clone();
@@ -309,9 +270,9 @@ impl Workspace {
                                         .child(
                                             Button::new(
                                                 SharedString::from(selector),
-                                                format!("{label}  {}", collection.pages.len()),
+                                                format!("{label}  {}", collection.paths.len()),
                                             )
-                                            .size(ControlSize::Sm)
+                                            .size(ControlSize::Md)
                                             .variant(if index == selected {
                                                 ButtonVariant::Subtle
                                             } else {
@@ -331,19 +292,13 @@ impl Workspace {
                                 div()
                                     .id("browse-documents")
                                     .grid()
-                                    .grid_cols(if wide {
-                                        3
-                                    } else if pane_width >= 420. {
-                                        2
-                                    } else {
-                                        1
-                                    })
+                                    .grid_cols(if wide { 3 } else if pane_width >= 510. { 2 } else { 1 })
                                     .gap_3()
-                                    .children(current_collection.pages.iter().map(|page| {
-                                        self.collection_card(slot, vault, page, &wiki_entries, cx)
+                                    .children(current_collection.paths.iter().map(|page| {
+                                        self.collection_card(slot, vault, &current_collection.page(page), &catalog.wiki_entries, cx)
                                     })),
                             )
-                            .when(current_collection.pages.is_empty(), |section| {
+                            .when(current_collection.paths.is_empty(), |section| {
                                 let message = match current_collection.id {
                                     CollectionId::Builtin(_) => format!(
                                         "No {} in this vault yet.",
@@ -355,7 +310,8 @@ impl Workspace {
                                 };
                                 section.child(div().text_color(colors.fg_muted).child(message))
                             }),
-                    ),
+                    )
+                    .child(self.activity_row(slot, pane_width, cx)),
             )
             .into_any_element()
     }
@@ -438,11 +394,9 @@ impl Workspace {
 
         div()
             .grid()
-            .grid_cols(if pane_width < 310. { 2 } else { 3 })
+            .grid_cols(if pane_width < 360. { 2 } else { 3 })
             .gap_3()
-            .border_t_1()
-            .border_color(colors.border)
-            .pt_2()
+            .pt_4()
             .child(activity_metric(day_label, "Writing streak", cx).py_2())
             .child(activity_metric(time, "Focused time", cx).py_2())
             .child(goal_tile)
@@ -460,14 +414,10 @@ impl Workspace {
         let path = &recent[0];
         let entry = &vault.entries[path];
         let resume = path.clone();
-        column()
-            .min_w_0()
-            .when(wide, |card| card.w(gpui::relative(0.34)))
-            .p_3()
-            .gap_1()
-            .rounded(corner_radius(cx))
-            .bg(colors.surface)
-            .child(small_label("Continue writing", colors.fg_muted).px_1())
+        div()
+            .flex()
+            .gap_3()
+            .when(!wide, |r| r.flex_col())
             .child(
                 row()
                     .id("resume-document")
@@ -475,40 +425,86 @@ impl Workspace {
                     .role(gpui::Role::Button)
                     .tab_index(0)
                     .min_w_0()
-                    .p_1()
-                    .gap_2()
+                    .min_h(px(82.))
+                    .flex_1()
+                    .gap_3()
+                    .px_4()
+                    .py_3()
                     .rounded(corner_radius(cx))
-                    .hover(|style| style.bg(colors.hover))
-                    .focus_visible(|style| style.bg(colors.active))
+                    .bg(colors.accent.opacity(0.08))
+                    .hover(|style| style.bg(colors.active))
+                    .focus_visible(|style| style.bg(colors.accent.opacity(0.22)))
                     .cursor_pointer()
                     .child(home_glyph(entry.kind, cx))
                     .child(
-                        div()
+                        column()
                             .flex_1()
-                            .truncate()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(entry.title.clone()),
+                            .min_w_0()
+                            .gap_1()
+                            .child(small_label("Continue writing", colors.accent))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(18.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(entry.title.clone()),
+                            ),
                     )
-                    .child(icon(IconName::ArrowRight, colors.accent))
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.navigate(slot, Page::Document(resume.clone()), window, cx);
+                    .child(
+                        row()
+                            .justify_center()
+                            .size(px(30.))
+                            .rounded_full()
+                            .bg(colors.accent)
+                            .child(icon(IconName::ArrowRight, colors.on_accent)),
+                    )
+                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                        view.open_link(
+                            slot,
+                            resume.clone(),
+                            event.modifiers().secondary(cx),
+                            window,
+                            cx,
+                        );
                     })),
             )
-            .children(recent.iter().skip(1).map(|path| {
-                let entry = &vault.entries[path];
-                let path = (*path).clone();
-                self.pick_row(
-                    format!("dashboard-recent/{}", path.display()),
-                    entry.title.clone(),
-                    kind_icon(entry.kind),
-                    None,
-                    cx,
+            .when(recent.len() > 1, |r| {
+                r.child(
+                    column()
+                        .min_w_0()
+                        .justify_center()
+                        .when(wide, |list| list.w(gpui::relative(0.42)))
+                        .child(small_label("Recent", colors.fg_muted).px_3())
+                        .children(recent.iter().skip(1).map(|path| {
+                            let entry = &vault.entries[path];
+                            let path = (*path).clone();
+                            self.pick_row(
+                                format!("dashboard-recent/{}", path.display()),
+                                entry.title.clone(),
+                                kind_icon(entry.kind),
+                                Some(entry.kind.label().into()),
+                                cx,
+                            )
+                            .rounded(corner_radius(cx))
+                            .py_1()
+                            .min_h(px(30.))
+                            .role(gpui::Role::Button)
+                            .tab_index(0)
+                            .focus_visible(|style| style.bg(colors.active))
+                            .on_click(cx.listener(
+                                move |view, event: &ClickEvent, window, cx| {
+                                    view.open_link(
+                                        slot,
+                                        path.clone(),
+                                        event.modifiers().secondary(cx),
+                                        window,
+                                        cx,
+                                    );
+                                },
+                            ))
+                        })),
                 )
-                .on_click(cx.listener(move |view, _, window, cx| {
-                    view.navigate(slot, Page::Document(path.clone()), window, cx);
-                }))
-            }))
+            })
     }
 
     fn creation_tile(
@@ -517,7 +513,6 @@ impl Workspace {
         kind: Kind,
         label: impl Into<SharedString>,
         form: Form,
-        compact: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let colors = &cx.theme().colors;
@@ -536,16 +531,19 @@ impl Workspace {
             .min_w_0()
             .p_2()
             .gap_2()
-            .when(compact, |tile| {
-                tile.flex_col().justify_center().text_center()
-            })
             .rounded(corner_radius(cx))
             .bg(colors.surface)
             .cursor_pointer()
             .hover(|style| style.bg(colors.surface.blend(colors.hover)))
             .focus_visible(|style| style.bg(colors.surface.blend(colors.focus.opacity(0.18))))
-            .child(home_glyph(kind, cx))
-            .child(div().min_w_0().line_clamp(2).child(label))
+            .child(icon(IconName::Plus, kind_color(kind, colors.accent)))
+            .child(
+                div()
+                    .min_w_0()
+                    .text_size(px(13.))
+                    .line_clamp(2)
+                    .child(label),
+            )
             .on_click(cx.listener(move |view, _, window, cx| {
                 view.show_form(slot, form, window, cx);
             }))
@@ -558,7 +556,7 @@ impl Workspace {
         page: &Page,
         wiki_entries: &BTreeMap<PathBuf, usize>,
         cx: &Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let colors = &cx.theme().colors;
         let (path, title, kind, details) = match page {
             Page::Document(path) => {
@@ -586,14 +584,14 @@ impl Workspace {
         let target = page.clone();
         let context_target = target.clone();
         let tint = kind_color(kind, colors.accent);
-        column()
+        row()
             .id(SharedString::from(id.clone()))
             .debug_selector(move || id.clone())
             .role(gpui::Role::Button)
             .tab_index(0)
             .tooltip(Tooltip::text(path.to_string_lossy().into_owned()))
             .min_w_0()
-            .min_h(px(104.))
+            .min_h(px(70.))
             .px_3()
             .py_2()
             .gap_2()
@@ -613,12 +611,7 @@ impl Workspace {
                     view.show_context_actions(event, window, actions, cx);
                 }),
             )
-            .child(
-                row()
-                    .justify_between()
-                    .child(home_glyph(kind, cx))
-                    .child(icon(IconName::ArrowUpRight, colors.fg_muted)),
-            )
+            .child(home_glyph(kind, cx))
             .child(
                 column()
                     .min_w_0()
@@ -631,43 +624,28 @@ impl Workspace {
                     .child(
                         div()
                             .truncate()
-                            .text_size(px(11.))
+                            .text_size(px(12.))
                             .text_color(colors.fg_muted)
                             .child(details),
                     ),
             )
-            .on_click(cx.listener(move |view, _, window, cx| {
-                view.navigate(slot, target.clone(), window, cx);
+            .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                view.open_project_page(
+                    slot,
+                    target.clone(),
+                    event.modifiers().secondary(cx),
+                    window,
+                    cx,
+                );
             }))
     }
 }
 
 fn section_title(label: &'static str) -> Div {
     div()
-        .text_size(px(15.))
+        .text_size(px(17.))
         .font_weight(FontWeight::SEMIBOLD)
         .child(label)
-}
-
-fn metric(label: &'static str, count: usize, featured: bool, cx: &App) -> Div {
-    let colors = &cx.theme().colors;
-    column()
-        .min_w_0()
-        .gap_1()
-        .child(
-            div()
-                .text_size(px(if featured { 26. } else { 22. }))
-                .line_height(px(29.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(if featured { colors.accent } else { colors.fg })
-                .child(format_count(count as u64)),
-        )
-        .child(
-            div()
-                .text_size(px(11.))
-                .text_color(colors.fg_muted)
-                .child(label),
-        )
 }
 
 fn activity_metric(value: String, label: &'static str, cx: &App) -> Div {
@@ -683,13 +661,13 @@ fn activity_metric(value: String, label: &'static str, cx: &App) -> Div {
         )
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(px(12.))
                 .text_color(colors.fg_muted)
                 .child(label),
         )
 }
 
-fn format_count(count: u64) -> String {
+pub(super) fn format_count(count: u64) -> String {
     let digits = count.to_string();
     let mut formatted = String::new();
     for (index, digit) in digits.bytes().enumerate() {
@@ -705,12 +683,12 @@ fn home_glyph(kind: Kind, cx: &App) -> Div {
     let colors = &cx.theme().colors;
     let tint = kind_color(kind, colors.accent);
     row()
-        .size(px(30.))
+        .size(px(36.))
         .flex_none()
         .justify_center()
         .rounded(corner_radius(cx))
         .bg(tint.opacity(0.16))
-        .child(icon(kind_icon(kind), colors.fg))
+        .child(icon(kind_icon(kind), tint).size(ely_core::theme::IconSize::Md))
 }
 
 fn kind_color(kind: Kind, mut accent: Hsla) -> Hsla {

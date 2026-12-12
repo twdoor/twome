@@ -1,0 +1,878 @@
+use std::path::PathBuf;
+
+use ely_core::{
+    buttons::{Button, ButtonVariant},
+    layout::Scrollbar,
+    primitives::IconName,
+    theme::{ActiveTheme, ControlSize},
+};
+use gpui::{
+    App, ClickEvent, Context, Div, FontWeight, IntoElement, Keystroke, MouseButton, Role, Window,
+    div, prelude::*, px,
+};
+
+use super::{
+    Form, Workspace,
+    context_menu::Action,
+    home::format_count,
+    outline_view::DragLabel,
+    search::match_rank,
+    tooltip::{IconButton, Tooltip},
+    view::{Field, button, column, icon, icon_button, row, small_label},
+};
+use crate::{
+    config::corner_radius,
+    outline::Outline,
+    vault::{Chapter, word_count},
+};
+
+pub(super) const ROW: f32 = 37.;
+
+struct ChapterDrag {
+    slot: usize,
+    book: PathBuf,
+    index: usize,
+    title: String,
+}
+
+struct Choice {
+    label: String,
+    path: Option<PathBuf>,
+    outline_row: Option<usize>,
+}
+
+// Filtering changes only the presentation. Jumps and edits always use the
+// chapter's position in the manuscript, even for duplicate chapter titles.
+fn matches(chapters: &[Chapter], query: &str) -> Vec<usize> {
+    let query = query.trim().to_lowercase();
+    if query.is_empty() {
+        return (0..chapters.len()).collect();
+    }
+    let number = query.parse::<usize>().ok();
+    let mut ranked = chapters
+        .iter()
+        .enumerate()
+        .filter_map(|(index, chapter)| {
+            if number == Some(index + 1) {
+                Some((None, index))
+            } else {
+                match_rank(&chapter.title, &query).map(|rank| (Some(rank), index))
+            }
+        })
+        .collect::<Vec<_>>();
+    ranked.sort_unstable();
+    ranked.into_iter().map(|(_, index)| index).collect()
+}
+
+impl Workspace {
+    pub(super) fn back_to_chapters(
+        &mut self,
+        slot: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.close_form(window, cx);
+        self.pin_chapters(slot, cx);
+    }
+
+    fn chapter_choices(&self, slot: usize, form: Form, cx: &App) -> Vec<Choice> {
+        let vault = self.vault.as_ref().unwrap();
+        if matches!(form, Form::AssignOutlineRow(_)) {
+            let mut rows = vec![Choice {
+                label: "Clear outline row".into(),
+                path: None,
+                outline_row: None,
+            }];
+            if let Some(path) = self.panes[slot]
+                .document()
+                .and_then(|book| vault.outline(book))
+            {
+                let outline = Outline::read(vault, &path);
+                let source = &vault.entries[&path].text;
+                for (index, number) in outline.numbering().into_iter().enumerate() {
+                    let mut title = outline.title(index, source);
+                    if title.is_empty()
+                        && let Some(chapter) = outline.rows[index].chapters.first()
+                    {
+                        title = vault.entries[chapter].title.clone();
+                    }
+                    rows.push(Choice {
+                        label: format!("{number}. {title}"),
+                        path: None,
+                        outline_row: Some(index),
+                    });
+                }
+            }
+            return rows;
+        }
+        self.link_options(slot, form, self.form_input.read(cx).text())
+            .into_iter()
+            .map(|path| Choice {
+                label: vault.entries[&path].title.clone(),
+                path: Some(path),
+                outline_row: None,
+            })
+            .collect()
+    }
+
+    fn choose_chapter_target(
+        &mut self,
+        slot: usize,
+        form: Form,
+        choice: &Choice,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = &choice.path {
+            self.choose_link(slot, form, path.clone(), window, cx);
+        } else if let Form::AssignOutlineRow(chapter) = form
+            && self.flush(cx)
+        {
+            let book = self.panes[slot].document().unwrap().to_owned();
+            match self.vault.as_mut().unwrap().assign_outline_row(
+                &book,
+                chapter,
+                choice.outline_row,
+            ) {
+                Ok(()) => self.back_to_chapters(slot, window, cx),
+                Err(error) => self.set_status(error, cx),
+            }
+        }
+    }
+
+    pub(super) fn chapter_key(
+        &mut self,
+        slot: usize,
+        form: Form,
+        key: &Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if key.modifiers.modified()
+            || !matches!(key.key.as_str(), "up" | "down" | "enter")
+            || form == Form::NewChapter
+            || !(self.form_input.read(cx).focus().is_focused(window)
+                || matches!(form, Form::AssignOutlineRow(_)) && self.focus.is_focused(window))
+        {
+            return false;
+        }
+        let selected = self.panes[slot].manuscript_panel.selected;
+        let count = if form == Form::Contents {
+            let chapters = self
+                .vault
+                .as_ref()
+                .unwrap()
+                .chapters(self.panes[slot].document().unwrap());
+            let found = matches(&chapters, self.form_input.read(cx).text());
+            if key.key == "enter"
+                && let Some(&index) = found.get(selected)
+            {
+                self.jump_to_chapter(slot, index, chapters[index].path.clone(), window, cx);
+            }
+            found.len()
+        } else {
+            let choices = self.chapter_choices(slot, form, cx);
+            if key.key == "enter"
+                && let Some(choice) = choices.get(selected)
+            {
+                self.choose_chapter_target(slot, form, choice, window, cx);
+            }
+            choices.len()
+        };
+        if key.key != "enter" && count > 0 {
+            let step = if key.key == "up" { count - 1 } else { 1 };
+            self.panes[slot]
+                .manuscript_panel
+                .select((selected + step) % count);
+            cx.notify();
+        }
+        true
+    }
+
+    fn jump_to_chapter(
+        &mut self,
+        slot: usize,
+        index: usize,
+        path: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = path {
+            let switching = self.panes[slot].selected_editor.as_ref() != Some(&path);
+            self.close_chapters(slot, window, cx);
+            self.start_editor(slot, path, None, window, cx);
+            if switching {
+                self.center_caret(slot);
+            }
+        } else {
+            self.pin_chapters(slot, cx);
+            self.show_form(slot, Form::RelinkChapter(index), window, cx);
+        }
+    }
+
+    fn chapter_menu(
+        &mut self,
+        slot: usize,
+        index: usize,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pin_chapters(slot, cx);
+        let book = self.panes[slot].document().unwrap();
+        let vault = self.vault.as_ref().unwrap();
+        let chapters = vault.chapters(book);
+        let Some(chapter) = chapters.get(index) else {
+            return;
+        };
+        let mut actions = Vec::new();
+        if let Some(path) = &chapter.path {
+            let open = path.clone();
+            let rename = path.clone();
+            actions.push(Action::new(
+                "Open chapter",
+                IconName::FileText,
+                move |view, window, cx| {
+                    view.jump_to_chapter(slot, index, Some(open.clone()), window, cx);
+                },
+            ));
+            actions.push(Action::new(
+                "Rename title",
+                IconName::PenLine,
+                move |view, window, cx| {
+                    if let Some(title) = view
+                        .vault
+                        .as_ref()
+                        .and_then(|vault| vault.entries.get(&rename))
+                        .map(|entry| entry.title.clone())
+                    {
+                        view.jump_to_chapter(slot, index, Some(rename.clone()), window, cx);
+                        view.show_document_rename(slot, rename.clone(), &title, window, cx);
+                    }
+                },
+            ));
+        } else {
+            actions.push(Action::new(
+                "Replace missing chapter link",
+                IconName::Link,
+                move |view, window, cx| {
+                    view.show_form(slot, Form::RelinkChapter(index), window, cx);
+                },
+            ));
+        }
+        if !vault.is_export(book) {
+            if vault.outline(book).is_some() {
+                actions.push(Action::new(
+                    "Assign outline row",
+                    IconName::List,
+                    move |view, window, cx| {
+                        view.show_form(slot, Form::AssignOutlineRow(index), window, cx);
+                    },
+                ));
+            }
+            for (label, glyph, destination) in [
+                ("Move chapter up", IconName::ArrowUp, index.checked_sub(1)),
+                (
+                    "Move chapter down",
+                    IconName::ArrowDown,
+                    (index + 1 < chapters.len()).then_some(index + 1),
+                ),
+            ] {
+                if let Some(destination) = destination {
+                    actions.push(Action::new(label, glyph, move |view, window, cx| {
+                        view.reorder_chapter(slot, index, destination, window, cx);
+                    }));
+                }
+            }
+        }
+        if let Some(path) = &chapter.path {
+            actions.extend(self.path_context_actions(path));
+        }
+        self.open_actions_at(at, window, actions, cx);
+    }
+
+    fn manuscript_menu(
+        &mut self,
+        slot: usize,
+        at: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.pin_chapters(slot, cx);
+        let book = self.panes[slot].document().unwrap().to_owned();
+        let vault = self.vault.as_ref().unwrap();
+        let mut actions = vec![];
+        if vault.is_export(&book) {
+            actions.push(Action::new(
+                "Convert to links",
+                IconName::Link,
+                move |view, window, cx| {
+                    view.hide_chapters(slot, cx);
+                    view.show_form(slot, Form::ConvertExport, window, cx);
+                },
+            ));
+        } else {
+            if self.manuscript_editor(slot).is_some() {
+                actions.push(Action::new(
+                    "Split chapter at caret",
+                    IconName::FilePlus,
+                    move |view, window, cx| {
+                        view.hide_chapters(slot, cx);
+                        view.split_current_chapter(slot, window, cx);
+                    },
+                ));
+            }
+            actions.push(Action::new(
+                "Link outline",
+                IconName::List,
+                move |view, window, cx| {
+                    view.show_form(slot, Form::LinkOutline, window, cx);
+                },
+            ));
+            actions.push(Action::new(
+                "Edit manuscript source",
+                IconName::PenLine,
+                move |view, window, cx| {
+                    view.hide_chapters(slot, cx);
+                    view.start_editor(slot, book.clone(), None, window, cx);
+                },
+            ));
+        }
+        self.open_actions_at(at, window, actions, cx);
+    }
+
+    pub(super) fn chapter_navigator(
+        &self,
+        slot: usize,
+        chapters: &[Chapter],
+        outlines: Vec<PathBuf>,
+        width: f32,
+        writable: bool,
+        cx: &Context<Self>,
+    ) -> Div {
+        let colors = &cx.theme().colors;
+        let state = &self.panes[slot].manuscript_panel;
+        let form = self.visible_chapter_form(slot);
+        let list = form.is_none() || form == Some(Form::Contents);
+        let title = match form {
+            Some(Form::NewChapter) => "New chapter",
+            Some(Form::Attach(_)) => "Attach a file",
+            Some(Form::LinkOutline) => "Link outline",
+            Some(Form::RelinkChapter(_)) => "Replace link",
+            Some(Form::AssignOutlineRow(_)) => "Outline row",
+            _ => "Chapters",
+        };
+        let header = row()
+            .h(px(42.))
+            .flex_none()
+            .px_1()
+            .gap_1()
+            .when(!list, |bar| {
+                bar.child(icon_button(
+                    ("back-to-chapters", slot),
+                    "Back to chapters",
+                    IconName::ArrowLeft,
+                    cx,
+                    move |view, window, cx| view.back_to_chapters(slot, window, cx),
+                ))
+            })
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .pl_1()
+                    .text_size(px(16.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title),
+            )
+            .when(list && width > 222., |bar| {
+                bar.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(colors.fg_muted)
+                        .child(chapters.len().to_string()),
+                )
+            })
+            .child(div().flex_1())
+            .when(form.is_none(), |bar| {
+                bar.child(
+                    div()
+                        .debug_selector(move || format!("find-chapter-{slot}"))
+                        .child(icon_button(
+                            ("find-chapter", slot),
+                            if cfg!(target_os = "macos") {
+                                "Find a chapter (⌘J)"
+                            } else {
+                                "Find a chapter (Ctrl+J)"
+                            },
+                            IconName::Search,
+                            cx,
+                            move |view, window, cx| {
+                                view.show_form(slot, Form::Contents, window, cx)
+                            },
+                        )),
+                )
+                .child(
+                    div()
+                        .debug_selector(move || format!("manuscript-actions-{slot}"))
+                        .child(
+                            IconButton::new(("manuscript-actions", slot), IconName::Ellipsis)
+                                .size(ControlSize::Sm)
+                                .tooltip("Manuscript actions")
+                                .on_click(cx.listener(
+                                    move |view, event: &ClickEvent, window, cx| {
+                                        view.manuscript_menu(slot, event.position(), window, cx)
+                                    },
+                                )),
+                        ),
+                )
+            })
+            .child(icon_button(
+                ("close-chapters", slot),
+                "Close chapters",
+                IconName::X,
+                cx,
+                move |view, window, cx| view.close_chapters(slot, window, cx),
+            ));
+        let body = column()
+            .debug_selector(move || format!("document-panel-{slot}"))
+            .px_3()
+            .pb_1()
+            .when(
+                !writable || !list && form != Some(Form::NewChapter),
+                |body| body.pb_3(),
+            )
+            .min_h_0()
+            .child(header)
+            .when_some(form.and(self.form_error.as_ref()), |body, error| {
+                body.child(
+                    div()
+                        .px_2()
+                        .text_size(px(12.))
+                        .text_color(colors.danger)
+                        .child(error.clone()),
+                )
+            });
+        if form == Some(Form::NewChapter) {
+            return body.child(self.new_chapter_view(slot, cx));
+        }
+        let body = body.when(
+            form.is_some() && !matches!(form, Some(Form::AssignOutlineRow(_))),
+            |body| {
+                body.child(
+                    div()
+                        .px_1()
+                        .pb_2()
+                        .child(Field::new(&self.form_input).compact().clearable()),
+                )
+            },
+        );
+        let rows = column()
+            .id(("chapter-list", slot))
+            .debug_selector(move || format!("chapter-list-{slot}"))
+            .max_h(px(ROW * 10.))
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&state.scroll);
+        let scrollable = |rows: gpui::Stateful<Div>| {
+            column()
+                .relative()
+                .min_h_0()
+                .mr(-px(10.))
+                .pr(px(10.))
+                .child(rows)
+                .child(
+                    Scrollbar::new(
+                        ("chapter-scrollbar", slot),
+                        &state.scroll,
+                        gpui::Axis::Vertical,
+                    )
+                    .presence(0.55),
+                )
+        };
+        if let Some(form) = form
+            && !list
+        {
+            let choices = self.chapter_choices(slot, form, cx);
+            let rows = rows
+                .when(choices.is_empty(), |rows| {
+                    rows.child(small_label("No matching files", colors.fg_muted).p_2())
+                })
+                .children(choices.into_iter().enumerate().map(|(index, choice)| {
+                    let selector = choice.path.as_ref().map_or_else(
+                        || format!("assign-row/{:?}", choice.outline_row),
+                        |path| format!("picker/{}", path.display()),
+                    );
+                    column()
+                        .id(("chapter-choice", index))
+                        .debug_selector(move || selector.clone())
+                        .rounded(corner_radius(cx))
+                        .px_2()
+                        .py_1p5()
+                        .flex_none()
+                        .role(Role::Button)
+                        .tab_index(0)
+                        .cursor_pointer()
+                        .when(index == state.selected, |line| line.bg(colors.active))
+                        .focus_visible(|style| style.bg(colors.active))
+                        .hover(|style| style.bg(colors.hover))
+                        .child(div().truncate().child(choice.label.clone()))
+                        .when_some(choice.path.as_ref(), |line, path| {
+                            line.child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(colors.fg_muted)
+                                    .child(path.display().to_string()),
+                            )
+                        })
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.choose_chapter_target(slot, form, &choice, window, cx)
+                        }))
+                }));
+            return body.child(scrollable(rows));
+        }
+        let query = if form.is_some() {
+            self.form_input.read(cx).text()
+        } else {
+            ""
+        };
+        let found = matches(chapters, query);
+        let reorder = writable && query.is_empty() && chapters.len() > 1;
+        let rows = rows
+            .when(found.is_empty(), |rows| {
+                rows.child(
+                    small_label(
+                        if chapters.is_empty() {
+                            "No chapters yet"
+                        } else {
+                            "No matching chapters"
+                        },
+                        colors.fg_muted,
+                    )
+                    .p_2(),
+                )
+            })
+            .children(found.into_iter().enumerate().map(|(position, index)| {
+                self.chapter_row(
+                    slot,
+                    index,
+                    &chapters[index],
+                    reorder,
+                    form.is_some() && position == state.selected,
+                    cx,
+                )
+            }))
+            .children(
+                outlines
+                    .into_iter()
+                    .filter(|_| form.is_none())
+                    .map(|outline| {
+                        self.document_row(slot, &outline, "book-outline", cx)
+                            .flex_none()
+                            .rounded(corner_radius(cx))
+                    }),
+            );
+        body.child(scrollable(rows)).when(writable, |body| {
+            body.child(self.chapter_buttons(slot, false, cx))
+        })
+    }
+
+    pub(super) fn chapter_buttons(&self, slot: usize, bottom: bool, cx: &Context<Self>) -> Div {
+        let prefix = if bottom {
+            "manuscript"
+        } else {
+            "chapter-panel"
+        };
+        row()
+            .justify_between()
+            .flex_none()
+            .flex_wrap()
+            .py_2()
+            .children(
+                [
+                    (
+                        "new-chapter",
+                        "New chapter",
+                        IconName::Plus,
+                        Form::NewChapter,
+                    ),
+                    (
+                        "add-file",
+                        "Attach file",
+                        IconName::Link,
+                        Form::Attach(None),
+                    ),
+                ]
+                .map(|(id, label, glyph, form)| {
+                    div()
+                        .debug_selector(move || format!("{prefix}-{id}"))
+                        .child(button(
+                            (id, slot),
+                            label,
+                            glyph,
+                            cx,
+                            move |view, window, cx| {
+                                if !bottom {
+                                    view.pin_chapters(slot, cx);
+                                }
+                                view.show_form(slot, form, window, cx);
+                            },
+                        ))
+                }),
+            )
+    }
+
+    fn new_chapter_view(&self, slot: usize, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let colors = &cx.theme().colors;
+        let expanded = self.panes[slot].manuscript_panel.options;
+        column()
+            .id(("new-chapter-form", slot))
+            .debug_selector(move || format!("new-chapter-form-{slot}"))
+            .min_h_0()
+            .overflow_y_scroll()
+            .pb_4()
+            .px_1()
+            .gap_3()
+            .child(Field::new(&self.form_input))
+            .child(button(
+                ("chapter-options", slot),
+                if expanded {
+                    "Hide options"
+                } else {
+                    "Folder and initial text"
+                },
+                if expanded {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                },
+                cx,
+                move |view, _, cx| {
+                    view.panes[slot].manuscript_panel.options = !expanded;
+                    cx.notify();
+                },
+            ))
+            .when(expanded, |content| {
+                content
+                    .when_some(self.creation_fields.destination.as_ref(), |body, field| {
+                        body.child(
+                            column()
+                                .gap_1()
+                                .child(small_label("Folder", colors.fg_muted))
+                                .child(Field::new(field).compact()),
+                        )
+                    })
+                    .when_some(self.creation_fields.initial.as_ref(), |body, field| {
+                        body.child(
+                            column()
+                                .gap_1()
+                                .child(small_label("Initial text", colors.fg_muted))
+                                .child(Field::new(field)),
+                        )
+                    })
+            })
+            .child(
+                row().justify_end().child(
+                    Button::new(("create-chapter", slot), "Create chapter")
+                        .size(ControlSize::Sm)
+                        .variant(ButtonVariant::Primary)
+                        .on_click(cx.listener(|view, _, window, cx| view.submit_form(window, cx))),
+                ),
+            )
+    }
+
+    fn chapter_row(
+        &self,
+        slot: usize,
+        index: usize,
+        chapter: &Chapter,
+        reorder: bool,
+        highlighted: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let colors = &cx.theme().colors;
+        let pane = &self.panes[slot];
+        let current = chapter.path.is_some() && chapter.path == pane.selected_editor;
+        let missing = chapter.path.is_none();
+        let path = chapter.path.clone();
+        let book = pane.document().unwrap().to_owned();
+        let words = chapter.path.as_ref().map(|path| {
+            let entry = &self.vault.as_ref().unwrap().entries[path];
+            let editor = pane
+                .editors
+                .get(path)
+                .or_else(|| self.other_editor(slot, path));
+            if let Some(editor) = editor
+                && editor.dirty(cx)
+            {
+                word_count(path, &entry.title, editor.input.read(cx).text())
+            } else {
+                entry.draft_words
+            }
+        });
+        let number = div()
+            .text_size(px(12.))
+            .text_color(if current {
+                colors.accent
+            } else {
+                colors.fg_muted
+            })
+            .when(reorder, |num| {
+                num.group_hover("chapter-row", |style| style.opacity(0.))
+            })
+            .child(format!("{:02}", index + 1));
+        let grip = row()
+            .relative()
+            .w(px(25.))
+            .h_full()
+            .justify_center()
+            .flex_none()
+            .child(number)
+            .when(reorder, |grip| {
+                let drag = ChapterDrag {
+                    slot,
+                    book: book.clone(),
+                    index,
+                    title: chapter.title.clone(),
+                };
+                grip.child(
+                    row()
+                        .id(("chapter-grip", index))
+                        .debug_selector(move || format!("manuscript-chapter-grip-{slot}-{index}"))
+                        .absolute()
+                        .inset_0()
+                        .justify_center()
+                        .opacity(0.)
+                        .group_hover("chapter-row", |style| style.opacity(1.))
+                        .cursor(gpui::CursorStyle::OpenHand)
+                        .tooltip(Tooltip::text("Drag to reorder"))
+                        .on_drag(drag, |drag, _, _, cx| {
+                            cx.new(|_| DragLabel(drag.title.clone()))
+                        })
+                        .child(icon(IconName::GripVertical, colors.fg_muted)),
+                )
+            });
+        let jump = row()
+            .id(("jump-to-manuscript-chapter", index))
+            .debug_selector(move || format!("jump-to-manuscript-chapter-{slot}-{index}"))
+            .role(Role::Button)
+            .aria_label(chapter.title.clone())
+            .tab_index(0)
+            .focus_visible(|style| style.bg(colors.active))
+            .h_full()
+            .flex_1()
+            .min_w_0()
+            .pl_1()
+            .cursor_pointer()
+            .tooltip(Tooltip::text(match words {
+                Some(words) => format!(
+                    "{} · {} {}",
+                    chapter.title,
+                    format_count(words as u64),
+                    if words == 1 { "word" } else { "words" }
+                ),
+                None => format!("{} · Missing file · Replace link", chapter.title),
+            }))
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_color(if missing {
+                        colors.danger
+                    } else if current {
+                        colors.accent
+                    } else {
+                        colors.fg
+                    })
+                    .when(current, |title| title.font_weight(FontWeight::SEMIBOLD))
+                    .child(chapter.title.clone()),
+            )
+            .on_click(cx.listener(move |view, _, window, cx| {
+                view.jump_to_chapter(slot, index, path.clone(), window, cx)
+            }));
+        let more =
+            row()
+                .relative()
+                .w(px(40.))
+                .h_full()
+                .flex_none()
+                .justify_end()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(if missing {
+                            colors.danger
+                        } else {
+                            colors.fg_muted
+                        })
+                        .group_hover("chapter-row", |style| style.opacity(0.))
+                        .child(words.map_or_else(
+                            || "Relink".to_owned(),
+                            |words| format_count(words as u64),
+                        )),
+                )
+                .child(
+                    row()
+                        .id(("chapter-more", index))
+                        .debug_selector(move || format!("chapter-actions-{slot}-{index}"))
+                        .role(Role::Button)
+                        .aria_label(format!("Actions for {}", chapter.title))
+                        .tab_index(0)
+                        .absolute()
+                        .inset_0()
+                        .justify_end()
+                        .pr_1()
+                        .cursor_pointer()
+                        .opacity(0.)
+                        .group_hover("chapter-row", |style| style.opacity(1.))
+                        .focus_visible(|style| style.opacity(1.).bg(colors.active))
+                        .tooltip(Tooltip::text("Chapter actions"))
+                        .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                            view.chapter_menu(slot, index, event.position(), window, cx)
+                        }))
+                        .child(icon(IconName::Ellipsis, colors.fg)),
+                );
+        row()
+            .id(("chapter-row", index))
+            .group("chapter-row")
+            .debug_selector(move || format!("manuscript-panel-chapter-{slot}-{index}"))
+            .h(px(ROW))
+            .flex_none()
+            .gap_1()
+            .px_1p5()
+            .rounded(corner_radius(cx))
+            .when(current, |line| line.bg(colors.accent.opacity(0.11)))
+            .when(highlighted, |line| line.bg(colors.active))
+            .hover(|style| style.bg(colors.hover))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &gpui::MouseDownEvent, window, cx| {
+                    view.chapter_menu(slot, index, event.position, window, cx);
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }),
+            )
+            .when(reorder, |line| {
+                line.drag_over::<ChapterDrag>(move |style, drag, _, cx| {
+                    if drag.slot != slot || drag.book != book || drag.index == index {
+                        return style;
+                    }
+                    style.bg(cx.theme().colors.accent.opacity(0.24))
+                })
+                .on_drop(cx.listener(
+                    move |view, drag: &ChapterDrag, window, cx| {
+                        if drag.slot == slot
+                            && drag.index != index
+                            && view.panes[slot].document() == Some(drag.book.as_path())
+                        {
+                            view.reorder_chapter(slot, drag.index, index, window, cx);
+                        }
+                    },
+                ))
+            })
+            .child(grip)
+            .child(jump)
+            .child(more)
+    }
+}

@@ -181,7 +181,7 @@ impl Workspace {
                 .id("link-completion")
                 .debug_selector(|| "link-completion".into())
                 .occlude()
-                .p_1()
+                .p_2()
                 .children(options.into_iter().enumerate().map(|(index, path)| {
                     row()
                         .id(("link-completion-option", index))
@@ -216,7 +216,10 @@ impl Workspace {
             anchored()
                 .position(point(position.left(), position.bottom() + px(4.)))
                 .snap_to_window()
-                .child(card)
+                .child(super::edge_surface::Cutout::floating(
+                    "link-completion-cutout",
+                    card,
+                ))
                 .into_any_element(),
         )
     }

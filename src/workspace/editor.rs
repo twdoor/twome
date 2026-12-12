@@ -95,7 +95,7 @@ impl ChapterEdit {
 }
 
 impl Editor {
-    fn dirty(&self, cx: &App) -> bool {
+    pub(super) fn dirty(&self, cx: &App) -> bool {
         self.input.read(cx).text() != self.baseline
     }
 
@@ -185,7 +185,12 @@ impl Workspace {
             }
             self.start_editor(slot, position.editor, Some(offset), window, cx);
             if let Some(editor) = self.panes[slot].editor() {
-                editor.reveal.set(Some(CaretReveal::Center));
+                let text = editor.input.read(cx).text();
+                // Opening at the start should look the same as the first visit.
+                let start = prose_start(text);
+                if offset > start || text[start..].trim().is_empty() {
+                    editor.reveal.set(Some(CaretReveal::Center));
+                }
             }
         } else {
             self.begin_writing(slot, window, cx);
@@ -305,6 +310,12 @@ impl Workspace {
             .flatten()
     }
 
+    pub(super) fn center_caret(&self, slot: usize) {
+        if let Some(editor) = self.panes[slot].editor() {
+            editor.reveal.set(Some(CaretReveal::Center));
+        }
+    }
+
     pub(super) fn start_editor(
         &mut self,
         slot: usize,
@@ -415,6 +426,7 @@ impl Workspace {
             };
             match event {
                 InputEvent::Changed => {
+                    view.return_to_writing(cx);
                     let pane = &mut view.panes[slot];
                     let editor = pane.editors.get_mut(&event_path).unwrap();
                     editor.completion.set(Default::default());

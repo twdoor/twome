@@ -1,0 +1,308 @@
+use ely_core::{layout::ScrollArea, primitives::IconName, theme::ActiveTheme};
+use gpui::{
+    ClickEvent, Context, Div, FontWeight, MouseButton, SharedString, Window, div, prelude::*, px,
+};
+
+use super::{
+    Form, Page, Workspace,
+    home::{Catalog, Collection, CollectionId},
+    tooltip::Tooltip,
+    view::{column, display_name, icon, icon_button, kind_icon, row},
+};
+use crate::{config::corner_radius, vault::Vault};
+
+#[derive(Default)]
+pub(super) struct Sidebar {
+    hidden: bool,
+    pub drawer: bool,
+    collapsed: Vec<CollectionId>,
+}
+
+impl Sidebar {
+    pub fn reset(&mut self) {
+        self.drawer = false;
+        self.collapsed.clear();
+    }
+
+    pub fn visible(&self, compact: bool) -> bool {
+        if compact { self.drawer } else { !self.hidden }
+    }
+}
+
+impl Workspace {
+    pub(super) fn compact_sidebar(&self, width: f32) -> bool {
+        self.tools.writing
+            || (0..self.visible_panes().len()).any(|slot| self.wiki_context(slot).is_some())
+            || width - self.appearance.layout.sidebar_width < if self.split { 1040. } else { 620. }
+    }
+
+    pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
+        if self.compact_sidebar(window.viewport_size().width.into()) {
+            self.sidebar.drawer = !self.sidebar.drawer;
+            if self.sidebar.drawer {
+                for pane in &mut self.panes {
+                    pane.panel = None;
+                    pane.manuscript_panel = Default::default();
+                }
+            }
+        } else {
+            self.sidebar.hidden = !self.sidebar.hidden;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn project_sidebar(
+        &self,
+        vault: &Vault,
+        catalog: &Catalog,
+        cx: &Context<Self>,
+    ) -> Div {
+        let colors = &cx.theme().colors;
+        let slot = self.active;
+        let home = self.panes[slot].page == Page::Home && self.panes[slot].picker.is_none();
+        column()
+            .debug_selector(|| "project-sidebar".into())
+            .w(px(self.appearance.layout.sidebar_width))
+            .max_w_full()
+            .when(!self.sidebar.drawer, |sidebar| sidebar.flex_shrink_0())
+            .min_h_0()
+            .pr_3()
+            .pt_2()
+            .gap_1()
+            .children(
+                [
+                    ("project-home", "Overview", IconName::House, home),
+                    ("project-files", "Files", IconName::FolderOpen, false),
+                ]
+                .map(|(id, label, glyph, active)| {
+                    row()
+                        .id(id)
+                        .debug_selector(move || id.into())
+                        .role(gpui::Role::Button)
+                        .tab_index(0)
+                        .h(px(34.))
+                        .flex_shrink_0()
+                        .gap_3()
+                        .px_3()
+                        .rounded(corner_radius(cx))
+                        .cursor_pointer()
+                        .when(active, |r| r.bg(colors.active).text_color(colors.accent))
+                        .hover(|style| style.bg(colors.hover))
+                        .focus_visible(|style| style.bg(colors.active))
+                        .child(icon(
+                            glyph,
+                            if active {
+                                colors.accent
+                            } else {
+                                colors.fg_muted
+                            },
+                        ))
+                        .child(label)
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.sidebar.drawer = false;
+                            if id == "project-files" {
+                                view.show_form(slot, Form::Files, window, cx);
+                            } else {
+                                view.navigate(slot, Page::Home, window, cx);
+                            }
+                        }))
+                }),
+            )
+            .child(
+                ScrollArea::new("project-scroll")
+                    .vertical()
+                    .mt_3()
+                    .when(!self.sidebar.drawer, |scroll| scroll.flex_1())
+                    .min_h_0()
+                    .child(
+                        column().gap_3().pb_4().children(
+                            catalog
+                                .collections
+                                .iter()
+                                .enumerate()
+                                .map(|(i, collection)| {
+                                    self.project_group(i, vault, collection, cx)
+                                }),
+                        ),
+                    ),
+            )
+    }
+
+    fn project_group(
+        &self,
+        index: usize,
+        vault: &Vault,
+        group: &Collection,
+        cx: &Context<Self>,
+    ) -> Div {
+        const LIMIT: usize = 10;
+        let colors = &cx.theme().colors;
+        let slot = self.active;
+        let id = group.id.clone();
+        let collapsed = self.sidebar.collapsed.contains(&id);
+        let form = group.form;
+        let new_label = match form {
+            Form::New(key) => self.templates.get(key).action_label("New"),
+            _ => "New wiki".to_owned(),
+        };
+        let wiki = self.wiki_context(slot).map(|(_, root)| root);
+        let active = &self.panes[slot].page;
+        let count = group.paths.len();
+        let mut section = column().gap_0p5().child(
+            row()
+                .gap_1()
+                .child(
+                    row()
+                        .id(("project-group", index))
+                        .role(gpui::Role::Button)
+                        .tab_index(0)
+                        .min_w_0()
+                        .flex_1()
+                        .gap_1()
+                        .h(px(28.))
+                        .px_1()
+                        .cursor_pointer()
+                        .rounded(corner_radius(cx))
+                        .text_color(colors.fg_muted)
+                        .text_size(px(12.))
+                        .hover(|style| style.bg(colors.hover).text_color(colors.fg))
+                        .focus_visible(|style| style.bg(colors.active))
+                        .child(icon(
+                            if collapsed {
+                                IconName::ChevronRight
+                            } else {
+                                IconName::ChevronDown
+                            },
+                            colors.fg_muted,
+                        ))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(group.label.to_owned()),
+                        )
+                        .child(div().pl_1().child(count.to_string()))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            if collapsed {
+                                view.sidebar.collapsed.retain(|other| other != &id);
+                            } else {
+                                view.sidebar.collapsed.push(id.clone());
+                            }
+                            cx.notify();
+                        })),
+                )
+                .child(icon_button(
+                    ("project-add", index),
+                    new_label,
+                    IconName::Plus,
+                    cx,
+                    move |view, window, cx| {
+                        view.sidebar.drawer = false;
+                        view.show_form(slot, form, window, cx);
+                    },
+                )),
+        );
+        if collapsed {
+            return section;
+        }
+        for path in group.paths.iter().take(LIMIT) {
+            let page = group.page(path);
+            let (label, selected) = match &page {
+                Page::Wiki(root) => (display_name(root), wiki.as_ref() == Some(root)),
+                _ => (vault.entries[*path].title.clone(), active == &page),
+            };
+            let context = page.clone();
+            let selector = format!("project-item/{}", path.display());
+            section = section.child(
+                row()
+                    .id(SharedString::from(selector.clone()))
+                    .debug_selector(move || selector)
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .tooltip(Tooltip::text(path.display().to_string()))
+                    .gap_2()
+                    .h(px(32.))
+                    .pl_5()
+                    .pr_2()
+                    .rounded(corner_radius(cx))
+                    .cursor_pointer()
+                    .when(selected, |r| r.bg(colors.active).text_color(colors.accent))
+                    .hover(|style| style.bg(colors.hover))
+                    .focus_visible(|style| style.bg(colors.active))
+                    .child(icon(
+                        kind_icon(group.kind),
+                        if selected {
+                            colors.accent
+                        } else {
+                            colors.fg_muted
+                        },
+                    ))
+                    .child(div().min_w_0().truncate().child(label))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, event, window, cx| {
+                            let actions = match &context {
+                                Page::Wiki(root) => Self::wiki_context_actions(slot, root),
+                                Page::Document(path) => view.document_context_actions(slot, path),
+                                Page::Home => return,
+                            };
+                            view.show_context_actions(event, window, actions, cx);
+                        }),
+                    )
+                    .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                        view.sidebar.drawer = false;
+                        view.open_project_page(
+                            slot,
+                            page.clone(),
+                            event.modifiers().secondary(cx),
+                            window,
+                            cx,
+                        );
+                    })),
+            );
+        }
+        if count > LIMIT {
+            let id = group.id.clone();
+            section = section.child(
+                div()
+                    .id(("project-all", index))
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .pl_5()
+                    .py_1()
+                    .text_size(px(12.))
+                    .text_color(colors.accent)
+                    .hover(|style| style.underline())
+                    .focus_visible(|style| style.underline())
+                    .child(format!("View all {count}"))
+                    .on_click(cx.listener(move |view, _, window, cx| {
+                        view.sidebar.drawer = false;
+                        view.panes[slot].home_category = Some(id.clone());
+                        view.navigate(slot, Page::Home, window, cx);
+                        view.panes[slot].scroll.set_offset(Default::default());
+                    })),
+            );
+        }
+        section
+    }
+
+    pub(super) fn open_project_page(
+        &mut self,
+        slot: usize,
+        page: Page,
+        beside: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Page::Document(path) = page {
+            self.open_link(slot, path, beside, window, cx);
+        } else if beside && self.flush_inline(cx) {
+            self.split = true;
+            self.navigate(1 - slot, page, window, cx);
+        } else if !beside {
+            self.navigate(slot, page, window, cx);
+        }
+    }
+}

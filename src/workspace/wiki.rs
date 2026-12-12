@@ -3,16 +3,15 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context as _, Result, ensure};
 
 use ely_core::{
-    buttons::{Button, IconButton},
+    buttons::Button,
     forms::TextInput,
     layout::ScrollArea,
     primitives::IconName,
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    AnyElement, Context, IntoElement, MouseButton, ObjectFit, ParentElement,
-    SharedString, Styled, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px,
-    relative,
+    AnyElement, Context, IntoElement, MouseButton, ObjectFit, ParentElement, SharedString, Styled,
+    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
 };
 
 use crate::{
@@ -22,14 +21,30 @@ use crate::{
 
 use super::{
     Form, Page, Workspace,
-    edge_surface::{PanelEdge, full_height_edge_surface},
     markdown_view::ReadingMode,
     search::match_rank,
+    tooltip::IconButton,
     view::{Field, button, column, display_name, icon, icon_button, row, small_label},
 };
 use crate::vault::{Kind, Vault, wiki_fact_name, wiki_facts, wiki_root};
 
 impl Workspace {
+    pub(super) fn wiki_rail_width(&self, slot: usize, pane_width: f32) -> f32 {
+        let compact = pane_width < 520.;
+        if self.panes[slot].wiki_hidden.unwrap_or(compact) {
+            return 0.;
+        }
+        let default = if compact {
+            self.appearance.layout.sidebar_width.min(132.)
+        } else if self.split {
+            self.appearance.layout.sidebar_width.min(164.)
+        } else {
+            self.appearance.layout.sidebar_width
+        };
+        let limit = (pane_width - 170.).clamp(124., 460.);
+        self.panes[slot].wiki_width.unwrap_or(default).min(limit)
+    }
+
     pub(super) fn wiki(
         &self,
         slot: usize,
@@ -42,17 +57,10 @@ impl Workspace {
         let root = wiki_root(folder).expect("folder is within a wiki");
         let colors = &cx.theme().colors;
         let sidebar_right = self.split && slot == 1;
-        let compact = pane_width < 520.;
-        let hidden = self.panes[slot].wiki_hidden.unwrap_or(compact);
-        let default = if compact {
-            self.appearance.layout.sidebar_width.min(132.)
-        } else if self.split {
-            self.appearance.layout.sidebar_width.min(164.)
-        } else {
-            self.appearance.layout.sidebar_width
-        };
         let limit = (pane_width - 170.).clamp(124., 460.);
-        let width = self.panes[slot].wiki_width.unwrap_or(default).min(limit);
+        let width = self.wiki_rail_width(slot, pane_width);
+        let hidden = width == 0.;
+        let content_width = pane_width - width;
         let parent = folder.to_owned();
         let trail = folder.strip_prefix(&root).unwrap_or(Path::new(""));
         let top = root.clone();
@@ -61,8 +69,6 @@ impl Workspace {
             .px_3()
             .gap_2()
             .flex_shrink_0()
-            .border_b_1()
-            .border_color(colors.border)
             .child(
                 IconButton::new(
                     ("wiki-tree", slot),
@@ -140,12 +146,12 @@ impl Workspace {
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .overflow_hidden()
             .when(!hidden, |body| {
                 let query = self.wiki_search[slot].read(cx).text().trim().to_lowercase();
                 body.child(
                     column()
                         .debug_selector(|| "wiki-sidebar".into())
+                        .when(self.sidebar.drawer && slot == 0, |rail| rail.opacity(0.))
                         .w(px(width))
                         .flex_shrink_0()
                         .min_h_0()
@@ -156,14 +162,6 @@ impl Workspace {
                             |sidebar| sidebar.pl(px(18.)),
                             |sidebar| sidebar.pr(px(18.)),
                         )
-                        .child(full_height_edge_surface(
-                            if sidebar_right {
-                                PanelEdge::Right
-                            } else {
-                                PanelEdge::Left
-                            },
-                            cx,
-                        ))
                         .child(
                             div()
                                 .p_3()
@@ -270,10 +268,10 @@ impl Workspace {
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
-                    .child(self.pane_header(slot, vault, cx))
+                    .child(self.pane_header(slot, vault, content_width, cx))
                     .child(breadcrumb)
                     .child(if let Some(path) = entry {
-                        self.document(slot, path, vault, cx)
+                        self.document(slot, path, vault, content_width, cx)
                     } else {
                         self.wiki_overview(slot, &parent, vault, cx)
                     }),

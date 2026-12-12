@@ -1,113 +1,39 @@
 use std::{borrow::Cow, path::Path, rc::Rc};
 
 use ely_core::{
-    buttons::{Button, ButtonVariant, IconButton},
-    forms::{ColorPicker, ColorSwatch, Combobox, Slider, TextInput, hex},
-    overlays::Popover,
+    buttons::{Button, ButtonVariant},
+    forms::{Slider, TextInput, hex},
     primitives::{Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
 };
 use ely_documents::{MarkdownBlock, MarkdownReader, MarkdownRenderer, markdown_tree, mdast};
 use gpui::{
-    AnyElement, App, ClickEvent, Context, Div, Entity, Hsla, IntoElement, KeyDownEvent, MouseButton,
-    NavigationDirection, ParentElement, Render, RenderOnce, SharedString, Styled, Window, anchored, div, point,
-    prelude::*, px,
+    AnyElement, App, ClickEvent, Context, Div, Entity, Hsla, IntoElement, KeyDownEvent,
+    MouseButton, NavigationDirection, ParentElement, Render, RenderOnce, SharedString, Styled,
+    Window, anchored, div, point, prelude::*, px,
 };
 
 use super::{
-    Form, HoverTarget, Page, Workspace, references,
-    documents::body_without_title,
-    edge_surface::{slide_easing, slide_progress, top_edge_surface},
+    Form, HoverTarget, Page, Workspace,
+    documents::DOCUMENT_STATUS_HEIGHT,
+    edge_surface::{Cutout, PanelOrigin, ease, page_radius, paper_shadows, progress, side_panel},
+    references,
+    tooltip::IconButton,
 };
 use crate::{
     config::{self, Preference, corner_radius},
     templates::TemplateKey,
-    vault::{Kind, Vault, file_title, wiki_body, wiki_title},
+    vault::{Kind, Vault, body_without_title, file_title, wiki_body, wiki_title},
 };
 
-pub(super) const TOOLBAR_HEIGHT: f32 = 46.;
+pub(super) const TOOLBAR_HEIGHT: f32 = 54.;
+pub(super) const PANE_HEADER_HEIGHT: f32 = 44.;
+pub(super) const PAGE_INSET: f32 = 12.;
+// The toolbar overlays the top inset as well as the first part of the page.
+pub(super) const WRITING_TOOLS_HEIGHT: f32 = TOOLBAR_HEIGHT + PANE_HEADER_HEIGHT - PAGE_INSET;
 
 pub(super) fn toolbar_panel(cx: &App) -> Div {
-    column()
-        .relative()
-        .px_2()
-        .pb_2()
-        .child(top_edge_surface(cx))
-}
-
-struct ToolbarSlide {
-    position: f32,
-    animating: bool,
-    closing: bool,
-    panel: AnyElement,
-}
-
-impl IntoElement for ToolbarSlide {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
-}
-
-impl gpui::Element for ToolbarSlide {
-    type RequestLayoutState = ();
-    type PrepaintState = bool;
-
-    fn id(&self) -> Option<gpui::ElementId> {
-        None
-    }
-
-    fn source_location(&self) -> Option<&'static std::panic::Location<'static>> {
-        None
-    }
-
-    fn request_layout(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        window: &mut Window,
-        cx: &mut App,
-    ) -> (gpui::LayoutId, ()) {
-        (self.panel.request_layout(window, cx), ())
-    }
-
-    fn prepaint(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        bounds: gpui::Bounds<gpui::Pixels>,
-        _: &mut (),
-        window: &mut Window,
-        cx: &mut App,
-    ) -> bool {
-        let offset = point(px(0.), bounds.size.height * (self.position - 1.));
-        window.with_element_offset(offset, |window| self.panel.prepaint(window, cx));
-        if self.closing {
-            // Keep the retracting controls inert while leaving the document clickable.
-            window.insert_hitbox(
-                gpui::Bounds::new(bounds.origin + offset, bounds.size),
-                gpui::HitboxBehavior::BlockMouse,
-            );
-        }
-        self.animating
-    }
-
-    fn paint(
-        &mut self,
-        _: Option<&gpui::GlobalElementId>,
-        _: Option<&gpui::InspectorElementId>,
-        _: gpui::Bounds<gpui::Pixels>,
-        _: &mut (),
-        animating: &mut bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        self.panel.paint(window, cx);
-        if *animating {
-            window.request_animation_frame();
-        }
-    }
+    column().relative().px(page_radius(cx)).pb_2()
 }
 
 pub(super) fn toolbar_panel_overlay() -> Div {
@@ -131,14 +57,32 @@ pub(super) fn column() -> Div {
     div().flex().flex_col()
 }
 
-fn pane_surface(cx: &App) -> Div {
-    column()
+fn paper(cx: &App) -> Div {
+    div()
+        .absolute()
+        .inset_0()
+        .rounded(page_radius(cx))
         .bg(cx.theme().colors.sunken)
-        .rounded(corner_radius(cx))
-        .overflow_hidden()
+        .shadow(paper_shadows(cx).into())
+}
+
+fn pane_surface(background: Div, content: impl IntoElement, dim: bool, cx: &App) -> Div {
+    column()
+        .relative()
         .flex_1()
         .min_w_0()
         .min_h_0()
+        .child(background)
+        .child(content)
+        .when(dim, |page| {
+            page.child(
+                div().absolute().inset_0().rounded(page_radius(cx)).bg(cx
+                    .theme()
+                    .colors
+                    .sunken
+                    .opacity(0.72)),
+            )
+        })
 }
 
 pub(super) fn row() -> Div {
@@ -199,7 +143,11 @@ impl RenderOnce for Field {
             .rounded(corner_radius(cx))
             .bg(background)
             .text_size(theme.text_size(text_size))
-            .text_color(if disabled { colors.fg_disabled } else { colors.fg })
+            .text_color(if disabled {
+                colors.fg_disabled
+            } else {
+                colors.fg
+            })
             .map(|field| {
                 if input.is_multi_line() {
                     field.items_start().py_1p5()
@@ -207,7 +155,9 @@ impl RenderOnce for Field {
                     field.h(theme.control_height(self.size))
                 }
             })
-            .on_mouse_down(MouseButton::Left, move |_, window, cx| window.focus(&focus, cx))
+            .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                window.focus(&focus, cx)
+            })
             .child(div().min_w_0().flex_1().child(self.state))
             .when(can_clear, |field| {
                 field.child(
@@ -237,9 +187,6 @@ pub(super) fn preview_card(cx: &App) -> Div {
         .w(px(255.))
         .p_3()
         .gap_1()
-        .rounded(corner_radius(cx))
-        .bg(theme.colors.overlay)
-        .shadow_lg()
         .font_family(theme.font_family.clone())
         .text_size(px(13.))
         .text_color(theme.colors.fg)
@@ -323,10 +270,16 @@ impl Render for Workspace {
         let now = cx.background_executor().now();
         if self
             .closing_form
-            .is_some_and(|exit| cx.reduce_motion() || slide_progress(exit.started, now) >= 1.)
+            .is_some_and(|exit| cx.reduce_motion() || progress(exit.started, now) >= 1.)
         {
             self.closing_form = None;
             self.creation_fields = Default::default();
+        }
+        if !cx.reduce_motion()
+            && self.toolbar_popup().is_some()
+            && (self.closing_form.is_some() || progress(self.form_opened_at, now) < 1.)
+        {
+            window.request_animation_frame();
         }
         for slot in 0..if self.split { 2 } else { 1 } {
             self.sync_index_editor(slot, cx);
@@ -334,10 +287,22 @@ impl Render for Workspace {
         }
         let colors = cx.theme().colors.clone();
         let width = f32::from(window.viewport_size().width);
-        let split_width = (width - 36.).max(1.);
+        self.prepare_writing_tools(window, cx);
+        let writing = self.tools.writing;
+        let compact = self.compact_sidebar(width);
+        if !compact {
+            self.sidebar.drawer = false;
+        }
+        let visible = self.sidebar.visible(compact);
+        let docked_width = if visible && !compact {
+            self.appearance.layout.sidebar_width
+        } else {
+            0.
+        };
+        let split_width = (width - docked_width - 36.).max(1.);
         let minimum = 220_f32.min(split_width / 2.);
         let left_width = (split_width * self.split_fraction).clamp(minimum, split_width - minimum);
-        let divider_center = px(left_width + 18.);
+        let divider_center = px(docked_width + left_width + 18.);
         let settings_open = matches!(self.form, Some((_, Form::Settings)));
         column()
             .key_context("Twome")
@@ -351,22 +316,42 @@ impl Render for Workspace {
             .size_full()
             .relative()
             .bg(colors.bg)
-            .font_family(cx.theme().font_family.clone())
-            .text_size(px(13.))
+            .font_family(self.interface_font.clone())
+            .text_size(px(14.))
             .text_color(colors.fg)
-            .child(self.toolbar(cx))
+            .when(!writing, |root| {
+                root.child(self.toolbar(width, visible, cx))
+            })
             .child(if let Some(vault) = &self.vault {
+                let home = self
+                    .visible_panes()
+                    .iter()
+                    .any(|pane| pane.page == Page::Home && pane.picker.is_none());
+                let catalog = if visible || home {
+                    self.catalog(vault, home)
+                } else {
+                    Default::default()
+                };
                 row()
+                    .relative()
                     .items_stretch()
-                    .px_3()
-                    .pb_3()
+                    .px(px(PAGE_INSET))
+                    .pb(px(PAGE_INSET))
+                    .when(writing, |body| body.pt(px(PAGE_INSET)))
                     .flex_1()
                     .min_h_0()
-                    .overflow_hidden()
+                    .when(visible && !compact, |body| {
+                        body.child(self.project_sidebar(vault, &catalog, cx))
+                    })
                     .child(self.pane(
                         0,
                         vault,
-                        if self.split { left_width } else { width - 24. },
+                        &catalog,
+                        if self.split {
+                            left_width
+                        } else {
+                            width - docked_width - 24.
+                        },
                         cx,
                     ))
                     .when(self.split, |body| {
@@ -413,17 +398,123 @@ impl Render for Workspace {
                         .child(self.pane(
                             1,
                             vault,
+                            &catalog,
                             split_width - left_width,
                             cx,
                         ))
                     })
+                    .when(visible && compact, |body| {
+                        body.child(div().absolute().inset_0().occlude().on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|view, _, _, cx| {
+                                view.sidebar.drawer = false;
+                                cx.notify();
+                            }),
+                        ))
+                        .child(
+                            column()
+                                .absolute()
+                                .left(px(PAGE_INSET))
+                                .when(self.split, |panel| panel.max_w(px(left_width - PAGE_INSET)))
+                                .top(px(if writing {
+                                    PAGE_INSET + WRITING_TOOLS_HEIGHT
+                                } else {
+                                    PANE_HEADER_HEIGHT
+                                }))
+                                .bottom(px(PAGE_INSET + DOCUMENT_STATUS_HEIGHT))
+                                .child(Cutout::new(
+                                    "project-drawer",
+                                    PanelOrigin::Left,
+                                    side_panel(cx)
+                                        .debug_selector(|| "project-drawer".into())
+                                        .child(self.project_sidebar(vault, &catalog, cx)),
+                                )),
+                        )
+                    })
                     .into_any_element()
             } else {
-                pane_surface(cx)
-                    .mx_3()
-                    .mb_3()
-                    .child(self.library(cx))
-                    .into_any_element()
+                pane_surface(
+                    paper(cx),
+                    self.library(cx),
+                    self.toolbar_popup().is_some(),
+                    cx,
+                )
+                .mx_3()
+                .mb_3()
+                .into_any_element()
+            })
+            .when(writing, |root| {
+                let vault = self.vault.as_ref().unwrap();
+                // Overlay both rows so revealing navigation cannot move the text or the caret.
+                root.child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .h(px(16.))
+                        .debug_selector(|| "writing-tools-edge".into())
+                        .on_mouse_move(cx.listener(|view, event: &gpui::MouseMoveEvent, _, cx| {
+                            if event.pressed_button.is_none() && !cx.has_active_drag() {
+                                view.set_tools_visible(true, cx);
+                            }
+                        })),
+                )
+                .when(self.tools.opacity > 0., |root| {
+                    root.child(
+                        column()
+                            .id("writing-tools")
+                            .overflow_hidden()
+                            .debug_selector(|| "writing-tools".into())
+                            .absolute()
+                            .top_0()
+                            .left_0()
+                            .right_0()
+                            .occlude()
+                            .bg(colors.bg)
+                            .opacity(self.tools.opacity)
+                            .on_hover(cx.listener(|view, hovered: &bool, _, cx| {
+                                if *hovered {
+                                    view.set_tools_visible(true, cx);
+                                } else {
+                                    view.delay_hiding_tools(
+                                        std::time::Duration::from_millis(350),
+                                        cx,
+                                    );
+                                }
+                            }))
+                            .child(self.toolbar(width, visible, cx))
+                            .child(
+                                row()
+                                    .px(px(PAGE_INSET))
+                                    .gap_3()
+                                    .child(
+                                        div()
+                                            .w(px(if self.split {
+                                                left_width
+                                            } else {
+                                                width - 24.
+                                            }))
+                                            .child(self.pane_header(
+                                                0,
+                                                vault,
+                                                if self.split { left_width } else { width - 24. },
+                                                cx,
+                                            )),
+                                    )
+                                    .when(self.split, |headers| {
+                                        headers.child(div().flex_1().min_w_0().child(
+                                            self.pane_header(
+                                                1,
+                                                vault,
+                                                split_width - left_width,
+                                                cx,
+                                            ),
+                                        ))
+                                    }),
+                            ),
+                    )
+                })
             })
             .children(
                 self.status
@@ -440,8 +531,6 @@ impl Render for Workspace {
                         div()
                             .px_5()
                             .py_2()
-                            .border_t_1()
-                            .border_color(colors.border)
                             .text_color(colors.danger)
                             .text_size(px(12.))
                             .child(error.clone())
@@ -449,51 +538,42 @@ impl Render for Workspace {
             )
             .children(self.hover_preview(window, cx))
             .children(self.link_completion_view(window, cx))
-            .children(
-                self.form
-                    .or_else(|| self.closing_form.map(|exit| (exit.slot, exit.form)))
-                    .filter(|(_, form)| {
-                        !form.inline() && !form.wiki_inline() && !form.shelf_inline()
-                            && *form != Form::RenameDocument
-                    })
-                    .map(|(slot, form)| {
-                        if form == Form::PlaceDocument {
-                            self.pane_chooser(divider_center, cx)
-                        } else {
-                            self.form_view(slot, form, window, cx)
-                        }
-                    }),
-            )
+            .children(self.toolbar_popup().map(|(slot, form)| {
+                if form == Form::PlaceDocument {
+                    self.pane_chooser(divider_center, cx)
+                } else {
+                    self.form_view(slot, form, window, cx)
+                }
+            }))
+            .children(self.settings_picker_view(window, cx))
             .children(self.image_preview_view(cx))
             .children(self.context_menu_view(cx))
     }
 }
 
 impl Workspace {
-    pub(super) fn slide_from_toolbar(&self, panel: impl IntoElement, cx: &App) -> Div {
+    pub(super) fn toolbar_popup(&self) -> Option<(usize, Form)> {
+        self.form
+            .or_else(|| self.closing_form.map(|exit| (exit.slot, exit.form)))
+            .filter(|&(slot, form)| form.is_popup() && !self.is_chapter_form(slot, form))
+    }
+
+    pub(super) fn grow_from_toolbar(&self, panel: impl IntoElement, cx: &App) -> Div {
         let now = cx.background_executor().now();
         let closing = self.form.is_none();
-        let (progress, position) = if closing && let Some(exit) = self.closing_form {
-            let progress = slide_progress(exit.started, now);
-            (progress, exit.from * (1. - slide_easing(progress)))
+        let amount = if cx.reduce_motion() {
+            1.
+        } else if let Some(exit) = self.closing_form {
+            exit.from * (1. - ease(progress(exit.started, now)))
         } else {
-            let progress = if cx.reduce_motion() {
-                1.
-            } else {
-                slide_progress(self.form_opened_at, now)
-            };
-            (progress, slide_easing(progress))
+            ease(progress(self.form_opened_at, now))
         };
-        column()
-            .w_full()
-            .items_center()
-            .overflow_hidden()
-            .child(ToolbarSlide {
-                position,
-                animating: progress < 1.,
-                closing,
-                panel: panel.into_any_element(),
-            })
+        column().w_full().items_center().child(Cutout::tracked(
+            PanelOrigin::Top,
+            amount,
+            closing,
+            panel,
+        ))
     }
 
     fn workspace_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -501,13 +581,31 @@ impl Workspace {
         let modifiers = event.keystroke.modifiers;
         if key == "escape" && !modifiers.modified() && self.context_menu.take().is_some() {
             cx.notify();
+        } else if key == "escape" && !modifiers.modified() && self.settings_picker.is_some() {
+            self.close_settings_picker(window, cx);
         } else if key == "escape" && !modifiers.modified() && self.form.is_some() {
             self.dismiss_popup(window, cx);
+        } else if key == "escape" && !modifiers.modified() && self.sidebar.drawer {
+            self.sidebar.drawer = false;
+            cx.notify();
+        } else if key == "escape" && !modifiers.modified() && self.dismiss_chapter_hover(window, cx)
+        {
+            // A hover may belong to the inactive split pane.
+        } else if key == "escape"
+            && !modifiers.modified()
+            && self.panes[self.active].panel.take().is_some()
+        {
+            cx.notify();
+        } else if key == "escape" && !modifiers.modified() && self.tools.writing && !event.is_held {
+            self.toggle_writing_tools(cx);
         } else if !modifiers.secondary(cx) || modifiers.alt || modifiers.shift || event.is_held {
             return;
         } else {
             let slot = self.active;
             match key {
+                "b" if self.vault.is_some() && self.form.is_none() => {
+                    self.toggle_sidebar(window, cx)
+                }
                 "," => self.show_form(slot, Form::Settings, window, cx),
                 "s" => {
                     self.flush(cx);
@@ -515,6 +613,9 @@ impl Workspace {
                 "o" => self.show_form(slot, Form::Folder, window, cx),
                 "n" if self.vault.is_some() => {
                     self.show_form(slot, Form::new_document(Kind::Text), window, cx)
+                }
+                "j" if self.form.is_none() && self.is_manuscript(slot) => {
+                    self.show_form(slot, Form::Contents, window, cx)
                 }
                 "k" if self.panes[slot].writing_input().is_some() => {
                     self.show_form(slot, Form::InsertLink, window, cx)
@@ -525,102 +626,232 @@ impl Workspace {
         cx.stop_propagation();
     }
 
-    fn toolbar(&self, cx: &Context<Self>) -> Div {
+    fn toolbar(&self, width: f32, visible: bool, cx: &Context<Self>) -> Div {
         let colors = &cx.theme().colors;
-        let slot = self.active;
-        let home = self.panes[slot].page == Page::Home;
+        let compact = width < 870.;
+        let tools = row()
+            .gap_1()
+            .justify_end()
+            .when(self.vault.is_some(), |bar| {
+                bar.child(
+                    button(
+                        "split",
+                        if self.split { "Single pane" } else { "Split" },
+                        IconName::Columns2,
+                        cx,
+                        |view, window, cx| view.toggle_split(window, cx),
+                    )
+                    .size(ControlSize::Md)
+                    .variant(if self.split {
+                        ButtonVariant::Subtle
+                    } else {
+                        ButtonVariant::Ghost
+                    }),
+                )
+                .when(self.split, |bar| {
+                    bar.child(
+                        icon_button(
+                            "swap-panes",
+                            "Swap panes",
+                            IconName::Repeat,
+                            cx,
+                            |view, window, cx| view.swap_panes(window, cx),
+                        )
+                        .size(ControlSize::Lg),
+                    )
+                })
+                .child(
+                    icon_button(
+                        "refresh",
+                        "Refresh vault from disk",
+                        IconName::RotateCw,
+                        cx,
+                        |view, window, cx| view.refresh(window, cx),
+                    )
+                    .size(ControlSize::Lg),
+                )
+            })
+            .child(
+                icon_button(
+                    "settings",
+                    "Settings",
+                    IconName::Settings,
+                    cx,
+                    |view, window, cx| view.show_form(view.active, Form::Settings, window, cx),
+                )
+                .size(ControlSize::Lg),
+            );
         row()
             .h(px(TOOLBAR_HEIGHT))
             .px_4()
-            .gap_2()
+            .gap_3()
             .flex_shrink_0()
             .child(
                 row()
-                    .gap_2()
-                    .child(icon(IconName::BookOpen, colors.accent))
-                    .child(
-                        div()
-                            .text_size(px(17.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("Twome"),
-                    ),
-            )
-            .when_some(self.vault.as_ref(), |bar, vault| {
-                bar.child(div().mx_1().h(px(18.)).w(px(1.)).bg(colors.border))
-                    .child(button(
-                        "library",
-                        "Library",
-                        IconName::Library,
-                        cx,
-                        |view, window, cx| view.close_vault(window, cx),
-                    ))
-                    .child(icon(IconName::ChevronRight, colors.fg_muted))
-                    .child(
-                        button(
-                            "vault-home",
-                            display_name(&vault.root),
-                            IconName::Folder,
-                            cx,
-                            |view, window, cx| view.vault_home_only(window, cx),
+                    .gap_1()
+                    .min_w_0()
+                    .flex_1()
+                    .when(self.vault.is_none(), |bar| {
+                        bar.gap_2()
+                            .child(icon(IconName::BookOpen, colors.accent).size(IconSize::Lg))
+                            .child(
+                                div()
+                                    .text_size(px(18.))
+                                    .font_family(cx.theme().font_family.clone())
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child("Twome"),
+                            )
+                    })
+                    .when_some(self.vault.as_ref(), |bar, vault| {
+                        bar.child(
+                            div().debug_selector(|| "toggle-sidebar".into()).child(
+                                icon_button(
+                                    "toggle-sidebar",
+                                    if visible {
+                                        "Hide sidebar (Ctrl+B)"
+                                    } else {
+                                        "Show sidebar (Ctrl+B)"
+                                    },
+                                    IconName::PanelLeft,
+                                    cx,
+                                    |view, window, cx| view.toggle_sidebar(window, cx),
+                                )
+                                .size(ControlSize::Lg),
+                            ),
                         )
-                        .variant(if home {
-                            ButtonVariant::Subtle
-                        } else {
-                            ButtonVariant::Ghost
-                        }),
-                    )
-            })
-            .child(div().flex_1())
+                        .child(
+                            button(
+                                "library",
+                                "Library",
+                                IconName::Library,
+                                cx,
+                                |view, window, cx| view.close_vault(window, cx),
+                            )
+                            .size(ControlSize::Md),
+                        )
+                        .child(icon(IconName::ChevronRight, colors.fg_muted))
+                        .child(
+                            div()
+                                .id("vault-home")
+                                .role(gpui::Role::Button)
+                                .tab_index(0)
+                                .min_w_0()
+                                .truncate()
+                                .cursor_pointer()
+                                .px_1()
+                                .py_1()
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .hover(|style| style.text_color(colors.accent))
+                                .focus_visible(|style| style.text_color(colors.accent))
+                                .child(display_name(&vault.root))
+                                .on_click(cx.listener(|view, _, window, cx| {
+                                    view.vault_home_only(window, cx)
+                                })),
+                        )
+                    }),
+            )
             .child(
-                div()
+                row()
                     .id("command-panel-toggle")
                     .debug_selector(|| "command-panel-toggle".into())
-                    .child(
-                        IconButton::new("open-command-panel", IconName::Search)
-                            .size(ControlSize::Sm)
-                            .tooltip("Command panel (Ctrl+Space)")
-                            .on_click(cx.listener(|view, _, window, cx| {
-                                view.toggle_command_panel(window, cx);
-                            })),
+                    .role(gpui::Role::Button)
+                    .tab_index(0)
+                    .aria_label("Search files and commands (Ctrl+Space)")
+                    .cursor_pointer()
+                    .rounded(corner_radius(cx))
+                    .gap_2()
+                    .px_2()
+                    .h(px(32.))
+                    .text_size(px(13.))
+                    .text_color(colors.fg_muted)
+                    .when(!compact, |search| {
+                        search.w(px((width * 0.31).min(410.))).bg(colors.surface)
+                    })
+                    .hover(|style| style.bg(colors.hover).text_color(colors.fg))
+                    .focus_visible(|style| style.bg(colors.active))
+                    .child(icon(IconName::Search, colors.fg_muted).size(IconSize::Md))
+                    .when(!compact, |search| {
+                        search
+                            .child(div().flex_1().min_w_0().truncate().child(
+                                if self.vault.is_some() {
+                                    "Search files and commands"
+                                } else {
+                                    "Search commands"
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .px_1()
+                                    .rounded(px(4.))
+                                    .bg(colors.bg)
+                                    .child("Ctrl Space"),
+                            )
+                    })
+                    .on_click(
+                        cx.listener(|view, _, window, cx| view.toggle_command_panel(window, cx)),
                     ),
             )
-            .when(self.vault.is_some(), |bar| {
-                bar.child(
-                    IconButton::new("refresh", IconName::RotateCw)
-                        .size(ControlSize::Sm)
-                        .tooltip("Refresh vault from disk")
-                        .on_click(cx.listener(|view, _, window, cx| view.refresh(window, cx))),
-                )
-                .child(icon_button(
-                    "split",
-                    if self.split { "Single pane" } else { "Split" },
-                    IconName::Columns2,
-                    cx,
-                    |view, window, cx| view.toggle_split(window, cx),
-                ))
-                .when(self.split, |bar| {
-                    bar.child(icon_button(
-                        "swap-panes",
-                        "Swap panes",
-                        IconName::Repeat,
-                        cx,
-                        |view, window, cx| view.swap_panes(window, cx),
-                    ))
-                })
+            .child(if compact {
+                tools
+            } else {
+                tools.flex_1().min_w_0()
             })
-            .child(
-                IconButton::new("settings", IconName::Settings)
-                    .size(ControlSize::Sm)
-                    .tooltip("Settings")
-                    .on_click(cx.listener(move |view, _, window, cx| {
-                        view.show_form(slot, Form::Settings, window, cx)
-                    })),
-            )
     }
 
-    fn pane(&self, slot: usize, vault: &Vault, pane_width: f32, cx: &Context<Self>) -> AnyElement {
+    fn pane(
+        &self,
+        slot: usize,
+        vault: &Vault,
+        catalog: &super::home::Catalog,
+        pane_width: f32,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let pane = &self.panes[slot];
-        pane_surface(cx)
+        let wiki = self.wiki_context(slot);
+        let content = match &pane.page {
+            Page::Home => column()
+                .min_h_0()
+                .flex_1()
+                .child(self.pane_header(slot, vault, pane_width, cx))
+                .child(if let Some(picker) = &pane.picker {
+                    self.split_picker(slot, picker, vault, cx)
+                        .into_any_element()
+                } else {
+                    self.vault_home(slot, vault, catalog, pane_width, cx)
+                })
+                .into_any_element(),
+            Page::Wiki(folder) => self.wiki(slot, folder, None, vault, pane_width, cx),
+            Page::Document(path) => {
+                if let Some((folder, _)) = &wiki {
+                    self.wiki(slot, folder, Some(path), vault, pane_width, cx)
+                } else {
+                    column()
+                        .min_h_0()
+                        .flex_1()
+                        .when(!self.tools.writing, |column| {
+                            column.child(self.pane_header(slot, vault, pane_width, cx))
+                        })
+                        .child(self.document(slot, path, vault, pane_width, cx))
+                        .into_any_element()
+                }
+            }
+        };
+        let drawer_overlaps = self.sidebar.drawer && slot == 0 && !self.tools.writing;
+        let dim = self.toolbar_popup().is_some() || drawer_overlaps;
+        // The wiki rail sits outside the paper. Keep its resize handle on the
+        // actual sheet edge, including when a split puts it on the right.
+        let background = paper(cx).when(wiki.is_some() && !dim, |sheet| {
+            let width = self.wiki_rail_width(slot, pane_width);
+            if width == 0. {
+                sheet
+            } else if self.split && slot == 1 {
+                sheet.right(px(width)).mr(-corner_radius(cx))
+            } else {
+                sheet.left(px(width)).ml(-corner_radius(cx))
+            }
+        });
+        pane_surface(background, content, dim, cx)
             .id(("pane", slot))
             .debug_selector(move || format!("pane-frame-{slot}"))
             .when(self.split && slot == 0, |pane| {
@@ -653,39 +884,34 @@ impl Workspace {
                     }
                 }),
             )
-            .child(match &pane.page {
-                Page::Home => column()
-                    .min_h_0()
-                    .flex_1()
-                    .child(self.pane_header(slot, vault, cx))
-                    .child(self.vault_home(slot, vault, pane_width, cx))
-                    .into_any_element(),
-                Page::Wiki(folder) => self.wiki(slot, folder, None, vault, pane_width, cx),
-                Page::Document(path) => {
-                    if let Some((folder, _)) = self.wiki_context(slot) {
-                        self.wiki(slot, folder, Some(path), vault, pane_width, cx)
-                    } else {
-                        column()
-                            .min_h_0()
-                            .flex_1()
-                            .child(self.pane_header(slot, vault, cx))
-                            .child(self.document(slot, path, vault, cx))
-                            .into_any_element()
-                    }
-                }
-            })
             .into_any_element()
     }
 
-    pub(super) fn pane_header(&self, slot: usize, vault: &Vault, cx: &Context<Self>) -> Div {
+    pub(super) fn pane_header(
+        &self,
+        slot: usize,
+        vault: &Vault,
+        pane_width: f32,
+        cx: &Context<Self>,
+    ) -> Div {
         let pane = &self.panes[slot];
-        row()
-            .h(px(36.))
+        let header = row()
+            .h(px(PANE_HEADER_HEIGHT))
             .px_2()
             .gap_2()
             .flex_shrink_0()
+            .when(self.tools.writing, |header| {
+                // The toolbar clips this to its lower edge, where the sheet continues.
+                header
+                    .relative()
+                    .child(paper(cx).bottom(-page_radius(cx) * 2.))
+            });
+        if self.tools.writing && self.toolbar_popup().is_some() {
+            return header;
+        }
+        header
             .child(
-                row().flex_1().min_w_0().children(
+                row().flex_shrink_0().children(
                     [
                         (false, IconName::ArrowLeft, "Back", &pane.history),
                         (true, IconName::ArrowRight, "Forward", &pane.forward),
@@ -699,18 +925,31 @@ impl Workspace {
                             cx,
                             move |view, window, cx| view.travel(slot, forward, window, cx),
                         )
+                        .size(if pane_width < 450. {
+                            ControlSize::Sm
+                        } else {
+                            ControlSize::Lg
+                        })
                         .disabled(pages.is_empty())
                     }),
                 ),
             )
-            .child(self.pane_title(slot, vault, cx))
             .child(
                 row()
                     .flex_1()
                     .min_w_0()
+                    .when(self.split && self.active == slot, |title| {
+                        title.text_color(cx.theme().colors.accent)
+                    })
+                    .child(self.pane_title(slot, vault, cx)),
+            )
+            .child(
+                row()
+                    .gap_1()
+                    .flex_shrink_0()
                     .justify_end()
                     .when(pane.document().is_some(), |bar| {
-                        bar.children(self.document_controls(slot, vault, cx))
+                        bar.children(self.document_controls(slot, vault, pane_width, cx))
                     })
                     .when(self.split, |bar| {
                         bar.child(
@@ -728,7 +967,8 @@ impl Workspace {
     fn pane_title(&self, slot: usize, vault: &Vault, cx: &Context<Self>) -> Div {
         if let Some(path) = self.panes[slot].document() {
             return div()
-                .max_w(gpui::relative(0.56))
+                .min_w_0()
+                .max_w_full()
                 .child(self.editable_document_title(
                     slot,
                     path,
@@ -738,13 +978,14 @@ impl Workspace {
                 ));
         }
         let label = match &self.panes[slot].page {
-            Page::Home if self.split && slot == 1 => "Open beside".to_owned(),
-            Page::Home => return div(),
+            Page::Home if self.panes[slot].picker.is_some() => "Open beside".to_owned(),
+            Page::Home => "Overview".to_owned(),
             Page::Wiki(folder) => display_name(folder),
             Page::Document(path) => vault.entries[path].title.clone(),
         };
         div()
-            .max_w(gpui::relative(0.56))
+            .min_w_0()
+            .max_w_full()
             .truncate()
             .text_center()
             .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -877,7 +1118,6 @@ impl Workspace {
             .max_w((viewport.width - px(12.)).max(px(1.)))
             .cursor_pointer()
             .occlude()
-            .hover(|style| style.bg(colors.surface))
             .on_hover(cx.listener(move |view, inside: &bool, _, cx| {
                 if let Some(hover) = &mut view.panes[slot].link_hover {
                     hover.on_card = *inside;
@@ -915,13 +1155,17 @@ impl Workspace {
                         .debug_selector(|| "wiki-preview-excerpt".into())
                         .max_h((viewport.height - px(64.)).max(px(1.)))
                         .overflow_y_scroll()
-                        .child(preview_excerpt(("wiki-preview-markdown", slot), excerpt, cx)),
+                        .child(preview_excerpt(
+                            ("wiki-preview-markdown", slot),
+                            excerpt,
+                            cx,
+                        )),
                 )
             });
         Some(
             anchored()
                 .position(location + point(px(4.), px(5.)))
-                .child(card)
+                .child(Cutout::floating("link-preview-cutout", card))
                 .into_any_element(),
         )
     }
@@ -943,8 +1187,12 @@ impl Workspace {
                     from_files: true, ..
                 },
             )) => self.show_form(slot, Form::Files, window, cx),
-            Some((slot, Form::RelinkChapter(_) | Form::AssignOutlineRow(_))) => {
-                self.show_form(slot, Form::Contents, window, cx)
+            Some((slot, form))
+                if self.is_chapter_form(slot, form)
+                    && form != Form::Contents
+                    && self.panes[slot].manuscript_panel.return_to_list =>
+            {
+                self.back_to_chapters(slot, window, cx)
             }
             _ => self.close_form(window, cx),
         }
@@ -965,7 +1213,7 @@ impl Workspace {
                     .left(divider_center - width / 2.)
                     .w(width)
                     .child(
-                        self.slide_from_toolbar(
+                        self.grow_from_toolbar(
                             toolbar_panel(cx)
                                 .id("pane-chooser")
                                 .role(gpui::Role::Dialog)
@@ -1013,7 +1261,6 @@ impl Workspace {
         }
         let colors = &cx.theme().colors;
         let creation = form.creation();
-        let docked = form.toolbar_docked();
         let title = match form {
             Form::Folder => "Open a vault".to_owned(),
             Form::NewVault => "Create a vault".to_owned(),
@@ -1058,16 +1305,15 @@ impl Workspace {
         let body = column().px_5().py_4().gap_3();
         let body = match form {
             Form::Settings => body.child(self.settings_view(
-                (f32::from(window.viewport_size().height) - 130.).max(120.),
+                (f32::from(window.viewport_size().height) - 176.).max(120.),
                 cx,
             )),
-            Form::Contents => body.child(self.chapter_contents(slot, cx)),
+            Form::Contents | Form::AssignOutlineRow(_) => unreachable!("shown in the chapter navigator"),
             Form::Files => body.child(self.file_browser(
                 slot,
                 (f32::from(window.viewport_size().height) - 245.).clamp(100., 360.),
                 cx,
             )),
-            Form::AssignOutlineRow(chapter) => body.child(self.outline_row_choices(slot, chapter, cx)),
             Form::MoveFiles => body.child(Field::new(&self.form_input)).child(self.folder_choices(cx)),
             Form::DailyGoal => body.child(Field::new(&self.form_input)).child(
                 div().text_color(colors.fg_muted).child(
@@ -1117,324 +1363,139 @@ impl Workspace {
             .flex()
             .justify_center()
             .px_5()
-            .when_else(
-                docked,
-                |layer| {
-                    layer
-                        .items_start()
-                        .pt(px(TOOLBAR_HEIGHT))
-                        .when(self.form.is_some(), |layer| {
-                            layer.child(toolbar_panel_overlay().on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|view, _, window, cx| {
-                                    window.prevent_default();
-                                    cx.stop_propagation();
-                                    view.dismiss_popup(window, cx);
-                                }),
-                            ))
-                        })
-                },
-                |layer| {
-                    layer
-                        .items_center()
-                        .bg(gpui::black().opacity(0.55))
-                        .occlude()
-                },
-            )
+            .items_start()
+            .pt(px(TOOLBAR_HEIGHT))
+            .when(self.form.is_some(), |layer| {
+                layer.child(toolbar_panel_overlay().on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|view, _, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        view.dismiss_popup(window, cx);
+                    }),
+                ))
+            })
             .child({
-                let panel = if docked {
-                    toolbar_panel(cx).occlude()
-                } else {
-                    column()
-                        .bg(colors.overlay)
-                        .rounded(corner_radius(cx))
-                        .shadow_lg()
-                }
-                .w_full()
-                .when(form == Form::Files, |panel| {
-                    panel.debug_selector(|| "vault-files-panel".into())
-                })
-                .max_w(px(match form {
-                    Form::Settings => 530.,
-                    Form::Files => 690.,
-                    _ if picker => 550.,
-                    _ => 460.,
-                }))
-                .child(
-                    row()
-                        .px_5()
-                        .py_3()
-                        .justify_between()
-                        .when(!docked, |header| {
-                            header.border_b_1().border_color(colors.border)
-                        })
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .child(title),
-                        )
-                        .child(
-                            row()
-                                .gap_2()
-                                .when(settings, |actions| {
-                                    actions.child(button(
-                                        "config-file",
-                                        "Show config",
-                                        IconName::FolderOpen,
-                                        cx,
-                                        |view, _, cx| {
-                                            cx.reveal_path(&view.config_dir.join("config.toml"))
-                                        },
-                                    ))
-                                })
-                                .child(
-                                    IconButton::new("close-popup", IconName::X)
-                                        .size(ControlSize::Sm)
-                                        .tooltip("Close")
-                                        .on_click(cx.listener(|view, _, window, cx| {
-                                            view.dismiss_popup(window, cx)
-                                        })),
-                                ),
-                        ),
-                )
-                .child(
-                    body.children(
-                        self.form_error
-                            .as_ref()
-                            .map(|message| div().text_color(colors.danger).child(message.clone())),
-                    ),
-                )
-                .when(
-                    !settings && !picker && !choice && !matches!(form, Form::Contents | Form::DailyGoal),
-                    |popup| {
-                        popup.child(
-                            row()
-                                .justify_end()
-                                .gap_2()
-                                .px_5()
-                                .py_3()
-                                .when(!creation, |footer| {
-                                    footer.border_t_1().border_color(colors.border)
-                                })
-                                .when(form == Form::Folder, |actions| {
-                                    actions.child(icon_button(
-                                        "browse-popup",
-                                        "Browse",
-                                        IconName::FolderOpen,
-                                        cx,
-                                        |view, window, cx| view.browse(window, cx),
-                                    ))
-                                })
-                                .when(!creation, |footer| {
-                                    footer.child(
-                                        Button::new("cancel-popup", "Cancel")
+                let panel = toolbar_panel(cx)
+                    .occlude()
+                    .debug_selector(|| "toolbar-form".into())
+                    .w_full()
+                    .when(form == Form::Files, |panel| {
+                        panel.debug_selector(|| "vault-files-panel".into())
+                    })
+                    .max_w(px(match form {
+                        Form::Settings => 530.,
+                        Form::Files => 690.,
+                        _ if picker => 550.,
+                        _ => 460.,
+                    }))
+                    .child(
+                        row()
+                            .px_5()
+                            .py_3()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(16.))
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .child(title),
+                            )
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .when(settings, |actions| {
+                                        actions.child(button(
+                                            "config-file",
+                                            "Show config",
+                                            IconName::FolderOpen,
+                                            cx,
+                                            |view, _, cx| {
+                                                cx.reveal_path(&view.config_dir.join("config.toml"))
+                                            },
+                                        ))
+                                    })
+                                    .child(
+                                        IconButton::new("close-popup", IconName::X)
                                             .size(ControlSize::Sm)
+                                            .tooltip("Close")
                                             .on_click(cx.listener(|view, _, window, cx| {
                                                 view.dismiss_popup(window, cx)
                                             })),
-                                    )
-                                })
-                                .child(
-                                    Button::new(
-                                        "submit-popup",
-                                        match form {
-                                            Form::Folder => "Open",
-                                            Form::ConvertExport => "Convert",
-                                            Form::ImageAlt => "Save",
-                                            Form::MoveFiles => "Move",
-                                            Form::DuplicateManuscript => "Duplicate",
-                                            Form::OutlineDelete(_) => "Remove",
-                                            Form::DeleteVaultItem { folder: true, .. } => {
-                                                "Delete folder"
-                                            }
-                                            Form::DeleteVaultItem { .. } => "Delete file",
-                                            _ => "Create",
-                                        },
-                                    )
-                                    .variant(if matches!(form, Form::DeleteVaultItem { .. }) {
-                                        ButtonVariant::Danger
-                                    } else {
-                                        ButtonVariant::Primary
+                                    ),
+                            ),
+                    )
+                    .child(
+                        body.children(
+                            self.form_error.as_ref().map(|message| {
+                                div().text_color(colors.danger).child(message.clone())
+                            }),
+                        ),
+                    )
+                    .when(
+                        !settings
+                            && !picker
+                            && !choice
+                            && !matches!(form, Form::Contents | Form::DailyGoal),
+                        |popup| {
+                            popup.child(
+                                row()
+                                    .justify_end()
+                                    .gap_2()
+                                    .px_5()
+                                    .py_3()
+                                    .when(form == Form::Folder, |actions| {
+                                        actions.child(icon_button(
+                                            "browse-popup",
+                                            "Browse",
+                                            IconName::FolderOpen,
+                                            cx,
+                                            |view, window, cx| view.browse(window, cx),
+                                        ))
                                     })
-                                    .size(ControlSize::Sm)
-                                    .on_click(cx.listener(
-                                        |view, _, window, cx| view.submit_form(window, cx),
-                                    )),
-                                ),
-                        )
-                    },
-                );
-                if docked {
-                    self.slide_from_toolbar(panel, cx)
-                } else {
-                    panel
-                }
+                                    .when(!creation, |footer| {
+                                        footer.child(
+                                            Button::new("cancel-popup", "Cancel")
+                                                .size(ControlSize::Sm)
+                                                .on_click(cx.listener(|view, _, window, cx| {
+                                                    view.dismiss_popup(window, cx)
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        Button::new(
+                                            "submit-popup",
+                                            match form {
+                                                Form::Folder => "Open",
+                                                Form::ConvertExport => "Convert",
+                                                Form::ImageAlt => "Save",
+                                                Form::MoveFiles => "Move",
+                                                Form::DuplicateManuscript => "Duplicate",
+                                                Form::OutlineDelete(_) => "Remove",
+                                                Form::DeleteVaultItem { folder: true, .. } => {
+                                                    "Delete folder"
+                                                }
+                                                Form::DeleteVaultItem { .. } => "Delete file",
+                                                _ => "Create",
+                                            },
+                                        )
+                                        .variant(if matches!(form, Form::DeleteVaultItem { .. }) {
+                                            ButtonVariant::Danger
+                                        } else {
+                                            ButtonVariant::Primary
+                                        })
+                                        .size(ControlSize::Sm)
+                                        .on_click(
+                                            cx.listener(|view, _, window, cx| {
+                                                view.submit_form(window, cx)
+                                            }),
+                                        ),
+                                    ),
+                            )
+                        },
+                    );
+                self.grow_from_toolbar(panel, cx)
             })
             .into_any_element()
-    }
-
-    fn chapter_contents(&self, slot: usize, cx: &Context<Self>) -> impl IntoElement {
-        let vault = self.vault.as_ref().unwrap();
-        let book = self.panes[slot].document().unwrap();
-        let chapters = vault.chapters(book);
-        let editable = !vault.is_export(book);
-        let has_outline = editable && vault.outline(book).is_some();
-        let count = chapters.len();
-        let colors = &cx.theme().colors;
-        column()
-            .id("chapter-contents-list")
-            .max_h(px(360.))
-            .overflow_y_scroll()
-            .when(chapters.is_empty(), |body| {
-                body.child(div().text_color(colors.fg_muted).child("No chapters yet."))
-            })
-            .children(chapters.into_iter().enumerate().map(|(index, chapter)| {
-                let label = format!("{}. {}", index + 1, chapter.title);
-                let item = match chapter.path {
-                    Some(path) => {
-                        let text = self.panes[slot]
-                            .editors
-                            .get(&path)
-                            .or_else(|| self.other_editor(slot, &path))
-                            .map_or(vault.entries[&path].text.as_str(), |editor| {
-                                editor.input.read(cx).text()
-                            });
-                        let words = crate::vault::word_count(text);
-                        self.pick_row(
-                            format!("contents-item-{index}"),
-                            label,
-                            IconName::FileText,
-                            Some(format!(
-                                "{words} {}",
-                                if words == 1 { "word" } else { "words" }
-                            )),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.close_form(window, cx);
-                            view.start_editor(slot, path.clone(), None, window, cx);
-                        }))
-                        .into_any_element()
-                    }
-                    None => self
-                        .pick_row(
-                            format!("contents-missing-{index}"),
-                            label,
-                            IconName::Link,
-                            Some("Missing file · Replace link".to_owned()),
-                            cx,
-                        )
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            view.show_form(slot, Form::RelinkChapter(index), window, cx);
-                        }))
-                        .into_any_element(),
-                };
-                row()
-                    .gap_1()
-                    .child(div().min_w_0().flex_1().child(item))
-                    .when(has_outline, |row| {
-                        row.child(
-                            IconButton::new(("assign-outline-row", index), IconName::Link)
-                                .size(ControlSize::Sm)
-                                .tooltip("Assign outline row")
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.show_form(slot, Form::AssignOutlineRow(index), window, cx);
-                                })),
-                        )
-                    })
-                    .when(editable && count > 1, |row| {
-                        row.child(
-                            IconButton::new(("chapter-up", index), IconName::ArrowUp)
-                                .size(ControlSize::Sm)
-                                .tooltip("Move chapter up")
-                                .disabled(index == 0)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.reorder_chapter(
-                                        slot,
-                                        index,
-                                        index.saturating_sub(1),
-                                        window,
-                                        cx,
-                                    );
-                                })),
-                        )
-                        .child(
-                            IconButton::new(("chapter-down", index), IconName::ArrowDown)
-                                .size(ControlSize::Sm)
-                                .tooltip("Move chapter down")
-                                .disabled(index + 1 == count)
-                                .on_click(cx.listener(move |view, _, window, cx| {
-                                    view.reorder_chapter(slot, index, index + 1, window, cx);
-                                })),
-                        )
-                    })
-            }))
-    }
-
-    fn outline_row_choices(
-        &self,
-        slot: usize,
-        chapter: usize,
-        cx: &Context<Self>,
-    ) -> impl IntoElement {
-        let vault = self.vault.as_ref().unwrap();
-        let rows = self.panes[slot]
-            .document()
-            .and_then(|book| vault.outline(book))
-            .map(|path| {
-                let outline = crate::outline::Outline::read(vault, &path);
-                let source = &vault.entries[&path].text;
-                outline
-                    .numbering()
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, number)| {
-                        let mut title = outline.title(index, source);
-                        if title.is_empty()
-                            && let Some(path) = outline.rows[index].chapters.first()
-                        {
-                            title = vault.entries[path].title.clone();
-                        }
-                        (Some(index), format!("{number}. {title}"))
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default();
-        column()
-            .id("assign-outline-rows")
-            .max_h(px(320.))
-            .overflow_y_scroll()
-            .children(
-                std::iter::once((None, "Clear outline row".to_owned()))
-                    .chain(rows)
-                    .map(|(index, title)| {
-                        self.pick_row(
-                            format!("assign-row/{index:?}"),
-                            title,
-                            IconName::List,
-                            None,
-                            cx,
-                        )
-                        .on_click(cx.listener(
-                            move |view, _, window, cx| {
-                                if !view.flush(cx) {
-                                    return;
-                                }
-                                let book = view.panes[slot].document().unwrap().to_owned();
-                                match view
-                                    .vault
-                                    .as_mut()
-                                    .unwrap()
-                                    .assign_outline_row(&book, chapter, index)
-                                {
-                                    Ok(()) => view.show_form(slot, Form::Contents, window, cx),
-                                    Err(error) => view.set_status(error, cx),
-                                }
-                            },
-                        ))
-                    }),
-            )
     }
 
     fn picker_results(&self, slot: usize, form: Form, cx: &Context<Self>) -> impl IntoElement {
@@ -1520,25 +1581,7 @@ impl Workspace {
                                 div().w(px(224.)).min_w_0().child(
                                     column()
                                         .gap_2()
-                                        .child(
-                                            Combobox::new(
-                                                "writing-font",
-                                                &self.form_input,
-                                                self.font_choices.iter().cloned(),
-                                            )
-                                            .selected(
-                                                self.appearance.typography.writing_font.clone(),
-                                            )
-                                            .on_change(cx.listener(
-                                                |view, font: &SharedString, _, cx| {
-                                                    view.save_preference(
-                                                        Preference::Font,
-                                                        font,
-                                                        cx,
-                                                    );
-                                                },
-                                            )),
-                                        )
+                                        .child(self.settings_trigger(Preference::Font, cx))
                                         .child(
                                             div()
                                                 .font_family(
@@ -1646,7 +1689,6 @@ impl Workspace {
     }
     fn palette_setting(&self, preference: Preference, cx: &Context<Self>) -> Div {
         let color = self.appearance.palette_color(preference);
-        let workspace = cx.weak_entity();
         row()
             .justify_between()
             .debug_selector(move || format!("settings-color-{}", preference.label()))
@@ -1659,49 +1701,11 @@ impl Workspace {
                             .text_color(cx.theme().colors.fg_muted)
                             .child(hex(color.to_rgb())),
                     )
-                    .child(Popover::with_opener(
-                        ("palette-setting", preference as usize),
-                        move |toggle| {
-                            div()
-                                .debug_selector(move || {
-                                    format!("settings-swatch-{}", preference.label())
-                                })
-                                .child(
-                                    ColorSwatch::new("swatch", color)
-                                        .tooltip(format!(
-                                            "Pick {}",
-                                            preference.label().to_lowercase()
-                                        ))
-                                        .on_click(move |window, cx| toggle(window, cx)),
-                                )
-                        },
-                        move |_, _, cx| {
-                            column()
-                                .debug_selector(|| "settings-color-popover".into())
-                                .w(px(260.))
-                                .gap_3()
-                                .child(small_label(preference.label(), cx.theme().colors.fg))
-                                .child(ColorPicker::new("picker", color).opaque().on_change(
-                                    move |color, _, cx| {
-                                        let value = hex(color.to_rgb());
-                                        let _ = workspace.update(cx, |view, cx| {
-                                            if value
-                                                != hex(view
-                                                    .appearance
-                                                    .palette_color(preference)
-                                                    .to_rgb())
-                                            {
-                                                view.save_preference(preference, &value, cx);
-                                            }
-                                        });
-                                    },
-                                ))
-                        },
-                    )),
+                    .child(self.settings_trigger(preference, cx)),
             )
     }
 
-    fn save_preference(
+    pub(super) fn save_preference(
         &mut self,
         preference: Preference,
         value: &str,

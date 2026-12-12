@@ -549,16 +549,17 @@ impl Vault {
         } else {
             written_links(&text)
         };
+        let draft_words = if kind == Kind::Text {
+            word_count(&path, &title, &text)
+        } else {
+            0
+        };
         self.entries.insert(
             path,
             Entry {
                 title,
                 kind,
-                draft_words: if kind == Kind::Text {
-                    word_count(&text)
-                } else {
-                    0
-                },
+                draft_words,
                 text,
                 links,
             },
@@ -2325,8 +2326,28 @@ pub fn text_title_end(text: &str) -> usize {
     )
 }
 
-pub fn word_count(text: &str) -> usize {
-    text[text_title_end(text)..].split_whitespace().count()
+pub(crate) fn body_without_title<'a>(text: &'a str, titles: &[&str]) -> &'a str {
+    let text = &text[text_title_end(text)..];
+    if let Some((heading, body)) = text.split_once('\n')
+        && heading
+            .trim_end()
+            .strip_prefix("# ")
+            .is_some_and(|heading| {
+                titles
+                    .iter()
+                    .any(|title| heading.eq_ignore_ascii_case(title))
+            })
+    {
+        return body.trim_start_matches(['\n', '\r']);
+    }
+    text
+}
+
+pub fn word_count(path: &Path, title: &str, text: &str) -> usize {
+    let source = templates::without_binding(text);
+    body_without_title(source, &[title, &file_title(path)])
+        .split_whitespace()
+        .count()
 }
 
 fn full_wikilink(from: &Path, to: &Path, title: &str) -> String {

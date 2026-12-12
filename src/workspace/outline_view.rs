@@ -1,25 +1,23 @@
 use std::path::{Path, PathBuf};
 
 use ely_core::{
-    buttons::IconButton,
     primitives::IconName,
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    AppContext, Context, Div, IntoElement, ParentElement, Render, Styled, Window, div, prelude::*,
-    px,
+    AppContext, ClickEvent, Context, Div, IntoElement, ParentElement, Render, Styled, Window, div,
+    prelude::*, px,
 };
 
 use crate::config::corner_radius;
 
 use super::{
-    Form, Workspace, context_menu::Action,
-    view::{button, column, icon, icon_button, row, small_label},
+    Form, Workspace,
+    context_menu::Action,
+    tooltip::{IconButton, Tooltip},
+    view::{button, column, icon, row, small_label},
 };
-use crate::{
-    outline::Outline,
-    vault::{Vault, word_count},
-};
+use crate::{outline::Outline, vault::Vault};
 
 struct OutlineDrag {
     slot: usize,
@@ -33,15 +31,59 @@ pub(super) struct DragLabel(pub(super) String);
 impl Render for DragLabel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = &cx.theme().colors;
-        div()
-            .font_family(cx.theme().font_family.clone())
-            .px_3()
-            .py_2()
-            .rounded(corner_radius(cx))
-            .bg(colors.overlay)
-            .text_color(colors.fg)
-            .child(self.0.clone())
+        super::edge_surface::Cutout::floating(
+            "drag-label",
+            div()
+                .font_family(cx.theme().font_family.clone())
+                .px_3()
+                .py_2()
+                .text_color(colors.fg)
+                .child(self.0.clone()),
+        )
     }
+}
+
+fn section_actions(slot: usize, index: usize) -> Vec<Action> {
+    [
+        (
+            "Rename section",
+            IconName::PenLine,
+            Form::OutlineTitle(index),
+        ),
+        (
+            "Add subsection",
+            IconName::Plus,
+            Form::OutlineAdd(Some(index)),
+        ),
+        ("Edit note", IconName::StickyNote, Form::OutlineNote(index)),
+        (
+            "New chapter for this section",
+            IconName::FilePlus,
+            Form::NewOutlineChapter(index),
+        ),
+        (
+            "Attach existing chapter",
+            IconName::Link,
+            Form::Attach(Some(index)),
+        ),
+        (
+            "Remove section",
+            IconName::Trash2,
+            Form::OutlineDelete(index),
+        ),
+    ]
+    .into_iter()
+    .map(|(label, glyph, form)| {
+        let action = Action::new(label, glyph, move |view, window, cx| {
+            view.show_form(slot, form, window, cx)
+        });
+        if matches!(form, Form::OutlineDelete(_)) {
+            action.danger()
+        } else {
+            action
+        }
+    })
+    .collect()
 }
 
 impl Workspace {
@@ -50,8 +92,17 @@ impl Workspace {
         slot: usize,
         path: &Path,
         vault: &Vault,
+        width: f32,
         cx: &Context<Self>,
     ) -> Div {
+        let compact = width < 430.;
+        let indent = |depth: usize| {
+            if compact {
+                10. * depth.min(3) as f32
+            } else {
+                18. * depth.min(12) as f32
+            }
+        };
         let colors = &cx.theme().colors;
         let writing = &self.appearance.typography;
         let outline = Outline::read(vault, path);
@@ -80,7 +131,7 @@ impl Workspace {
                         !hidden[*index] && (branch.start..branch.end).contains(&row.start)
                     })
                     .map(|(index, _)| index);
-                after.map(|after| (after, px(18. * depth.min(12) as f32 + 26.)))
+                after.map(|after| (after, px(indent(depth) + 26.)))
             }
             _ => None,
         };
@@ -98,8 +149,6 @@ impl Workspace {
             let editing_title = form == Some(Form::OutlineTitle(index));
             let editing_note = form == Some(Form::OutlineNote(index));
             let number = numbering[index].clone();
-            // Mount the toolbar during render so hover cannot change its display during paint.
-            let show_actions = pane.outline_hover == Some(index);
             let title = outline.title(index, source);
             let title = if title.is_empty() {
                 item.chapters
@@ -114,7 +163,7 @@ impl Workspace {
             } else {
                 title
             };
-            let inset = px(18. * item.depth.min(12) as f32);
+            let inset = px(indent(item.depth));
             let drag = OutlineDrag {
                 slot,
                 path: path.to_owned(),
@@ -124,6 +173,45 @@ impl Workspace {
             let label = gpui::StyledText::new(label);
             let label_layout = label.layout().clone();
             let drop_path = path.to_owned();
+            let links = (!item.chapters.is_empty()).then(|| {
+                row()
+                    .gap_1()
+                    .flex_wrap()
+                    .children(item.chapters.iter().enumerate().map(|(link, path)| {
+                        let target = path.clone();
+                        let chapter = &vault.entries[path];
+                        let hint = format!("Open {}", chapter.title);
+                        div()
+                            .id(("chapter-word-count", link))
+                            .debug_selector(move || format!("outline-chapter-{index}-{link}"))
+                            .role(gpui::Role::Button)
+                            .tab_index(0)
+                            .aria_label(hint.clone())
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(icon(IconName::BookOpen, colors.accent))
+                            .flex_shrink_0()
+                            .px_2()
+                            .py_1()
+                            .rounded(corner_radius(cx))
+                            .bg(colors.surface)
+                            .text_color(colors.fg_muted)
+                            .text_size(px(12.))
+                            .cursor_pointer()
+                            .hover(|style| style.text_color(colors.accent))
+                            .child(format!("{} words", chapter.draft_words))
+                            .tooltip(Tooltip::text(hint))
+                            .on_click(cx.listener(move |view, _, window, cx| {
+                                view.open_document(slot, target.clone(), window, cx)
+                            }))
+                    }))
+            });
+            let (inline_links, stacked_links) = if compact || item.chapters.len() > 1 {
+                (None, links.map(|links| links.ml_5()))
+            } else {
+                (links, None)
+            };
 
             rows.push(
                 column()
@@ -141,27 +229,10 @@ impl Workspace {
                     .py_1()
                     .gap_1()
                     .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |view, event, window, cx| {
-                        let actions = [
-                            ("Rename section", IconName::PenLine, Form::OutlineTitle(index)),
-                            ("Add subsection", IconName::Plus, Form::OutlineAdd(Some(index))),
-                            ("Edit note", IconName::StickyNote, Form::OutlineNote(index)),
-                            ("Attach existing chapter", IconName::Link, Form::Attach(Some(index))),
-                            ("Remove section", IconName::Trash2, Form::OutlineDelete(index)),
-                        ].into_iter().map(|(label, glyph, form)| {
-                            Action::new(label, glyph, move |view, window, cx| view.show_form(slot, form, window, cx))
-                        }).collect();
-                        view.show_context_actions(event, window, actions, cx);
+                        view.show_context_actions(event, window, section_actions(slot, index), cx);
                     }))
-                    .on_hover(cx.listener(move |view, hovered: &bool, _, cx| {
-                        let current = &mut view.panes[slot].outline_hover;
-                        if *hovered && *current != Some(index) {
-                            *current = Some(index);
-                            cx.notify();
-                        } else if !hovered && *current == Some(index) {
-                            *current = None;
-                            cx.notify();
-                        }
-                    }))
+                    .rounded(corner_radius(cx))
+                    .hover(|style| style.bg(colors.surface))
                     .drag_over::<OutlineDrag>(|style, _, _, cx| {
                         style.bg(cx.theme().colors.accent.opacity(0.15))
                     })
@@ -189,10 +260,7 @@ impl Workspace {
                                     .p_1()
                                     .opacity(0.)
                                     .group_hover("outline-row", |style| style.opacity(1.))
-                                    .tooltip(|_, cx| {
-                                        cx.new(|_| DragLabel("Drag to reorder this section".into()))
-                                            .into()
-                                    })
+                                    .tooltip(Tooltip::text("Drag to reorder this section"))
                                     .on_drag(drag, |drag, _, _, cx| {
                                         cx.new(|_| DragLabel(drag.label.clone()))
                                     })
@@ -225,7 +293,7 @@ impl Workspace {
                                     )),
                                 )
                             })
-                            .child(div().min_w(px(23.)).text_size(px(11.)).text_color(colors.fg_muted).child(number))
+                            .child(div().min_w(px(23.)).text_size(px(12.)).text_color(colors.fg_muted).child(number))
                             .when_else(
                                 editing_title,
                                 |line| {
@@ -270,47 +338,21 @@ impl Workspace {
                                     )
                                 },
                             )
-                            .children(item.chapters.iter().enumerate().map(|(index, path)| {
-                                let target = path.clone();
-                                let chapter = &vault.entries[path];
-                                let hint = chapter.title.clone();
+                            .children(inline_links)
+                            .child(
                                 div()
-                                    .id(("chapter-word-count", index))
+                                    .debug_selector(move || format!("outline-actions-{index}"))
                                     .flex_shrink_0()
-                                    .px_2()
-                                    .py_1()
-                                    .rounded(corner_radius(cx))
-                                    .bg(colors.surface)
-                                    .text_color(colors.fg_muted)
-                                    .text_size(px(11.))
-                                    .cursor_pointer()
-                                    .hover(|style| {
-                                        style.text_color(colors.accent)
-                                    })
-                                    .child(format!(
-                                        "{} words",
-                                        word_count(&chapter.text)
-                                    ))
-                                    .tooltip(move |_, cx| {
-                                        cx.new(|_| DragLabel(hint.clone())).into()
-                                    })
-                                    .on_click(cx.listener(move |view, _, window, cx| {
-                                        view.open_document(slot, target.clone(), window, cx)
-                                    }))
-                            }))
-                            .when(show_actions, |line| line.child(row()
-                                .flex_shrink_0().px_1().rounded(corner_radius(cx)).bg(colors.overlay)
-                                .child(icon_button(("row-add", index), "Add subsection", IconName::Plus, cx,
-                                    move |view, window, cx| view.show_form(slot, Form::OutlineAdd(Some(index)), window, cx)))
-                                .child(icon_button(("row-note", index), "Edit note", IconName::StickyNote, cx,
-                                    move |view, window, cx| view.show_form(slot, Form::OutlineNote(index), window, cx)))
-                                .child(icon_button(("row-new-chapter", index), "New chapter for this section", IconName::FilePlus, cx,
-                                    move |view, window, cx| view.show_form(slot, Form::NewOutlineChapter(index), window, cx)))
-                                .child(icon_button(("row-link", index), "Attach existing chapter", IconName::Link, cx,
-                                    move |view, window, cx| view.show_form(slot, Form::Attach(Some(index)), window, cx)))
-                                .child(icon_button(("row-remove", index), "Remove section", IconName::Trash2, cx,
-                                    move |view, window, cx| view.show_form(slot, Form::OutlineDelete(index), window, cx)))))
+                                    .child(
+                                        IconButton::new(("row-actions", index), IconName::Ellipsis)
+                                            .tooltip("Section actions")
+                                            .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
+                                                view.open_actions_at(event.position(), window, section_actions(slot, index), cx);
+                                            })),
+                                    ),
+                            ),
                     )
+                    .children(stacked_links)
                     .when_else(
                         editing_note,
                         |body| {
@@ -357,29 +399,38 @@ impl Workspace {
         }
         column()
             .gap_3()
-            .children(books.map(|path| {
-                let entry = &vault.entries[path];
-                let target = path.clone();
+            .child(
                 row()
+                    .flex_wrap()
+                    .justify_between()
                     .gap_2()
-                    .child(small_label("Manuscript", colors.fg_muted))
+                    .pb_2()
+                    .children(books.map(|path| {
+                        let entry = &vault.entries[path];
+                        let target = path.clone();
+                        row()
+                            .gap_2()
+                            .when(!compact, |line| {
+                                line.child(small_label("Manuscript", colors.fg_muted))
+                            })
+                            .child(button(
+                                format!("followed-by/{}", path.display()),
+                                entry.title.clone(),
+                                IconName::BookOpen,
+                                cx,
+                                move |view, window, cx| {
+                                    view.open_document(slot, target.clone(), window, cx)
+                                },
+                            ))
+                    }))
                     .child(button(
-                        format!("followed-by/{}", path.display()),
-                        entry.title.clone(),
-                        IconName::BookOpen,
+                        format!("link-manuscript/{}", path.display()),
+                        "Link manuscript",
+                        IconName::Link,
                         cx,
-                        move |view, window, cx| {
-                            view.open_document(slot, target.clone(), window, cx)
-                        },
-                    ))
-            }))
-            .child(button(
-                format!("link-manuscript/{}", path.display()),
-                "Link manuscript",
-                IconName::Link,
-                cx,
-                move |view, window, cx| view.show_form(slot, Form::LinkOutline, window, cx),
-            ))
+                        move |view, window, cx| view.show_form(slot, Form::LinkOutline, window, cx),
+                    )),
+            )
             .child(column().gap_1().children(rows))
             .when(form == Some(Form::OutlineAdd(None)), |body| {
                 body.child(self.inline_outline_field(slot, Form::OutlineAdd(None), cx))
@@ -393,8 +444,9 @@ impl Workspace {
             })
             .child(
                 row()
+                    .flex_wrap()
                     .gap_2()
-                    .child(icon_button(
+                    .child(button(
                         ("append-section", slot),
                         "Add section",
                         IconName::Plus,
@@ -403,7 +455,7 @@ impl Workspace {
                             view.show_form(slot, Form::OutlineAdd(None), window, cx)
                         },
                     ))
-                    .child(icon_button(
+                    .child(button(
                         ("append-text", slot),
                         "Attach existing chapter",
                         IconName::Link,

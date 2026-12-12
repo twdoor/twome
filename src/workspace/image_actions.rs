@@ -6,7 +6,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use ely_core::{layout::ScrollArea, primitives::IconName, theme::ActiveTheme};
+use ely_core::{layout::ScrollArea, primitives::IconName};
 use ely_documents::MarkdownBlock;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, IntoElement, MouseButton,
@@ -250,7 +250,6 @@ impl Workspace {
 
     pub(super) fn image_preview_view(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let preview = self.image_preview.as_ref()?;
-        let colors = &cx.theme().colors;
         let label = if preview.alt.is_empty() {
             "Image".into()
         } else {
@@ -278,7 +277,8 @@ impl Workspace {
                             }),
                         ),
                 )
-                .child(
+                .child(super::edge_surface::Cutout::floating(
+                    "image-preview-cutout",
                     column()
                         .debug_selector(|| "image-preview".into())
                         .relative()
@@ -287,17 +287,13 @@ impl Workspace {
                         .max_w(px(1120.))
                         .max_h(px(920.))
                         .overflow_hidden()
-                        .rounded(corner_radius(cx))
-                        .bg(colors.surface)
-                        .shadow_lg()
+                        .p_2()
                         .child(
                             row()
                                 .px_3()
                                 .py_2()
                                 .gap_3()
                                 .justify_between()
-                                .border_b_1()
-                                .border_color(colors.border)
                                 .child(div().min_w_0().truncate().child(label))
                                 .child(icon_button(
                                     "close-image-preview",
@@ -308,7 +304,7 @@ impl Workspace {
                                 )),
                         )
                         .child(div().flex_1().min_h_0().child(PreviewBody(preview.clone()))),
-                )
+                ))
                 .into_any_element(),
         )
     }

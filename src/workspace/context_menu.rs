@@ -1,47 +1,32 @@
 use ely_core::{primitives::IconName, theme::ActiveTheme};
 use gpui::{
-    AnyElement, App, Div, IntoElement, MouseDownEvent, Pixels, Point, Stateful, Window, anchored,
-    div, prelude::*, px,
+    AnyElement, App, Div, IntoElement, MouseDownEvent, Pixels, Point, Stateful, Window, div,
+    prelude::*, px,
 };
 
 use crate::config::corner_radius;
 
-use super::view::{column, icon, row};
+use super::{
+    edge_surface::Cutout,
+    view::{column, icon, row},
+};
 
 pub(super) fn panel(
     position: Point<Pixels>,
     body: impl IntoElement,
     dismiss: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-    cx: &App,
 ) -> AnyElement {
-    let colors = &cx.theme().colors;
-    div()
-        .absolute()
-        .inset_0()
-        .child(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .on_any_mouse_down(dismiss),
-        )
-        .child(
-            anchored()
-                .position(position)
-                .snap_to_window_with_margin(px(8.))
-                .child(
-                    column()
-                        .debug_selector(|| "context-menu-panel".into())
-                        .w(px(224.))
-                        .p_2()
-                        .rounded(corner_radius(cx))
-                        .bg(colors.surface)
-                        .shadow_lg()
-                        .occlude()
-                        .child(body),
-                ),
-        )
-        .into_any_element()
+    Cutout::popup(
+        "context-menu-cutout",
+        position,
+        column()
+            .debug_selector(|| "context-menu-panel".into())
+            .w(px(224.))
+            .p_2()
+            .occlude()
+            .child(body),
+        dismiss,
+    )
 }
 
 pub(super) fn item(id: &'static str, label: String, glyph: IconName, cx: &App) -> Stateful<Div> {
@@ -138,16 +123,26 @@ impl Workspace {
         actions: Vec<Action>,
         cx: &mut Context<Self>,
     ) {
+        self.open_actions_at(event.position, window, actions, cx);
+        window.prevent_default();
+        cx.stop_propagation();
+    }
+
+    pub(super) fn open_actions_at(
+        &mut self,
+        position: Point<Pixels>,
+        window: &mut Window,
+        actions: Vec<Action>,
+        cx: &mut Context<Self>,
+    ) {
         if actions.is_empty() {
             return;
         }
         window.focus(&self.focus, cx);
         self.context_menu = Some(OpenMenu {
-            position: event.position,
+            position,
             content: Content::Actions(actions),
         });
-        window.prevent_default();
-        cx.stop_propagation();
         cx.notify();
     }
 
@@ -180,7 +175,6 @@ impl Workspace {
                 view.context_menu = None;
                 cx.notify();
             }),
-            cx,
         ))
     }
 

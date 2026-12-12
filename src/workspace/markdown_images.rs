@@ -413,7 +413,7 @@ fn remote_svg_retains_its_bytes_for_the_renderer() -> Result<()> {
     let thread = std::thread::spawn(move || -> std::io::Result<()> {
         let (mut client, _) = server.accept()?;
         let mut request = [0; 1024];
-        client.read(&mut request)?;
+        assert!(client.read(&mut request)? > 0, "missing image request");
         write!(
             client,
             "HTTP/1.1 200 OK\r\nContent-Type: image/svg+xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",

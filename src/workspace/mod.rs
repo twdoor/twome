@@ -1,4 +1,5 @@
 mod activity;
+mod chapter_navigator;
 mod commands;
 mod context_menu;
 mod documents;
@@ -19,13 +20,18 @@ mod outline_view;
 mod pairs;
 mod references;
 mod search;
+mod settings_picker;
+mod sidebar;
 mod smooth_scroll;
+mod split_picker;
 mod template_view;
+mod tooltip;
 #[cfg(target_os = "linux")]
 mod update_settings;
 mod view;
 mod visual_text;
 mod wiki;
+mod writing_tools;
 
 #[cfg(test)]
 mod tests;
@@ -117,7 +123,15 @@ impl Form {
         Self::New(TemplateKey::Builtin(kind))
     }
 
-    fn toolbar_docked(self) -> bool {
+    fn is_popup(self) -> bool {
+        !self.inline()
+            && !self.wiki_inline()
+            && !self.shelf_inline()
+            && self != Self::RenameDocument
+    }
+
+    // Only keep rendering forms that remain valid after navigating away.
+    fn can_retract(self) -> bool {
         matches!(
             self,
             Self::Commands
@@ -206,24 +220,24 @@ fn external_link(url: &str) -> bool {
 struct Pane {
     page: Page,
     home_category: Option<home::CollectionId>,
+    picker: Option<split_picker::SplitPicker>,
     history: Vec<Page>,
     forward: Vec<Page>,
     editors: BTreeMap<PathBuf, Editor>,
     selected_editor: Option<PathBuf>,
     enter: Option<EnterSequence>,
     chapter_history: ChapterHistory,
-    manuscript_panel: manuscript_panel::PanelSlide,
+    manuscript_panel: manuscript_panel::ManuscriptPanel,
+    panel: Option<documents::SidePanel>,
     scroll: ScrollHandle,
     markdown_anchor: Option<(PathBuf, String)>,
     smooth_scroll: smooth_scroll::SmoothScroll,
     writing_padding: Rc<Cell<(gpui::Pixels, gpui::Pixels)>>,
     outline_closed: HashSet<usize>,
-    outline_hover: Option<usize>,
     wiki_closed: HashSet<PathBuf>,
     wiki_hidden: Option<bool>,
     wiki_width: Option<f32>,
     wiki_resize: Option<(gpui::Pixels, f32)>,
-    links: bool,
     relation_open: [bool; 3],
     link_hover: Option<LinkHover>,
     hover_close: Option<Task<()>>,
@@ -255,6 +269,9 @@ impl Pane {
 
 pub struct Workspace {
     config_dir: PathBuf,
+    interface_font: gpui::SharedString,
+    sidebar: sidebar::Sidebar,
+    tools: writing_tools::WritingTools,
     appearance: Appearance,
     theme_error: Option<String>,
     templates: TemplateRegistry,
@@ -276,6 +293,7 @@ pub struct Workspace {
     autosave: Option<Task<()>>,
     _theme_watch: Task<()>,
     _font_catalog: Task<()>,
+    settings_picker: Option<settings_picker::SettingsPicker>,
     font_choices: Vec<ely_core::forms::Choice>,
     focus: FocusHandle,
     form_input: Entity<TextInput>,
@@ -455,8 +473,22 @@ impl Workspace {
         let panel_frames = std::array::from_fn(|_| cx.new(|_| manuscript_panel::PanelFrame));
         #[cfg(target_os = "linux")]
         let updates = update_settings::Updates::new(&config_dir);
+        let fonts = cx.text_system().all_font_names();
+        let interface_font = [
+            "Inter",
+            "Adwaita Sans",
+            "Segoe UI",
+            "Noto Sans",
+            "DejaVu Sans",
+        ]
+        .into_iter()
+        .find(|name| fonts.iter().any(|family| family == name))
+        .map_or_else(|| gpui::Font::default().family, Into::into);
         Self {
             config_dir,
+            interface_font,
+            sidebar: sidebar::Sidebar::default(),
+            tools: Default::default(),
             appearance,
             theme_error,
             templates,
@@ -478,6 +510,7 @@ impl Workspace {
             autosave: None,
             _theme_watch: theme_watch,
             _font_catalog: font_catalog,
+            settings_picker: None,
             font_choices: Vec::new(),
             focus,
             form_input,
@@ -641,6 +674,7 @@ impl Workspace {
 
     fn reset_vault_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.file_browser = files::FileBrowser::default();
+        self.sidebar.reset();
         self.active = 0;
         self.split = false;
         self.split_fraction = 0.5;
@@ -740,12 +774,19 @@ impl Workspace {
         }
     }
 
+    fn visible_panes(&self) -> &[Pane] {
+        &self.panes[..if self.split { 2 } else { 1 }]
+    }
+
     fn focus_pane(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.active = slot;
-        let focus = self.panes[slot].writing_input().map_or_else(
-            || self.focus.clone(),
-            |input| input.read(cx).focus().clone(),
-        );
+        let focus = self.panes[slot]
+            .writing_input()
+            .or_else(|| self.panes[slot].picker.as_ref().map(|p| &p.input))
+            .map_or_else(
+                || self.focus.clone(),
+                |input| input.read(cx).focus().clone(),
+            );
         window.focus(&focus, cx);
         cx.notify();
     }
@@ -755,11 +796,12 @@ impl Workspace {
             return;
         }
         if self.split {
-            self.close_pane(1, window, cx);
+            let close = if self.panes[0].picker.is_some() { 0 } else { 1 };
+            self.close_pane(close, window, cx);
         } else {
             self.form = None;
             self.split = true;
-            self.focus_pane(1, window, cx);
+            self.start_split_picker(window, cx);
         }
     }
 
@@ -796,6 +838,7 @@ impl Workspace {
             self.wiki_search.swap(0, 1);
             // Editor observers locate their pane by entity, so promotion keeps editing intact.
         }
+        self.panes[0].picker = None;
         self.panes[1] = Pane::default();
         self.wiki_search[1].update(cx, |input, cx| input.set_text("", cx));
         self.split = false;
@@ -879,6 +922,7 @@ impl Workspace {
             return;
         }
         if self.panes[slot].page == page {
+            self.panes[slot].picker = None;
             self.focus_pane(slot, window, cx);
             return;
         }
@@ -948,14 +992,14 @@ impl Workspace {
         };
         let pane = &mut self.panes[slot];
         pane.page = page;
+        pane.picker = None;
         pane.manuscript_panel = Default::default();
         pane.close_editor();
-        pane.links = false;
+        pane.panel = None;
         pane.relation_open = [false; 3];
         pane.link_hover = None;
         pane.hover_close = None;
         pane.outline_closed.clear();
-        pane.outline_hover = None;
         pane.scroll = ScrollHandle::new();
         pane.markdown_anchor = None;
         pane.smooth_scroll = Default::default();
@@ -1032,9 +1076,36 @@ impl Workspace {
         if !self.flush_inline(cx) {
             return;
         }
+        if form.manuscript_action() {
+            if let Some(book) = self.manuscript_document(slot) {
+                if self.panes[slot].editors.contains_key(book) {
+                    if !self.save_pane(slot, cx) {
+                        return;
+                    }
+                    self.panes[slot].close_editor();
+                    self.begin_writing(slot, window, cx);
+                }
+            } else if matches!(form, Form::Contents | Form::AssignOutlineRow(_)) {
+                return;
+            }
+        }
         self.active = slot;
+        self.sidebar.drawer = false;
         self.context_menu = None;
         self.image_preview = None;
+        self.settings_picker = None;
+        if self.is_chapter_form(slot, form) {
+            let from_list = self.panes[slot].panel == Some(documents::SidePanel::Chapters);
+            self.pin_chapters(slot, cx);
+            self.panes[slot].manuscript_panel.return_to_list = from_list;
+            let panel = &mut self.panes[slot].manuscript_panel;
+            panel.options = false;
+            if form != Form::Contents {
+                panel.select(0);
+            }
+        } else if let Some((owner, _)) = self.chapter_form() {
+            self.hide_chapters(owner, cx);
+        }
         self.form = Some((slot, form));
         self.form_opened_at = cx.background_executor().now();
         self.closing_form = None;
@@ -1062,12 +1133,12 @@ impl Workspace {
                 "Filter by title or path"
             }
             Form::OutlineAdd(_) | Form::OutlineAfter(_) | Form::OutlineTitle(_) => "Section title",
-            Form::Settings
-            | Form::ConvertExport
+            Form::Contents => "Find a chapter",
+            Form::Settings => "Search fonts",
+            Form::ConvertExport
             | Form::OutlineDelete(_)
             | Form::DeleteVaultItem { .. }
             | Form::PlaceDocument
-            | Form::Contents
             | Form::Files
             | Form::AssignOutlineRow(_) => "",
             Form::WikiTags => "Comma-separated tags",
@@ -1185,6 +1256,14 @@ impl Workspace {
                     && *event == InputEvent::Changed
                 {
                     view.command_panel.reset();
+                } else if let Some((slot, _)) = view.chapter_form()
+                    && *event == InputEvent::Changed
+                {
+                    view.panes[slot].manuscript_panel.select(0);
+                } else if let Some(picker) = &mut view.settings_picker
+                    && *event == InputEvent::Changed
+                {
+                    picker.reset_search();
                 } else if *event == InputEvent::Submit {
                     view.submit_form(window, cx);
                 }
@@ -1198,7 +1277,6 @@ impl Workspace {
                 | Form::OutlineDelete(_)
                 | Form::DeleteVaultItem { .. }
                 | Form::PlaceDocument
-                | Form::Contents
                 | Form::Files
                 | Form::AssignOutlineRow(_)
         );
@@ -1295,23 +1373,26 @@ impl Workspace {
     }
 
     fn close_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings_picker = None;
         self.context_menu = None;
         self.pending_document = None;
         self.pending_image_edit = None;
         self.image_preview = None;
+        let chapters = self.chapter_form();
+        if let Some((slot, _)) = chapters {
+            self.hide_chapters(slot, cx);
+        }
         if let Some((slot, form)) = self.form.take() {
             let started = cx.background_executor().now();
-            let from = edge_surface::slide_easing(edge_surface::slide_progress(
-                self.form_opened_at,
-                started,
-            ));
-            self.closing_form = (form.toolbar_docked() && !cx.reduce_motion() && from > 0.)
-                .then_some(ClosingForm {
-                    slot,
-                    form,
-                    started,
-                    from,
-                });
+            let from = edge_surface::ease(edge_surface::progress(self.form_opened_at, started));
+            self.closing_form =
+                (chapters.is_none() && form.can_retract() && !cx.reduce_motion() && from > 0.)
+                    .then_some(ClosingForm {
+                        slot,
+                        form,
+                        started,
+                        from,
+                    });
             if self.closing_form.is_none() {
                 self.creation_fields = CreationFields::default();
             }
@@ -1522,12 +1603,29 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let modifiers = key.modifiers;
+        if let Some((slot, form)) = self.chapter_form()
+            && self.context_menu.is_none()
+            && self.chapter_key(slot, form, key, window, cx)
+        {
+            return true;
+        }
+        if self.settings_picker.is_some() {
+            return self.settings_picker_key(key, window, cx);
+        }
         if self.image_preview.is_some() {
             if key.key == "escape" && !modifiers.modified() {
                 self.close_image_preview(window, cx);
                 return true;
             }
             return !matches!(key.key.as_str(), "tab" | "enter" | "space");
+        }
+        if self.form.is_none()
+            && self.context_menu.is_none()
+            && !self.sidebar.drawer
+            && self.split
+            && self.split_picker_key(key, window, cx)
+        {
+            return true;
         }
         let history_key = key.key == "z" && modifiers.secondary(cx) && !modifiers.alt;
         if history_key && self.form.is_none() {
@@ -1805,6 +1903,9 @@ impl Workspace {
                     self.open_document(slot, chapter.clone(), window, cx);
                 }
                 self.start_editor(slot, chapter, Some(caret), window, cx);
+                if row.is_none() {
+                    self.center_caret(slot);
+                }
             }
             Err(error) => self.set_status(error, cx),
         }

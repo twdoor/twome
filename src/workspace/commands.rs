@@ -1,8 +1,7 @@
 use std::path::PathBuf;
 
 use ely_core::{
-    buttons::{ButtonVariant, IconButton},
-    primitives::{FocusScope, IconName, Tooltip},
+    primitives::{FocusScope, IconName},
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
@@ -15,6 +14,7 @@ use crate::config::corner_radius;
 use super::{
     Form, Workspace,
     search::match_rank,
+    tooltip::{IconButton, Tooltip},
     view::{
         Field, TOOLBAR_HEIGHT, column, icon, kind_icon, row, toolbar_panel, toolbar_panel_overlay,
     },
@@ -228,17 +228,17 @@ impl Workspace {
                             IconName::List,
                             Target::Form(Form::Contents),
                         );
-                        add(
-                            "New chapter",
-                            IconName::FilePlus,
-                            Target::Form(Form::NewChapter),
-                        );
-                        add(
-                            "Attach chapter",
-                            IconName::Link,
-                            Target::Form(Form::Attach(None)),
-                        );
                         if !vault.is_export(path) {
+                            add(
+                                "New chapter",
+                                IconName::FilePlus,
+                                Target::Form(Form::NewChapter),
+                            );
+                            add(
+                                "Attach chapter",
+                                IconName::Link,
+                                Target::Form(Form::Attach(None)),
+                            );
                             if self.manuscript_editor(slot).is_some() {
                                 add(
                                     "Split chapter at caret",
@@ -352,6 +352,7 @@ impl Workspace {
             Target::Document(path) => {
                 if !beside
                     && self.split
+                    && self.panes[slot].picker.is_none()
                     && self
                         .panes
                         .iter()
@@ -434,11 +435,7 @@ impl Workspace {
                         .child(
                             IconButton::new("commands-only", IconName::Terminal)
                                 .size(ControlSize::Sm)
-                                .variant(if commands_only {
-                                    ButtonVariant::Subtle
-                                } else {
-                                    ButtonVariant::Ghost
-                                })
+                                .selected(commands_only)
                                 .tooltip(if commands_only {
                                     "Show files and commands"
                                 } else {
@@ -505,9 +502,9 @@ impl Workspace {
                     .trap()
                     .relative()
                     .w_full()
-                    .max_w(px(620.))
+                    .max_w(px(self.appearance.layout.writing_width.clamp(620., 760.)))
                     .child(
-                        self.slide_from_toolbar(
+                        self.grow_from_toolbar(
                             toolbar_panel(cx)
                                 .w_full()
                                 .id("command-panel")

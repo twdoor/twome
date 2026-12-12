@@ -5,9 +5,9 @@ use std::{
 
 use anyhow::{Result, ensure};
 use ely_core::{
-    buttons::IconButton,
+    buttons::ButtonVariant,
     layout::ScrollArea,
-    primitives::{IconName, Tooltip},
+    primitives::IconName,
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
@@ -18,6 +18,7 @@ use gpui::{
 use super::{
     Form, Workspace, context_menu,
     home::home_title,
+    tooltip::{IconButton, Tooltip},
     view::{button, column, display_name, icon, row, small_label},
 };
 use crate::config::{Shelf, corner_radius};
@@ -53,7 +54,6 @@ pub(super) enum LibraryMenu {
 
 impl Workspace {
     pub(super) fn library(&self, cx: &Context<Self>) -> AnyElement {
-        let colors = &cx.theme().colors;
         #[cfg(target_os = "linux")]
         let update_notice = self.update_notice(cx);
         #[cfg(not(target_os = "linux"))]
@@ -68,7 +68,7 @@ impl Workspace {
                     .max_w(px(1100.))
                     .mx_auto()
                     .px_6()
-                    .pt(px(48.))
+                    .pt(px(36.))
                     .pb_8()
                     .gap_6()
                     .child(
@@ -76,7 +76,9 @@ impl Workspace {
                             .justify_between()
                             .flex_wrap()
                             .gap_2()
-                            .child(home_title("Library"))
+                            .child(
+                                home_title("Library").font_family(cx.theme().font_family.clone()),
+                            )
                             .when(!self.session.vaults.is_empty(), |header| {
                                 header.child(
                                     div().debug_selector(|| "continue-writing".into()).child(
@@ -86,7 +88,9 @@ impl Workspace {
                                             IconName::ArrowRight,
                                             cx,
                                             |view, window, cx| view.continue_writing(window, cx),
-                                        ),
+                                        )
+                                        .variant(ButtonVariant::Primary)
+                                        .size(ControlSize::Lg),
                                     ),
                                 )
                             }),
@@ -99,15 +103,15 @@ impl Workspace {
                             .enumerate()
                             .map(|(index, shelf)| self.bookshelf(index, shelf, cx)),
                     )
-                    .child(row().border_t_1().border_color(colors.border).pt_3().child(
-                        div().debug_selector(|| "new-shelf".into()).child(button(
+                    .child(
+                        row().child(div().debug_selector(|| "new-shelf".into()).child(button(
                             "new-shelf",
                             "New shelf",
                             IconName::Plus,
                             cx,
                             |view, window, cx| view.create_shelf(window, cx),
-                        )),
-                    )),
+                        ))),
+                    ),
             )
             .into_any_element()
     }
@@ -298,11 +302,11 @@ impl Workspace {
             .gap_2()
             .rounded(corner_radius(cx))
             .bg(colors.surface)
-            .text_color(colors.fg_muted)
+            .text_color(colors.fg)
             .hover(|style| style.bg(colors.surface.blend(colors.hover)))
             .focus_visible(|style| style.bg(colors.surface.blend(colors.focus.opacity(0.18))))
             .cursor_pointer()
-            .child(icon(IconName::Plus, colors.accent))
+            .child(icon(IconName::Plus, colors.accent).size(ely_core::theme::IconSize::Lg))
             .child("Add vault")
             .on_click(cx.listener(|view, event: &ClickEvent, window, cx| {
                 view.show_library_menu(LibraryMenu::AddVault, event.position(), window, cx);
@@ -688,6 +692,7 @@ fn book_cover(path: &Path, color: Option<u32>, cx: &App) -> Div {
                 .child(
                     div()
                         .mt_4()
+                        .font_family(theme.font_family.clone())
                         .text_size(px(19.))
                         .line_height(px(23.))
                         .font_weight(FontWeight::SEMIBOLD)

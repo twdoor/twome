@@ -1,9 +1,9 @@
 use std::{collections::BTreeSet, ops::Range, path::Path};
 
 use ely_core::{
-    buttons::IconButton,
+    buttons::ButtonVariant,
     forms::TextInput,
-    layout::ScrollArea,
+    layout::Scrollbar,
     primitives::IconName,
     theme::{ActiveTheme, ControlSize},
 };
@@ -20,13 +20,25 @@ use crate::{
 
 use super::{
     Form, HoverTarget, LinkHover, Workspace,
+    edge_surface::{Cutout, PanelOrigin, side_panel},
     markdown_view::ReadingMode,
     references,
-    view::{button, column, icon_button, row, small_label},
+    tooltip::{IconButton, Tooltip},
+    view::{WRITING_TOOLS_HEIGHT, button, column, icon_button, row, small_label},
 };
-use crate::vault::{Chapter, Kind, ManuscriptItem, Vault, file_title, text_title_end, word_count};
+use crate::vault::{
+    Chapter, Kind, ManuscriptItem, Vault, body_without_title, file_title, word_count,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum SidePanel {
+    Chapters,
+    Connections,
+}
 
 pub(super) const DOCUMENT_STATUS_HEIGHT: f32 = 28.;
+const PANEL_WIDTH: f32 = 268.;
+const PAGE_PADDING: f32 = 24.;
 
 fn visible_text_range(
     input: &TextInput,
@@ -177,26 +189,60 @@ impl Workspace {
         &self,
         slot: usize,
         vault: &Vault,
+        pane_width: f32,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let pane = &self.panes[slot];
         let path = pane.document().unwrap();
         let document_view = self.templates.view(&vault.entries[path]);
-        let mut buttons = vec![
-            IconButton::new(("links", slot), IconName::Link)
-                .size(ControlSize::Sm)
-                .tooltip(if pane.links {
-                    "Hide connections"
-                } else {
-                    "Show connections"
-                })
-                .on_click(cx.listener(move |view, _, _, cx| {
-                    view.panes[slot].links = !view.panes[slot].links;
-                    cx.notify();
-                }))
-                .into_any_element(),
-        ];
         let source = pane.editors.contains_key(path);
+        let mut buttons = Vec::new();
+        for (panel, id, label, glyph) in [
+            (SidePanel::Chapters, "chapters", "Chapters", IconName::List),
+            (SidePanel::Connections, "links", "Links", IconName::Link),
+        ] {
+            if panel == SidePanel::Chapters && (document_view != DocumentView::Manuscript || source)
+            {
+                continue;
+            }
+            let active = pane.panel == Some(panel);
+            let variant = if active {
+                ButtonVariant::Subtle
+            } else {
+                ButtonVariant::Ghost
+            };
+            let toggle = move |view: &mut Self, window: &mut Window, cx: &mut Context<Self>| {
+                if panel == SidePanel::Chapters {
+                    if active {
+                        view.close_chapters(slot, window, cx);
+                    } else {
+                        view.pin_chapters(slot, cx);
+                    }
+                } else {
+                    view.active = slot;
+                    view.sidebar.drawer = false;
+                    view.panes[slot].manuscript_panel = Default::default();
+                    view.panes[slot].panel = (!active).then_some(panel);
+                    cx.notify();
+                }
+            };
+            let control = if pane_width >= 490. {
+                button((id, slot), label, glyph, cx, toggle)
+                    .size(ControlSize::Md)
+                    .variant(variant)
+                    .into_any_element()
+            } else {
+                icon_button((id, slot), label, glyph, cx, toggle)
+                    .selected(active)
+                    .into_any_element()
+            };
+            buttons.push(
+                div()
+                    .debug_selector(move || format!("toggle-{id}-{slot}"))
+                    .child(control)
+                    .into_any_element(),
+            );
+        }
         let (icon, tooltip) = match (document_view, source) {
             (DocumentView::Markdown { .. }, true) => (IconName::BookOpen, "Preview Markdown"),
             (DocumentView::Markdown { .. }, false) => (IconName::PenLine, "Edit Markdown"),
@@ -208,7 +254,11 @@ impl Workspace {
         let path = path.to_owned();
         buttons.push(
             IconButton::new(("document-mode", slot), icon)
-                .size(ControlSize::Sm)
+                .size(if pane_width >= 490. {
+                    ControlSize::Lg
+                } else {
+                    ControlSize::Sm
+                })
                 .tooltip(tooltip)
                 .on_click(cx.listener(move |view, _, window, cx| {
                     if source {
@@ -233,6 +283,7 @@ impl Workspace {
         slot: usize,
         path: &Path,
         vault: &Vault,
+        pane_width: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
         let entry = &vault.entries[path];
@@ -245,9 +296,15 @@ impl Workspace {
         let raw = pane.editors.contains_key(path);
         let manuscript = view == DocumentView::Manuscript;
         let chapters = (manuscript && !raw).then(|| vault.chapters(path));
+        let popup = self.toolbar_popup().is_some();
         let manuscript_panel = chapters
             .as_ref()
+            .filter(|_| {
+                pane.panel != Some(SidePanel::Connections) && !popup && !self.sidebar.drawer
+            })
             .map(|chapters| self.manuscript_panel(slot, path, chapters, vault, cx));
+        let panel = (pane.panel == Some(SidePanel::Connections) && !popup)
+            .then(|| self.connections(slot, path, vault, cx).into_any_element());
         let chapter_title = chapter.map(|editor| {
             chapters
                 .as_ref()
@@ -262,7 +319,17 @@ impl Workspace {
                 )
         });
         let text = editor.map_or(entry.text.as_str(), |editor| editor.input.read(cx).text());
-        let words = (!manuscript || editor.is_some()).then(|| word_count(text));
+        let words = (!manuscript || editor.is_some()).then(|| {
+            let source = editor.map_or(path, |editor| editor.path.as_path());
+            word_count(source, &vault.entries[source].title, text)
+        });
+        let measure = style.width.unwrap_or(self.appearance.layout.writing_width);
+        let margin = (pane_width - measure).max(0.) / 2. + PAGE_PADDING;
+        let overlaps_text = (panel.is_some() && margin < PANEL_WIDTH)
+            || (self.tools.writing
+                && self.sidebar.drawer
+                && slot == 0
+                && margin < self.appearance.layout.sidebar_width);
         let body = match (view, raw) {
             (DocumentView::Manuscript, false) => {
                 let mut bounds = div().size_full();
@@ -272,7 +339,7 @@ impl Workspace {
                     .into_any_element()
             }
             (DocumentView::Outline, false) => self
-                .structured_outline(slot, path, vault, cx)
+                .structured_outline(slot, path, vault, pane_width.min(measure), cx)
                 .into_any_element(),
             (DocumentView::Wiki, true) => self
                 .live_editor(slot, &pane.editors[path], 0, markdown_style, cx)
@@ -320,17 +387,17 @@ impl Workspace {
             (_, true) => self.editor_view(slot, &pane.editors[path], cx),
         };
 
-        column()
+        let document = column()
             .relative()
             .flex_1()
             .min_w_0()
             .min_h_0()
-            .children(pane.links.then(|| self.connections(slot, path, vault, cx)))
             .child(
                 column()
                     .relative()
                     .flex_1()
                     .min_h_0()
+                    .when(overlaps_text, |page| page.opacity(0.28))
                     .child(if manuscript && !raw {
                         div().absolute().inset_0().child(body).into_any_element()
                     } else {
@@ -342,19 +409,82 @@ impl Workspace {
                 row()
                     .px_4()
                     .h(px(DOCUMENT_STATUS_HEIGHT))
+                    .opacity(self.tools.opacity)
                     .flex_shrink_0()
                     .gap_2()
-                    .text_size(px(11.))
+                    .text_size(px(12.))
                     .text_color(colors.fg_muted)
                     .when(self.dirty(slot, cx), |bar| bar.child("Saving…"))
                     .children(chapter_title.map(|title| div().min_w_0().truncate().child(title)))
                     .child(div().flex_1())
+                    .when(
+                        self.tools.writing
+                            && !self.split
+                            && self.form.is_none()
+                            && pane.panel.is_none()
+                            && !self.sidebar.drawer,
+                        |bar| {
+                            let hint = if pane_width < 660. {
+                                "Esc for controls"
+                            } else {
+                                "Move to the top or press Esc for controls"
+                            };
+                            bar.child(div().flex_shrink_0().child(hint))
+                                .child(div().flex_1())
+                        },
+                    )
                     .children(words.map(|words| {
                         format!("{words} {}", if words == 1 { "word" } else { "words" })
                     })),
             )
-            .when(manuscript && !raw && !vault.is_export(path), |pane| {
-                pane.child(self.manuscript_add_edge(slot, cx))
+            .when(
+                manuscript
+                    && !raw
+                    && !vault.is_export(path)
+                    && pane.panel.is_none()
+                    && !popup
+                    && !self.sidebar.drawer,
+                |pane| pane.child(self.manuscript_add_edge(slot, cx)),
+            );
+        row()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .items_stretch()
+            .child(document.when(panel.is_some(), |doc| {
+                doc.on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(move |view, _, _, cx| {
+                        view.panes[slot].panel = None;
+                        cx.notify();
+                    }),
+                )
+            }))
+            .when_some(panel, |body, panel| {
+                let top = if self.tools.writing {
+                    WRITING_TOOLS_HEIGHT
+                } else {
+                    0.
+                };
+                body.child(
+                    column()
+                        .absolute()
+                        .top(px(top))
+                        .right_0()
+                        .bottom(px(DOCUMENT_STATUS_HEIGHT))
+                        .w(px(PANEL_WIDTH))
+                        .max_w(gpui::relative(0.94))
+                        .child(
+                            Cutout::new(
+                                ("document-panel", slot),
+                                PanelOrigin::Right,
+                                side_panel(cx)
+                                    .debug_selector(move || format!("document-panel-{slot}"))
+                                    .child(panel),
+                            )
+                            .in_pane(slot, self.split),
+                        ),
+                )
             })
             .into_any_element()
     }
@@ -376,28 +506,46 @@ impl Workspace {
             .size_full()
             .min_h_0()
             .child(
-                ScrollArea::new(("writing", slot))
-                    .vertical()
+                column()
+                    .id(("writing", slot))
+                    .overflow_y_scroll()
+                    .overflow_x_hidden()
                     .track_scroll(&pane.scroll)
                     .flex_1()
                     .min_h_0()
                     .child(
                         column()
                             .max_w(px(width))
+                            .flex_shrink_0()
+                            .when(view != DocumentView::Outline, |body| {
+                                body.font_family(cx.theme().font_family.clone())
+                            })
                             .w_full()
                             .mx_auto()
-                            .px_6()
-                            .pt(px(22.) + top)
+                            .px(px(PAGE_PADDING))
+                            .pt(px(if self.tools.writing {
+                                WRITING_TOOLS_HEIGHT + 16.
+                            } else {
+                                22.
+                            }) + top)
                             .pb(px(76.) + bottom)
                             .gap_5()
                             .when(wiki, |body| {
                                 body.child(self.wiki_entry_header(slot, path, vault, cx))
                             })
                             .child(body)
-                            .when(wiki && !pane.links, |body| {
+                            .when(wiki && pane.panel != Some(SidePanel::Connections), |body| {
                                 body.child(self.wiki_relations(slot, path, vault, cx))
                             }),
                     ),
+            )
+            .child(
+                Scrollbar::new(
+                    ("writing-scrollbar", slot),
+                    &pane.scroll,
+                    gpui::Axis::Vertical,
+                )
+                .auto(),
             )
             .child(pane.smooth_scroll.capture_wheel(&pane.scroll))
             .relative()
@@ -417,8 +565,55 @@ impl Workspace {
         let book = pane.document().unwrap();
         let manuscript_style = &templates::builtin(Kind::Manuscript).style;
         let mut shown = BTreeSet::new();
+        let items = vault.manuscript_items(book, &chapters);
         column()
             .gap_6()
+            .when(items.is_empty() && !vault.is_export(book), |body| {
+                body.child(
+                    column()
+                        .gap_4()
+                        .pt_4()
+                        .child(
+                            div()
+                                .text_size(px(24.))
+                                .font_weight(gpui::FontWeight::SEMIBOLD)
+                                .child(vault.entries[book].title.clone()),
+                        )
+                        .child(
+                            row()
+                                .gap_2()
+                                .flex_wrap()
+                                .font_family(self.interface_font.clone())
+                                .child(
+                                    div().debug_selector(|| "first-chapter".into()).child(
+                                        button(
+                                            ("first-chapter", slot),
+                                            "New chapter",
+                                            IconName::Plus,
+                                            cx,
+                                            move |view, window, cx| {
+                                                view.show_form(slot, Form::NewChapter, window, cx)
+                                            },
+                                        )
+                                        .size(ControlSize::Lg)
+                                        .variant(ButtonVariant::Primary),
+                                    ),
+                                )
+                                .child(
+                                    button(
+                                        ("first-draft", slot),
+                                        "Add existing file",
+                                        IconName::Link,
+                                        cx,
+                                        move |view, window, cx| {
+                                            view.show_form(slot, Form::Attach(None), window, cx)
+                                        },
+                                    )
+                                    .size(ControlSize::Lg),
+                                ),
+                        ),
+                )
+            })
             .when(chapters.is_empty() && vault.is_export(book), |body| {
                 body.child(
                     div()
@@ -426,144 +621,124 @@ impl Workspace {
                         .child("No chapters found."),
                 )
             })
-            .children(
-                vault
-                    .manuscript_items(book, &chapters)
-                    .into_iter()
-                    .enumerate()
-                    .map(|(position, item)| {
-                        let index = match item {
-                            ManuscriptItem::Section(title) => {
-                                let selector = format!("manuscript-section-{title}");
-                                return row()
-                                    .id(("manuscript-section", position))
-                                    .debug_selector(move || selector)
-                                    .gap_3()
-                                    .pt_3()
-                                    .child(small_label(title.to_uppercase(), colors.fg_muted))
-                                    .child(div().flex_1().border_t_1().border_color(colors.border))
-                                    .into_any_element();
-                            }
-                            ManuscriptItem::Planned(planned) => {
-                                let book = book.to_owned();
-                                let title = planned.title.clone();
-                                let has_draft = planned.attachment.as_ref().is_some_and(|path| {
-                                    let entry = &vault.entries[path];
-                                    let text = templates::without_binding(&entry.text);
-                                    !body_without_title(text, &[&entry.title, &file_title(path)])
-                                        .trim()
-                                        .is_empty()
-                                });
-                                return column()
-                                    .gap_2()
-                                    .pt_3()
-                                    .child(div().text_color(colors.fg_muted).child(title.clone()))
-                                    .child(self.manuscript_placeholder(
-                                        (slot, position),
-                                        &title,
-                                        if has_draft {
-                                            "Draft available"
-                                        } else {
-                                            "Not written yet"
-                                        },
-                                        if has_draft {
-                                            "Add draft"
-                                        } else {
-                                            "Start writing"
-                                        },
-                                        move |view, window, cx| {
-                                            view.start_outline_chapter(
-                                                slot, &book, &planned, window, cx,
-                                            );
-                                        },
-                                        cx,
-                                    ))
-                                    .into_any_element();
-                            }
-                            ManuscriptItem::Chapter(index) => index,
-                        };
-                        let chapter = &chapters[index];
-                        let Some(path) = &chapter.path else {
-                            return div()
-                                .text_color(colors.danger)
-                                .child(format!("Missing chapter: {}", chapter.title))
-                                .into_any_element();
-                        };
-                        let first = shown.insert(path.clone());
-                        let editor = pane.editors.get(path);
-                        let shared = self.other_editor(slot, path);
-                        let entry = &vault.entries[path];
-                        let saved = &entry.text;
-                        let style = self.templates.renderer(entry).1.markdown(manuscript_style);
-                        let text = editor.or(shared).map_or_else(
-                            || templates::without_binding(saved),
-                            |editor| editor.input.read(cx).text(),
-                        );
-                        let body = body_without_title(text, &[&chapter.title, &file_title(path)]);
-                        let start = text.len() - body.len();
-                        let child = column()
-                            .id(("chapter", index))
+            .children(items.into_iter().enumerate().map(|(position, item)| {
+                let index = match item {
+                    ManuscriptItem::Section(title) => {
+                        let selector = format!("manuscript-section-{title}");
+                        return row()
+                            .id(("manuscript-section", position))
+                            .debug_selector(move || selector)
                             .gap_3()
                             .pt_3()
-                            .child(self.editable_document_title(
-                                slot,
-                                path,
-                                &chapter.title,
-                                false,
+                            .child(small_label(title.to_uppercase(), colors.fg_muted))
+                            .child(div().flex_1().border_t_1().border_color(colors.border))
+                            .into_any_element();
+                    }
+                    ManuscriptItem::Planned(planned) => {
+                        let book = book.to_owned();
+                        let title = planned.title.clone();
+                        let has_draft = planned.attachment.as_ref().is_some_and(|path| {
+                            let entry = &vault.entries[path];
+                            let text = templates::without_binding(&entry.text);
+                            !body_without_title(text, &[&entry.title, &file_title(path)])
+                                .trim()
+                                .is_empty()
+                        });
+                        return column()
+                            .gap_2()
+                            .pt_3()
+                            .child(div().text_color(colors.fg_muted).child(title.clone()))
+                            .child(self.manuscript_placeholder(
+                                (slot, position),
+                                &title,
+                                if has_draft {
+                                    "Draft available"
+                                } else {
+                                    "Not written yet"
+                                },
+                                if has_draft {
+                                    "Add draft"
+                                } else {
+                                    "Start writing"
+                                },
+                                move |view, window, cx| {
+                                    view.start_outline_chapter(slot, &book, &planned, window, cx);
+                                },
                                 cx,
                             ))
-                            .child(
-                                if let Some(editor) = editor.filter(|editor| {
-                                    first && editor.input.read(cx).focus().is_focused(window)
-                                }) {
-                                    with_manuscript_shortcuts(
-                                        self.live_editor(slot, editor, start, style, cx),
-                                        slot,
-                                        cx,
-                                    )
-                                    .into_any_element()
-                                } else if body.trim().is_empty() {
-                                    let path = path.clone();
-                                    self.manuscript_placeholder(
-                                        (slot, position),
-                                        &chapter.title,
-                                        "Not written yet",
-                                        "Start writing",
-                                        move |view, window, cx| {
-                                            view.start_editor(
-                                                slot,
-                                                path.clone(),
-                                                Some(start),
-                                                window,
-                                                cx,
-                                            );
-                                        },
-                                        cx,
-                                    )
-                                    .into_any_element()
-                                } else {
-                                    let body = self.reading_view(
-                                        slot,
-                                        path,
-                                        body,
-                                        ReadingMode::ClickToEdit {
-                                            start,
-                                            chapter: true,
-                                        },
-                                        style,
-                                        cx,
-                                    );
-                                    self.click_to_edit(slot, path, body, cx)
-                                },
-                            )
                             .into_any_element();
-                        VisibleChapter {
-                            child,
-                            selected: first && pane.selected_editor.as_ref() == Some(path),
-                        }
-                        .into_any_element()
-                    }),
-            )
+                    }
+                    ManuscriptItem::Chapter(index) => index,
+                };
+                let chapter = &chapters[index];
+                let Some(path) = &chapter.path else {
+                    return div()
+                        .text_color(colors.danger)
+                        .child(format!("Missing chapter: {}", chapter.title))
+                        .into_any_element();
+                };
+                let first = shown.insert(path.clone());
+                let editor = pane.editors.get(path);
+                let shared = self.other_editor(slot, path);
+                let entry = &vault.entries[path];
+                let saved = &entry.text;
+                let style = self.templates.renderer(entry).1.markdown(manuscript_style);
+                let text = editor.or(shared).map_or_else(
+                    || templates::without_binding(saved),
+                    |editor| editor.input.read(cx).text(),
+                );
+                let body = body_without_title(text, &[&chapter.title, &file_title(path)]);
+                let start = text.len() - body.len();
+                let child = column()
+                    .id(("chapter", index))
+                    .gap_3()
+                    .pt_3()
+                    .child(self.editable_document_title(slot, path, &chapter.title, false, cx))
+                    .child(
+                        if let Some(editor) = editor.filter(|editor| {
+                            first && editor.input.read(cx).focus().is_focused(window)
+                        }) {
+                            with_manuscript_shortcuts(
+                                self.live_editor(slot, editor, start, style, cx),
+                                slot,
+                                cx,
+                            )
+                            .into_any_element()
+                        } else if body.trim().is_empty() {
+                            let path = path.clone();
+                            self.manuscript_placeholder(
+                                (slot, position),
+                                &chapter.title,
+                                "Not written yet",
+                                "Start writing",
+                                move |view, window, cx| {
+                                    view.start_editor(slot, path.clone(), Some(start), window, cx);
+                                },
+                                cx,
+                            )
+                            .into_any_element()
+                        } else {
+                            let body = self.reading_view(
+                                slot,
+                                path,
+                                body,
+                                ReadingMode::ClickToEdit {
+                                    start,
+                                    chapter: true,
+                                },
+                                style,
+                                cx,
+                            );
+                            self.click_to_edit(slot, path, body, cx)
+                        },
+                    )
+                    .into_any_element();
+                VisibleChapter {
+                    child,
+                    selected: first && pane.selected_editor.as_ref() == Some(path),
+                }
+                .into_any_element()
+            }))
     }
 
     fn manuscript_placeholder(
@@ -677,6 +852,7 @@ impl Workspace {
                     heading
                         .truncate()
                         .cursor_text()
+                        .tooltip(Tooltip::text("Double-click to rename"))
                         .child(title.clone())
                         .on_click(cx.listener(move |view, event: &ClickEvent, window, cx| {
                             if event.click_count() == 2 {
@@ -748,13 +924,9 @@ impl Workspace {
         let colors = &cx.theme().colors;
         column()
             .id(("connections", slot))
-            .max_h(px(210.))
+            .min_h_0()
             .overflow_y_scroll()
-            .px_5()
-            .py_2()
-            .bg(colors.surface)
-            .border_b_1()
-            .border_color(colors.border)
+            .p_4()
             .child(
                 row()
                     .gap_3()
@@ -923,22 +1095,4 @@ impl Workspace {
                 )
             })
     }
-
-}
-
-pub(super) fn body_without_title<'a>(text: &'a str, titles: &[&str]) -> &'a str {
-    let text = &text[text_title_end(text)..];
-    if let Some((heading, body)) = text.split_once('\n')
-        && heading
-            .trim_end()
-            .strip_prefix("# ")
-            .is_some_and(|heading| {
-                titles
-                    .iter()
-                    .any(|title| heading.eq_ignore_ascii_case(title))
-            })
-    {
-        return body.trim_start_matches(['\n', '\r']);
-    }
-    text
 }

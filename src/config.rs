@@ -66,7 +66,7 @@ impl Preference {
             Self::Size => "Font size",
             Self::Leading => "Line height",
             Self::Measure => "Writing width",
-            Self::Sidebar => "Wiki sidebar width",
+            Self::Sidebar => "Sidebar width",
             Self::CornerRadius => "Corner radius",
             Self::Background => "Background",
             Self::SidebarColor => "Pane background",
