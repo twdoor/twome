@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentation — Twome</title>
+  <meta name="description" content="Install Twome, start your first draft, and learn how to organize Markdown files into manuscripts, outlines, and wikis.">
+  <link rel="icon" href="assets/twome_colored.svg">
+  <link rel="stylesheet" href="site.css">
+  <link rel="stylesheet" href="guide.css">
+  <script defer src="guide.js"></script>
+  <script src="site.js"></script>
+</head>
+<body id="top">
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="masthead">
+    <a class="brand" href="index.html"><img src="assets/twome_albedo.svg" alt="" width="48" height="48">Twome</a>
+    <nav id="main-nav" aria-label="Main">
+      <a href="index.html#features">Features</a>
+      <a href="guide.html" aria-current="page">Documentation</a>
+      <a href="https://github.com/twdoor/twome/releases">Releases</a>
+    </nav>
+    <div class="tools">
+      <a class="github" href="https://github.com/twdoor/twome" aria-label="Twome on GitHub">
+        <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .7a11.6 11.6 0 0 0-3.7 22.6c.6.1.8-.2.8-.5v-2.2c-3.3.7-4-1.4-4-1.4-.5-1.4-1.3-1.7-1.3-1.7-1.1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1.1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.8-1.6-2.6-.3-5.4-1.3-5.4-5.8 0-1.3.5-2.3 1.2-3.2-.1-.3-.5-1.5.2-3.1 0 0 1-.3 3.2 1.2a11 11 0 0 1 5.9 0c2.3-1.5 3.2-1.2 3.2-1.2.7 1.6.3 2.8.1 3.1.8.9 1.3 1.9 1.3 3.2 0 4.5-2.8 5.5-5.4 5.8.4.4.8 1.1.8 2.2v3.2c0 .3.2.6.8.5A11.6 11.6 0 0 0 12 .7Z"/></svg>
+        <span>GitHub</span>
+      </a>
+      <button type="button" class="theme icon-button" aria-label="Dark mode" aria-pressed="false">
+        <svg class="icon moon" aria-hidden="true" viewBox="0 0 24 24"><path d="M20.9 13A9 9 0 0 1 11 3a9 9 0 1 0 9.9 10Z"/></svg>
+        <svg class="icon sun" aria-hidden="true" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.5 1.5m11 11L19 19M5 19l1.5-1.5m11-11L19 5"/></svg>
+      </button>
+      <button type="button" class="menu icon-button" aria-label="Navigation menu" aria-controls="main-nav" aria-expanded="false">
+        <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><path d="M3 7h18M3 17h18"/></svg>
+      </button>
+    </div>
+  </header>
+  <main class="guide" id="main">
+    <aside>
+      <button type="button" class="contents-toggle" aria-expanded="false" aria-controls="contents">Search and browse the guide</button>
+      <div id="contents">
+        <label class="search">
+          <svg class="icon" aria-hidden="true" viewBox="0 0 24 24"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+          <input type="search" placeholder="Search the guide" aria-label="Search the guide" aria-controls="topics" autocomplete="off">
+          <kbd>/</kbd>
+        </label>
+        <p id="results" role="status"></p>
+        <nav id="topics" aria-label="Guide topics">
+          <div>
+            <h2>Getting started</h2>
+            <a href="#start">Your first draft</a>
+            <a href="#install">Install and update</a>
+            <a href="#vaults">Vaults and files</a>
+            <a href="#progress">Daily goals</a>
+          </div>
+          <div>
+            <h2>Writing</h2>
+            <a href="#editing">Editing and formatting</a>
+            <a href="#navigation">Search and split view</a>
+            <a href="#manuscripts">Manuscripts</a>
+            <a href="#outlines">Outlines</a>
+            <a href="#wiki">Wikis and links</a>
+            <a href="#math">Math and diagrams</a>
+          </div>
+          <div>
+            <h2>Personalization</h2>
+            <a href="#shortcuts">Keyboard shortcuts</a>
+            <a href="#appearance">Appearance</a>
+            <a href="#templates">Local templates</a>
+          </div>
+        </nav>
+      </div>
+    </aside>
+    <article>
+      <h1>Documentation</h1>
+      <p class="lead">Twome works directly with Markdown files. A folder of those files is called a <strong>vault</strong>. Each vault appears as a book in your library.</p>
+      <section id="start">
+        <h2>Your first draft</h2>
+        <ol>
+          <li><a href="#install">Install Twome</a> and open it from your application menu.</li>
+          <li>In the library, select <strong>Add vault</strong>. Choose <strong>Open folder</strong> for an existing project or <strong>New vault</strong> to start one.</li>
+          <li>On the vault overview, choose <strong>New text</strong>. Give it a title, such as <em>The Crossing</em>. Check the file path in the panel, then press <kbd>Enter</kbd>.</li>
+          <li>Start writing. Twome autosaves to the file in your vault. Press <kbd>Ctrl+S</kbd> to save immediately.</li>
+        </ol>
+        <p>When you’re ready for a second chapter, <a href="#manuscripts">create a manuscript</a> and attach the text you just wrote. You can keep editing it in either view.</p>
+      </section>
+
+      <section id="install">
+        <h2>Install and update</h2>
+        <p>The packaged release runs on x86-64 Linux with Wayland or X11. Choose the installer for an application menu entry, or use the portable AppImage.</p>
+        <h3>Install from a terminal</h3>
+        <p>Run this command as your regular user. It requires <code>curl</code>, <code>flock</code>, and <code>sha256sum</code>.</p>
+        <pre><code>curl -fsSLo install.sh https://github.com/twdoor/twome/releases/latest/download/install.sh &amp;&amp; sh install.sh</code></pre>
+        <p>The <a href="https://github.com/twdoor/twome/blob/main/install.sh">installer</a> checks the download, saves the app as <code>~/.local/bin/twome</code>, and registers a launcher. Add <code>~/.local/bin</code> to your <code>PATH</code> to open a vault from the terminal.</p>
+        <pre><code>twome "/path/to/your/vault"</code></pre>
+        <h3>Run a portable copy</h3>
+        <p>Download <a href="https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage">Twome-x86_64.AppImage</a>. In the folder where you saved it, make the file executable and run it.</p>
+        <pre><code>chmod +x Twome-x86_64.AppImage
+./Twome-x86_64.AppImage</code></pre>
+        <p>If FUSE is unavailable, run <code>APPIMAGE_EXTRACT_AND_RUN=1 ./Twome-x86_64.AppImage</code>. To add the portable copy to your application menu, run it with <code>--install-desktop</code> from its permanent location.</p>
+        <h3>Update an existing installation</h3>
+        <p>Open <strong>Settings → Updates</strong> to see your version and check for a release. <strong>Update</strong> replaces the AppImage after verification. Its folder must be writable. You can also rerun the installer for the latest stable version.</p>
+        <p>Enable <strong>Include prereleases</strong> to try test versions. For build instructions and Linux dependencies, see <a href="https://github.com/twdoor/twome#build-from-source">Build from source</a>.</p>
+      </section>
+
+      <section id="vaults">
+        <h2>Vaults and files</h2>
+        <p>In the library, drag books to rearrange them, create a shelf with <strong>New shelf</strong>, or right-click a book to change its cover color. Double-click a shelf title to rename it.</p>
+        <h3>Find and create files</h3>
+        <p>Open <strong>Files</strong> in the project sidebar. Double-click a file to open it. Use <strong>New file</strong> or <kbd>Ctrl+N</kbd> to create one in the current folder. You can change its type in the menu beside the panel title.</p>
+        <p>Choose <strong>Folder</strong> to search existing folders or enter a new path such as <code>Drafts/Act One</code>. Twome creates the folders when you create the document. Press <kbd>Ctrl+Enter</kbd> to create it from the optional starting text field.</p>
+        <h3>Move or recover files</h3>
+        <p>Select several items with Ctrl-click, or Shift-click to select a range. Drag the selection to a folder or right-click and choose <strong>Move to folder</strong>. Twome updates links that would break or point to the wrong file.</p>
+        <p>After confirmation, <strong>Delete file</strong> and <strong>Delete folder</strong> move items to <code>.twome/trash</code> inside your vault. Show hidden files in your file manager, find the copy by its original path, and move it back to restore it. Then choose <strong>Refresh vault from disk</strong>.</p>
+        <p><strong>Remove from library</strong> takes a book off your shelves and keeps its files on disk. Use <strong>Add vault → Open folder</strong> to bring it back.</p>
+        <h3>Use the same vault on another device</h3>
+        <p>Sync the entire folder with your preferred sync tool. Include the hidden <code>.twome</code> directory and any <code>.twome-category.toml</code> files. Cursor positions, recent documents, goals, and writing history travel with the vault. Each device keeps its own shelves, shortcuts, and appearance settings.</p>
+      </section>
+
+      <section id="progress">
+        <h2>Daily goals</h2>
+        <p>Open <strong>Overview</strong> and choose <strong>Set daily goal</strong> at the bottom. Each vault has its own target for net words added through saved edits. The count resets at local midnight.</p>
+        <p>The overview also shows consecutive days with saved work and the time the vault has been open and focused. Choose <strong>Continue writing</strong> to return to the last document and cursor position.</p>
+      </section>
+
+      <section id="editing">
+        <h2>Editing and formatting</h2>
+        <p>In a text or manuscript, select a passage and right-click to see formatting commands. Twome shows Markdown punctuation while you edit and hides it as you move on. Try <kbd>Ctrl+B</kbd> for bold or <kbd>Ctrl+I</kbd> for italics. Press the same shortcut again to remove the formatting.</p>
+        <p>With no selection, a formatting shortcut places a pair of marks around your cursor. Use the shortcut again to step past the closing mark. You can turn off automatic bracket and quote pairing in Settings.</p>
+        <h3>Paragraphs and scene breaks</h3>
+        <p>In a manuscript, press <kbd>Enter</kbd> for a paragraph, <kbd>Shift+Enter</kbd> for a single line break, or <kbd>Enter</kbd> twice for a scene break. Press <kbd>Backspace</kbd> immediately to undo the shortcut. In a regular text, one Enter starts a new line and two start a paragraph.</p>
+        <h3>Rename a document</h3>
+        <p>Double-click the title at the top of an open document or a chapter heading in the manuscript. Twome saves the new title inside the Markdown and keeps the filename stable. A chapter rename also updates its linked outline rows and manuscript labels.</p>
+      </section>
+
+      <section id="navigation">
+        <h2>Search and split view</h2>
+        <p>Press <kbd>Ctrl+Space</kbd> to open the Command panel. Type part of a title or path to find a document. Start with <code>&gt;</code> to search commands only. For example, type <code>&gt; split chapter</code> while drafting a manuscript.</p>
+        <p>Select <strong>Split</strong> in the top bar and choose a file to open beside your draft. You can also Ctrl-click a search result or an internal link. Drag the divider to adjust the panes, then choose <strong>Single pane</strong> to return.</p>
+        <img src="assets/split.webp" loading="lazy" width="2360" height="1280" alt="The Lake Orin wiki entry open beside the first chapter of The Far Shore">
+        <p>While writing, the toolbar and word count fade. Move your pointer to the top of the window or press <kbd>Esc</kbd> to bring them back. Use <kbd>Ctrl+Shift+B</kbd> to show or hide the project sidebar.</p>
+      </section>
+
+      <section id="manuscripts">
+        <h2>Manuscripts</h2>
+        <p>A manuscript holds an ordered list of links to chapter files. You can read and edit the whole draft in one continuous view. Changes go to the individual chapters.</p>
+        <ol>
+          <li>Choose <strong>New manuscript</strong> on the vault overview and enter a title.</li>
+          <li>Optionally choose an existing <strong>Outline</strong>. Leave <strong>No outline</strong> selected to draft freely. Choose <strong>Create</strong>.</li>
+          <li>Open <strong>Chapters</strong>. Choose <strong>New chapter</strong> to start a file or <strong>Attach file</strong> to bring in an existing draft. For an empty chapter or planned section, choose <strong>Start writing</strong>.</li>
+        </ol>
+        <img src="assets/writing.webp" loading="lazy" width="2360" height="1280" alt="A manuscript chapter open with the project sidebar showing its linked outline and wiki">
+        <h3>Navigate and rearrange chapters</h3>
+        <p>Pause at the left edge of the manuscript pane to peek at the chapter list, or click <strong>Chapters</strong> to keep it open. Press <kbd>Ctrl+J</kbd>, search by chapter number or title, and press <kbd>Enter</kbd> to jump. Press <kbd>Esc</kbd> to return to the draft.</p>
+        <p>Hover over a chapter number and drag its handle to reorder the chapter. Use the <strong>…</strong> menu on a row for chapter actions. If a file is missing, click the missing chapter to choose a replacement.</p>
+        <h3>Split a chapter or try another draft</h3>
+        <p>Place the cursor at the first sentence of the next chapter. Open the Command panel and run <strong>Split chapter at caret</strong>. Use <kbd>Ctrl+Z</kbd> to undo the split.</p>
+        <p>For a separate revision, use <strong>Duplicate manuscript with chapters</strong>. The copy has independent chapter files and shares the original outline. Links between the copied chapters point to the copies, while research links keep their original targets.</p>
+      </section>
+
+      <section id="outlines">
+        <h2>Outlines</h2>
+        <p>Choose <strong>New outline</strong> on the overview. Add a title and, if you like, paste a Markdown list into <strong>Starting sections</strong>. Each row can hold notes, a chapter link, and nested rows.</p>
+        <pre><code>- The Crossing
+  Mara remembers the summer she turned nine.
+- A Letter in Blue
+  - The envelope arrives
+  - A map of the lake</code></pre>
+        <p>Edit a title in place. Press <kbd>Enter</kbd> for the next row, <kbd>Alt+Enter</kbd> for a child row, and <kbd>Ctrl+Enter</kbd> to open notes. Removing a row also removes its child rows. Its linked chapter files stay on disk.</p>
+        <img src="assets/outline.webp" loading="lazy" width="2360" height="1280" alt="An outline with notes under each chapter and word counts for linked drafts">
+        <h3>Connect the outline to a manuscript</h3>
+        <p>Open the manuscript’s <strong>Chapters</strong> panel. From the menu beside its heading, choose <strong>Link outline</strong>. Twome associates chapters with uniquely matching rows. Use <strong>Assign outline row</strong> on an individual chapter to set or change the match.</p>
+        <p>Top-level sections with children appear as dividers. <strong>Apply outline order</strong> rearranges the matched chapters in this manuscript. <strong>Import chapters from outline</strong> adds files linked from unused rows. Each manuscript keeps its own order.</p>
+      </section>
+
+      <section id="wiki">
+        <h2>Wikis and links</h2>
+        <p>Select <strong>New wiki</strong> from the overview. Open the wiki and create categories such as <em>Places</em> and <em>Characters</em>. Choose <strong>New entry</strong> to add a page. Older vaults with a <code>Wiki/</code> folder still open as a wiki.</p>
+        <p>Give an entry a cover, aliases, and facts. For a place, try a <em>Region</em> fact. Set up a shared fact on a category overview to use it across entries in that category. Click a block to edit it, then press <kbd>Esc</kbd> or move to another block to see the rendered page.</p>
+        <img src="assets/wiki.webp" loading="lazy" width="2360" height="1280" alt="A wiki organized into Characters and Places, with a cover and facts on the Lake Orin page">
+        <h3>Link a scene to a wiki entry</h3>
+        <p>Type <code>[[</code> and choose an entry, or select a phrase and press <kbd>Ctrl+K</kbd>. Use a vertical bar to give the link a different label.</p>
+        <pre><code>We crossed [[Lake Orin]] at dawn.
+By nightfall, [[Lake Orin|the lake]] was still.</code></pre>
+        <p>Open <strong>Links</strong> to see connections. Expand <strong>Linked from</strong> for incoming links, <strong>Mentions</strong> for references, or <strong>Links to</strong> for destinations. Hover over a reference to preview it and click its card to open it. Inline tags such as <code>#research</code> are indexed too.</p>
+      </section>
+
+      <section id="math">
+        <h2>Math and diagrams</h2>
+        <p>Write inline LaTeX between single dollar signs or use double dollar signs on separate lines for a centered equation. Click an equation to reveal its source while editing.</p>
+        <pre><code>The area of a circle is $A = \pi r^2$.
+
+$$
+\int_0^1 x^2\,dx = \frac{1}{3}
+$$</code></pre>
+        <p>Use a fenced block labeled <code>mermaid</code> to draw a diagram. Click the diagram to return to its Markdown.</p>
+        <pre><code>```mermaid
+flowchart LR
+    Draft --&gt; Review --&gt; Publish
+```</code></pre>
+      </section>
+
+      <section id="shortcuts">
+        <h2>Keyboard shortcuts</h2>
+        <p>These are the default Linux bindings. Open <strong>Settings → Shortcuts</strong> to search by action or key. Click a shortcut to change it, or use <strong>+</strong> to add another. Press the new combination, then choose <strong>Save</strong>.</p>
+        <table>
+          <thead><tr><th>Action</th><th>Shortcut</th></tr></thead>
+          <tbody>
+            <tr><td>Command panel</td><td><kbd>Ctrl+Space</kbd></td></tr>
+            <tr><td>Settings</td><td><kbd>Ctrl+,</kbd></td></tr>
+            <tr><td>Toggle sidebar</td><td><kbd>Ctrl+Shift+B</kbd></td></tr>
+            <tr><td>New text</td><td><kbd>Ctrl+N</kbd></td></tr>
+            <tr><td>Open vault by path</td><td><kbd>Ctrl+O</kbd></td></tr>
+            <tr><td>Save changes</td><td><kbd>Ctrl+S</kbd></td></tr>
+            <tr><td>Search chapters</td><td><kbd>Ctrl+J</kbd></td></tr>
+            <tr><td>Insert link</td><td><kbd>Ctrl+K</kbd></td></tr>
+            <tr><td>Bold</td><td><kbd>Ctrl+B</kbd></td></tr>
+            <tr><td>Italic</td><td><kbd>Ctrl+I</kbd></td></tr>
+            <tr><td>Strikethrough</td><td><kbd>Ctrl+Shift+X</kbd></td></tr>
+            <tr><td>Highlight</td><td><kbd>Ctrl+Shift+H</kbd></td></tr>
+            <tr><td>Inline code</td><td><kbd>Ctrl+E</kbd></td></tr>
+            <tr><td>Undo</td><td><kbd>Ctrl+Z</kbd></td></tr>
+            <tr><td>Redo</td><td><kbd>Ctrl+Shift+Z</kbd> or <kbd>Ctrl+Y</kbd></td></tr>
+          </tbody>
+        </table>
+        <p>When a key is in use, <strong>Reassign</strong> moves it to the new action. <strong>Reset all</strong> restores the defaults after confirmation. The folder icon in Settings reveals your local <code>config.toml</code>. You can also edit its <code>[keybinds]</code> table. See the <a href="https://github.com/twdoor/twome/blob/main/config/config.toml">default configuration</a> for the action names.</p>
+      </section>
+
+      <section id="appearance">
+        <h2>Appearance</h2>
+        <p>Open <strong>Settings → Writing</strong> to preview the font, size, and line spacing for document text. Adjust the writing width to fit your preferred line length.</p>
+        <p>Under <strong>Appearance</strong>, choose the base theme and palette, set the default sidebar width, or adjust the corner radius. Enable <strong>Reduce motion</strong> for instant panels, stationary books on hover, and scrolling without easing.</p>
+        <p>On Linux, settings live in <code>$XDG_CONFIG_HOME/twome/config.toml</code>, usually <code>~/.config/twome/config.toml</code>. An optional <code>theme.toml</code> beside it overrides matching settings. Changes reload while Twome runs.</p>
+      </section>
+
+      <section id="templates">
+        <h2>Local templates</h2>
+        <p>Use a template to give each research note the same sections. In your Twome config directory, create a folder called <code>plugins/research-note</code>. Save these two UTF-8 files directly inside it.</p>
+        <h3>plugin.toml</h3>
+        <pre><code>version = 1
+id = "local.research-note"
+name = "research note"
+default_folder = "Research"</code></pre>
+        <p>Choose an ID with lowercase letters, digits, hyphens, or underscores in dot-separated parts. Start each part with a letter. Twome reserves the <code>twome.</code> prefix. Keep the ID stable if you rename the template.</p>
+        <h3>starter.md</h3>
+        <pre><code>## Question
+
+## Sources
+
+## Notes
+
+- **Status**: Draft
+- **Next step**:</code></pre>
+        <p>Twome adds the title from the creation form, so start sections at heading level two. Open the vault and choose <strong>Refresh vault from disk</strong>. Select <strong>New research note</strong> from the overview or Command panel.</p>
+        <h3>Optional styling</h3>
+        <p>Add <code>style.toml</code> beside the other files, then refresh again. This example groups sources in a card and turns the labeled bullets into editable fields.</p>
+        <pre><code>[sections.Sources]
+layout = "card"
+
+[sections.Notes]
+layout = "fields"
+tone = "accent"</code></pre>
+        <p>Section names must match the headings exactly. Starter changes apply to new documents. On a device without the plugin, existing notes appear in <strong>Texts</strong> and still open in the editor.</p>
+        <p>If the command is missing, check the plugin folder and the error message at the bottom of the window. Compare your files with the <a href="https://github.com/twdoor/twome/tree/main/examples/plugins/character-sheet">character sheet example</a>.</p>
+      </section>
+      <a class="text-link" href="#top">Back to the top</a>
+    </article>
+  </main>
+  <footer class="wrap">
+    <a class="brand" href="index.html"><img src="assets/twome_albedo.svg" alt="" width="38" height="38">Twome</a>
+    <a href="index.html#features">Features</a>
+    <a href="https://github.com/twdoor/twome/releases">Releases</a>
+    <a href="https://github.com/twdoor/twome">GitHub</a>
+  </footer>
+</body>
+</html>

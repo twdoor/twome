@@ -1,0 +1,355 @@
+@font-face {
+  font-family: "DM Sans";
+  src: url("assets/fonts/dm-sans-latin-wght-normal.woff2") format("woff2");
+  font-weight: 100 1000;
+  font-display: swap;
+}
+@font-face {
+  font-family: Newsreader;
+  src: url("assets/fonts/newsreader-latin-standard-normal.woff2") format("woff2");
+  font-weight: 200 800;
+  font-display: swap;
+}
+@font-face {
+  font-family: Newsreader;
+  src: url("assets/fonts/newsreader-latin-standard-italic.woff2") format("woff2");
+  font-style: italic;
+  font-weight: 200 800;
+  font-display: swap;
+}
+:root {
+  --paper: #faf4e8;
+  background: var(--paper);
+  --ink: #211f1a;
+  --soft: #534e46;
+  --accent: #b23d1b;
+  --line: #211f1a32;
+  --shade: #5133050b;
+  --serif: Newsreader, Georgia, serif;
+  --gutter: clamp(1.25rem, 6vw, 6rem);
+  scroll-behavior: smooth;
+  scroll-padding-top: 2rem;
+}
+:root.dark {
+  color-scheme: dark;
+  --paper: #1b1b1b;
+  --ink: #f9f2e5;
+  --soft: #c9c4bb;
+  --accent: #ff916a;
+  --line: #fcf3dc38;
+  --shade: #fff1da0d;
+}
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  background: var(--paper);
+  color: var(--ink);
+  font: 1rem/1.65 "DM Sans", sans-serif;
+  -webkit-font-smoothing: antialiased;
+}
+[hidden] { display: none !important }
+::selection { color: var(--ink); background: #e9714655 }
+a { color: inherit; text-underline-offset: .22em; text-decoration-thickness: 1px }
+a:hover { color: var(--accent) }
+button, input { font: inherit; color: inherit }
+button { padding: 0; border: 0; background: none; cursor: pointer }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 4px }
+img, svg { display: block; max-width: 100% }
+img { height: auto }
+.icon {
+  width: 1.25rem;
+  height: 1.25rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.75;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+.icon-button {
+  display: grid;
+  place-items: center;
+  width: 2.6rem;
+  height: 2.6rem;
+  border-radius: 50%;
+}
+.icon-button:hover { background: var(--shade); color: var(--accent) }
+h1, h2, h3, p { margin: 0 }
+h1, h2 {
+  font-family: var(--serif);
+  font-weight: 470;
+  line-height: 1.1;
+  letter-spacing: -.032em;
+  text-wrap: balance;
+}
+h2 { font-size: clamp(2.2rem, 4vw, 3.25rem) }
+p { color: var(--soft); text-wrap: pretty }
+.wrap { width: min(66rem, 100% - var(--gutter) * 2); margin: auto }
+.skip {
+  position: absolute;
+  top: -10rem;
+  left: 1rem;
+  z-index: 4;
+  padding: .5em 1em;
+  background: var(--paper);
+}
+.skip:focus { top: 1rem }
+
+/* Navigation */
+.masthead, .masthead nav, .tools, .brand, .github, footer {
+  display: flex;
+  align-items: center;
+}
+.masthead, footer {
+  font-size: .9625rem;
+  font-weight: 525;
+}
+.masthead {
+  position: relative;
+  z-index: 2;
+  justify-content: space-between;
+  width: min(78rem, 100% - var(--gutter) * 2);
+  margin: auto;
+  padding: 1.85rem 0;
+}
+.masthead a, footer a { text-decoration: none }
+.brand { gap: .4rem; font: 620 2.1rem/1 var(--serif); letter-spacing: -.036em }
+.brand img { margin-top: -.25rem }
+.dark .brand img { filter: brightness(1.5) saturate(.9) }
+.masthead nav { gap: clamp(1.5rem, 3vw, 3rem) }
+.masthead nav [aria-current] { color: var(--accent) }
+.github { gap: .5rem; min-height: 2.6rem }
+.github svg { width: 1.3rem }
+.theme { margin-right: -.55rem }
+.theme::before { content: ""; height: 1.25rem; width: 1px; background: var(--line); position: absolute; transform: translateX(-2.2rem) }
+.tools { gap: 2.25rem }
+.menu, .theme, .dark .theme .moon, :root:not(.dark) .theme .sun { display: none }
+.js .theme { display: grid }
+footer { border-top: 1px solid var(--line); gap: 2rem; padding: 2.4rem 0 3rem }
+footer .brand { margin-right: auto; font-size: 1.65rem }
+
+/* Opening spread */
+.home { isolation: isolate }
+.landscape {
+  position: absolute;
+  z-index: -1;
+  top: clamp(-4rem, 17.5rem - 16vw, 7rem);
+  left: 0;
+  width: 100%;
+  height: clamp(33rem, 50vw, 64rem);
+  background: url("assets/valley.webp") center / 100% 100% no-repeat;
+  mask-image: linear-gradient(transparent, black 14% 82%, transparent 100%);
+}
+.dark .landscape {
+  filter: invert(1) grayscale(.85) brightness(1.35);
+  mix-blend-mode: screen;
+  opacity: .66;
+}
+.intro { text-align: center; padding: clamp(3.2rem, 5.2vw, 5.2rem) 1rem 0 }
+.intro h1 {
+  font-size: clamp(3.4rem, 6.32vw, 6.75rem);
+  font-weight: 455;
+  line-height: 1.04;
+  letter-spacing: -.035em;
+}
+.intro em { font-weight: 435; color: var(--accent) }
+.intro p {
+  margin: .68rem auto 0;
+  max-width: 30em;
+  font-size: clamp(1.075rem, 1.45vw, 1.3rem);
+  line-height: 1.55;
+  letter-spacing: -.015em;
+  text-wrap: balance;
+}
+.actions { display: flex; justify-content: center; gap: .875rem; margin-top: 2rem }
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: .65rem;
+  border: 1px solid color-mix(in srgb, var(--ink) 43%, transparent);
+  background: color-mix(in srgb, var(--paper) 82%, transparent);
+  color: var(--ink);
+  padding: .83em 1.42em;
+  font-size: 1rem;
+  font-weight: 585;
+  text-decoration: none;
+  letter-spacing: -.015em;
+  border-radius: .65rem;
+  transition: background .2s, color .2s, transform .2s;
+}
+.primary { background: var(--ink); color: var(--paper); border-color: var(--ink) }
+.button:hover { color: var(--ink); background: var(--paper); border-color: var(--ink); transform: translateY(-2px) }
+.primary:hover { color: var(--paper); background: var(--accent); border-color: var(--accent) }
+.tour { width: min(62rem, 70%); margin: clamp(3.4rem, 4.65vw, 5.5rem) auto 0; text-align: center }
+.screen {
+  display: block;
+  position: relative;
+  width: 100%;
+  border-radius: clamp(.55rem, 1.2vw, 1rem);
+  background: #1a1b1b;
+  box-shadow: 0 2px 6px #19140b33, 0 16px 38px -12px #19140b46, 0 40px 90px -50px #19140b66;
+  cursor: zoom-in;
+}
+.screen img { border-radius: inherit }
+.screen::after { content: ""; position: absolute; inset: 0; border-radius: inherit; box-shadow: inset 0 0 0 1px #ffffff18 }
+.expand {
+  position: absolute;
+  bottom: 1.3rem;
+  right: 1.3rem;
+  color: white;
+  padding: .65rem;
+  background: #161615e6;
+  box-shadow: 0 0 0 1px #ffffff45;
+  border-radius: .5rem;
+  opacity: 0;
+  transition: opacity .2s;
+}
+.screen:hover .expand, .screen:focus-visible .expand { opacity: 1 }
+.views { display: none }
+.js .views { display: flex; justify-content: center; gap: clamp(.35rem, 1.5vw, 1.2rem); margin: 2.75rem 0 2.3rem }
+.views button {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: .5rem;
+  padding: .75rem 1rem;
+  border-bottom: 2px solid transparent;
+  color: var(--soft);
+  font-weight: 545;
+}
+.views button:hover, .views [aria-pressed="true"] { color: var(--accent); border-color: currentColor }
+.captions { margin-inline: auto; max-width: 37rem }
+.captions > div { margin-top: 2.3rem }
+.captions p, .install p { font-size: 1.1rem; text-wrap: balance; margin: .85rem auto 1.15rem }
+.text-link { font-weight: 600; color: var(--accent); text-decoration-color: color-mix(in srgb, var(--accent) 45%, transparent) }
+.text-link:hover { text-decoration-color: currentColor }
+.details {
+  margin-top: clamp(4rem, 7vw, 7rem);
+  padding: clamp(4rem, 7vw, 7rem) 0;
+  border-block: 1px solid var(--line);
+  display: grid;
+  grid-template-columns: 1.1fr 1fr;
+  align-items: center;
+  gap: 7%;
+}
+.details h2 { margin-bottom: 1.65rem }
+.details img { width: 100%; mix-blend-mode: multiply }
+.dark .details img { filter: invert(1) hue-rotate(180deg); mix-blend-mode: screen }
+details { border-top: 1px solid var(--line) }
+details[open] { padding-bottom: 1.4rem }
+summary { display: flex; justify-content: space-between; align-items: center; padding: 1.05rem 0; cursor: pointer; font-size: 1.125rem; font-weight: 600; letter-spacing: -.02em }
+summary::-webkit-details-marker { display: none }
+summary::after { content: "+"; font-size: 1.5rem; font-weight: 400; line-height: 1 }
+details[open] summary::after { content: "−" }
+summary:hover { color: var(--accent) }
+details p { margin: -.25rem 1rem .75rem 0 }
+.install { padding: clamp(4rem, 7vw, 7rem) 0; text-align: center }
+pre {
+  max-width: 100%;
+  font-size: .9rem;
+  line-height: 1.8;
+  padding: 1.25rem 5rem 1.25rem 1.25rem;
+  border-radius: .625rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #fbf3e8;
+  background: #242421;
+  position: relative;
+  text-align: left;
+}
+pre, code, kbd { font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace }
+.install pre { margin: 1.8rem auto 1.4rem; width: fit-content }
+.copy { position: absolute; top: .9rem; right: .85rem; font: 550 .875rem/1.5 "DM Sans", sans-serif; border: 1px solid #ffffff44; padding: .35rem .65rem; border-radius: .4rem }
+.copy:hover { background: #ffffff19 }
+dialog {
+  width: fit-content;
+  max-width: 96vw;
+  max-height: 96dvh;
+  background: none;
+  border: 0;
+  padding: 0;
+}
+dialog::backdrop { background: #0f0d0aeb }
+dialog form button { margin: 0 0 .4rem auto; color: white; background: #ffffff18 }
+.zoom { overflow: auto; border-radius: .75rem; max-height: calc(96dvh - 3rem); max-width: 96vw }
+.zoom button { display: block; outline-offset: -4px }
+.zoom img { width: min(96vw, 104rem, (96dvh - 3rem) * 1.84375); cursor: zoom-in }
+.zoom.large img { width: 2360px; max-width: none; cursor: zoom-out }
+body:has(dialog[open]) { overflow: hidden }
+
+@media (max-width: 62rem) {
+  .masthead { width: calc(100% - 3rem) }
+  .tour { width: 80% }
+  .intro p { max-width: 56vw }
+  .landscape { top: 9rem; height: 50vw }
+  .details { gap: 3% }
+  .views button { padding-inline: .5rem }
+}
+@media (max-width: 48rem) {
+  :root { --gutter: 1.35rem }
+  .masthead { padding: 1.25rem 0; width: calc(100% - 2.5rem); flex-wrap: wrap }
+  .brand { font-size: 1.8rem; gap: .35rem }
+  .brand img { width: 2.55rem }
+  .tools { gap: .35rem }
+  .theme { margin: 0 }
+  .theme::before, .github span, .js .masthead nav { display: none }
+  .github { justify-content: center; width: 2.6rem }
+  .js .menu { display: grid; margin-right: -.55rem }
+  .masthead nav { order: 3; width: 100%; justify-content: space-between; gap: .5rem; font-size: .925rem; padding-top: .8rem }
+  .js .masthead nav.open {
+    display: grid;
+    gap: 0;
+    position: absolute;
+    top: calc(100% - .4rem);
+    background: var(--paper);
+    border: 1px solid var(--line);
+    padding: .6rem;
+    border-radius: .75rem;
+    box-shadow: 0 15px 40px #261d1126;
+    justify-content: stretch;
+  }
+  .open a { padding: .8rem; border-radius: .5rem }
+  .open a:hover { background: var(--shade) }
+  .intro { padding-top: 2.75rem }
+  .intro h1 { font-size: 8.4vw }
+  .intro p { font-size: 1rem; max-width: 26rem }
+  .actions { margin-top: 1.5rem }
+  .button { font-size: .9375rem; padding: .8rem 1.1rem }
+  .intro { position: relative }
+  .landscape { top: auto; bottom: -39vw; height: 50vw }
+  .tour { width: 89%; margin-top: 20vw }
+  .js .views { margin: 1.75rem 0; gap: 1.5vw }
+  .views button { flex-direction: column; font-size: .875rem; padding: .55rem 1.8vw; gap: .25rem; white-space: nowrap }
+  .captions h2 { font-size: 2.1rem }
+  .captions p, .install p { font-size: 1rem; text-wrap: pretty }
+  .details { grid-template-columns: 1fr; gap: 2.5rem }
+  .details img { width: min(19rem, 75%); margin: auto }
+  footer { gap: 1.2rem; font-size: .9rem; flex-wrap: wrap }
+  footer .brand { width: 100% }
+  pre { font-size: .85rem; padding: 3.8rem 1rem 1rem }
+  .copy { top: .7rem }
+}
+@media (max-width: 34rem) {
+  .intro { padding-top: 2rem }
+  .intro h1 { font-size: clamp(3.4rem, 14.5vw, 4.8rem); max-width: 7em; line-height: .99; margin: 0 auto }
+  .intro p { max-width: 22rem; margin-top: 1.1rem; line-height: 1.55 }
+  .actions { gap: .6rem }
+  .button { padding: .78rem .93rem; gap: .45rem; font-size: .9rem }
+  .button .icon { width: 1.1rem }
+  .landscape { bottom: -44vw }
+  .tour { margin-top: 29vw; width: 92% }
+  .captions { padding: 0 .5rem }
+  .js .views { gap: .3rem; justify-content: space-evenly }
+  .views button { padding-inline: .22rem }
+  .expand { bottom: .7rem; right: .7rem; padding: .35rem }
+}
+@media (max-width: 24rem) {
+  .button { padding-inline: .72rem; font-size: .875rem }
+  .button .icon { display: none }
+  .views button { font-size: .8rem }
+  footer { gap: .8rem }
+}
+@media (prefers-reduced-motion: reduce) {
+  :root { scroll-behavior: auto }
+  * { transition: none !important }
+}
