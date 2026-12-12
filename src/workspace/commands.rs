@@ -5,8 +5,8 @@ use ely_core::{
     theme::{ActiveTheme, ControlSize},
 };
 use gpui::{
-    ClickEvent, Context, Div, FocusHandle, Keystroke, MouseButton, ParentElement, Role,
-    ScrollHandle, SharedString, Styled, Window, div, prelude::*, px,
+    ClickEvent, Context, Div, Keystroke, MouseButton, ParentElement, Role, SharedString, Styled,
+    Window, div, prelude::*, px,
 };
 
 use crate::{
@@ -18,32 +18,12 @@ use crate::{
 use super::{
     Form, Workspace,
     search::match_rank,
+    settings::Tab,
     tooltip::{IconButton, Tooltip},
     view::{
         Field, TOOLBAR_HEIGHT, column, icon, kind_icon, row, toolbar_panel, toolbar_panel_overlay,
     },
 };
-
-pub(super) struct CommandPanel {
-    focus: FocusHandle,
-    selected: usize,
-    scroll: ScrollHandle,
-}
-
-impl CommandPanel {
-    pub(super) fn new(focus: FocusHandle) -> Self {
-        Self {
-            focus,
-            selected: 0,
-            scroll: ScrollHandle::new(),
-        }
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.selected = 0;
-        self.scroll.set_offset(Default::default());
-    }
-}
 
 #[derive(Clone)]
 enum Target {
@@ -108,10 +88,16 @@ impl Workspace {
             } else {
                 self.action_label(&action)
             };
-            let Some(rank) = match_rank(&label, &query) else {
+            let mut details: Vec<_> = self.keybinds.for_action(&action).collect();
+            let rank = if action.matches_topic(&query)
+                || details.iter().any(|key| key.eq_ignore_ascii_case(&query))
+            {
+                (0, std::cmp::Reverse(0))
+            } else if let Some(rank) = match_rank(&label, &query) {
+                rank
+            } else {
                 continue;
             };
-            let mut details: Vec<_> = self.keybinds.for_action(&action).collect();
             let id = if let Action::Template(id) = &action {
                 details.insert(0, id);
                 format!("command-template/{id}")
@@ -129,13 +115,19 @@ impl Workspace {
                 },
             ));
         }
-        results.sort_by_key(|(rank, _)| *rank);
+        let formatting_first = query.is_empty() && self.search_panel.has_selection;
+        results.sort_by_key(|(rank, row)| {
+            let formatting =
+                matches!(&row.target,Target::Action(action) if Action::FORMATTING.contains(action));
+            (formatting_first && !formatting, *rank)
+        });
         results.into_iter().map(|(_, row)| row).collect()
     }
 
-    pub(super) fn command_panel_key(
+    pub(super) fn search_panel_key(
         &mut self,
         slot: usize,
+        form: Form,
         key: &Keystroke,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -145,21 +137,20 @@ impl Workspace {
         }
         match key.key.as_str() {
             "up" | "down" if !key.modifiers.modified() => {
-                let count = self
-                    .command_results(slot, self.form_input.read(cx).text())
-                    .len();
-                if count > 0 {
-                    let at = self.command_panel.selected.min(count - 1);
-                    let step = if key.key == "up" { count - 1 } else { 1 };
-                    self.command_panel.selected = (at + step) % count;
-                    self.command_panel
-                        .scroll
-                        .scroll_to_item(self.command_panel.selected);
-                    cx.notify();
-                }
+                let input = self.form_input.read(cx).text();
+                let count = if form == Form::Commands {
+                    self.command_results(slot, input).len()
+                } else {
+                    self.link_options(slot, form, input).len()
+                };
+                self.search_panel.step(count, key.key == "up");
+                cx.notify();
                 true
             }
-            "enter" if key.modifiers == gpui::Modifiers::secondary_key(cx) => {
+            "enter"
+                if form == Form::Commands
+                    && key.modifiers == gpui::Modifiers::secondary_key(cx) =>
+            {
                 self.run_selected_command(slot, true, window, cx);
                 true
             }
@@ -176,7 +167,7 @@ impl Workspace {
     ) {
         let results = self.command_results(slot, self.form_input.read(cx).text());
         let selected = self
-            .command_panel
+            .search_panel
             .selected
             .min(results.len().saturating_sub(1));
         if let Some(row) = results.into_iter().nth(selected) {
@@ -241,13 +232,16 @@ impl Workspace {
     fn action_available(&self, slot: usize, action: &Action) -> bool {
         use Action::*;
         let Some(vault) = &self.vault else {
-            return matches!(action, Palette | Settings | Browse | Open | NewVault);
+            return matches!(
+                action,
+                Palette | Settings | Shortcuts | Appearance | Browse | Open | NewVault
+            );
         };
         let pane = &self.panes[slot];
         match action {
-            Palette | Settings | Browse | Open | NewVault | Sidebar | Split | Save | Files
-            | Refresh | Home | Library | NewText | NewManuscript | NewOutline | NewEntry
-            | NewWiki | NewFolder => true,
+            Palette | Settings | Shortcuts | Appearance | Browse | Open | NewVault | Sidebar
+            | Split | Save | Files | Refresh | Home | Library | NewText | NewManuscript
+            | NewOutline | NewEntry | NewWiki | NewFolder => true,
             Template(id) => self.templates.local().any(|(_, t)| t.id == *id),
             Swap => self.split,
             Back => !pane.history.is_empty(),
@@ -304,7 +298,12 @@ impl Workspace {
                 && (key.key == "z" || (!cfg!(target_os = "macos") && key.key == "y" && !m.shift));
         };
         let allowed = match action {
-            Action::Palette | Action::Settings | Action::Save | Action::Open => true,
+            Action::Palette
+            | Action::Settings
+            | Action::Appearance
+            | Action::Shortcuts
+            | Action::Save
+            | Action::Open => true,
             Action::NewText => !self.form.is_some_and(|(_, form)| form.file_creation()),
             Action::Bold
             | Action::Italic
@@ -341,7 +340,7 @@ impl Workspace {
         }
     }
 
-    fn run_action(
+    pub(super) fn run_action(
         &mut self,
         slot: usize,
         action: Action,
@@ -352,6 +351,8 @@ impl Workspace {
         match action {
             Palette => self.toggle_command_panel(window, cx),
             Settings => self.show_form(slot, Form::Settings, window, cx),
+            Shortcuts => self.open_settings_tab(Tab::Shortcuts, window, cx),
+            Appearance => self.open_settings_tab(Tab::Appearance, window, cx),
             Sidebar => self.toggle_sidebar(window, cx),
             Split => self.toggle_split(window, cx),
             Swap => self.swap_panes(window, cx),
@@ -440,16 +441,60 @@ impl Workspace {
         window: &Window,
         cx: &Context<Self>,
     ) -> Div {
-        let colors = &cx.theme().colors;
         let query = self.form_input.read(cx).text();
         let commands_only = query.trim_start().starts_with('>');
         let results = self.command_results(slot, query);
         let selected = self
-            .command_panel
+            .search_panel
             .selected
             .min(results.len().saturating_sub(1));
         let has_files = self.vault.is_some() && !commands_only;
         let viewport = f32::from(window.viewport_size().height);
+
+        let file = results
+            .get(selected)
+            .is_some_and(|result| matches!(result.target, Target::Document(_)));
+        let colors = &cx.theme().colors;
+        let hint = if results.is_empty() {
+            "Try a title, an action or a shortcut"
+        } else if file && window.viewport_size().width > px(550.) {
+            if cfg!(target_os = "macos") {
+                "Enter to open    ⌘ Enter to open beside"
+            } else {
+                "Enter to open    Ctrl+Enter to open beside"
+            }
+        } else if query.is_empty() && self.search_panel.has_selection {
+            "Format the selection or search for a command"
+        } else if has_files {
+            "Type > to show commands only"
+        } else {
+            "↑ ↓ to choose    Enter to run"
+        };
+        let footer =
+            row()
+                .justify_between()
+                .px_3()
+                .py_1()
+                .gap_2()
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(colors.fg_muted)
+                        .child(hint),
+                )
+                .child(div().debug_selector(|| "command-shortcuts".into()).child(
+                    super::view::button(
+                        "command-shortcuts",
+                        "Shortcuts",
+                        IconName::Keyboard,
+                        cx,
+                        |view, window, cx| {
+                            view.open_settings_tab(Tab::Shortcuts, window, cx);
+                        },
+                    ),
+                ));
 
         let header = row()
             .px_3()
@@ -487,10 +532,12 @@ impl Workspace {
             column()
                 .id("command-results")
                 .role(Role::ListBox)
-                .max_h(px((viewport * 0.55).min(350.)))
+                .max_h(px((viewport * 0.55)
+                    .min(350.)
+                    .min((viewport - 195.).max(60.))))
                 .p_2()
                 .overflow_y_scroll()
-                .track_scroll(&self.command_panel.scroll)
+                .track_scroll(&self.search_panel.scroll)
                 .when(results.is_empty(), |list| {
                     list.child(div().px_3().py_4().text_color(colors.fg_muted).child(
                         if has_files {
@@ -527,7 +574,7 @@ impl Workspace {
                 )
             })
             .child(
-                FocusScope::new(&self.command_panel.focus)
+                FocusScope::new(&self.search_panel.focus)
                     .trap()
                     .relative()
                     .w_full()
@@ -542,7 +589,8 @@ impl Workspace {
                                 .aria_label("Command panel")
                                 .occlude()
                                 .child(header)
-                                .child(list),
+                                .child(list)
+                                .child(footer),
                             cx,
                         ),
                     ),
@@ -580,8 +628,8 @@ impl Workspace {
             .rounded(corner_radius(cx))
             .when(selected, |line| line.bg(colors.selection))
             .on_mouse_move(cx.listener(move |view, _, _, cx| {
-                if view.command_panel.selected != index {
-                    view.command_panel.selected = index;
+                if view.search_panel.selected != index {
+                    view.search_panel.selected = index;
                     cx.notify();
                 }
             }))

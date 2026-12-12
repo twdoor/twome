@@ -545,6 +545,7 @@ impl Workspace {
             }
             if self.form.is_none()
                 && self.context_menu.is_none()
+                && self.appearance.layout.auto_pairs
                 && editor.pairs.borrow_mut().key(key, &editor.input, cx)
             {
                 pane.enter = None;

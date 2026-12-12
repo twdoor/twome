@@ -50,6 +50,8 @@ fn settings_color_picker_floats_over_palette(cx: &mut TestAppContext) {
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     cx.dispatcher.advance_clock(Duration::from_millis(120));
     app.update(|window, cx| window.simulate_next_frame(cx));
+    let tab = app.debug_bounds("settings-appearance").unwrap();
+    app.simulate_click(tab.center(), gpui::Modifiers::default());
     let swatch = app.debug_bounds("settings-swatch-Background").unwrap();
     let next_row = app.debug_bounds("settings-color-Pane background").unwrap();
     app.simulate_click(swatch.center(), gpui::Modifiers::default());
@@ -128,6 +130,8 @@ fn settings_reduce_motion_is_live_and_survives_theme_changes(cx: &mut TestAppCon
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     cx.dispatcher.advance_clock(Duration::from_millis(150));
     app.update(|window, cx| window.simulate_next_frame(cx));
+    let tab = app.debug_bounds("settings-appearance").unwrap();
+    app.simulate_click(tab.center(), gpui::Modifiers::default());
     let switch = app.debug_bounds("settings-reduce-motion").unwrap();
     app.simulate_click(switch.center(), gpui::Modifiers::default());
     app.update(|_, cx| assert!(cx.reduce_motion()));
@@ -162,6 +166,8 @@ fn settings_corner_radius_applies_and_persists(cx: &mut TestAppContext) {
     let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
     cx.dispatcher.advance_clock(Duration::from_millis(120));
     app.update(|window, cx| window.simulate_next_frame(cx));
+    let tab = app.debug_bounds("settings-appearance").unwrap();
+    app.simulate_click(tab.center(), gpui::Modifiers::default());
     let slider = app.debug_bounds("settings-slider-Corner radius").unwrap();
     app.simulate_click(slider.center(), gpui::Modifiers::default());
     cx.simulate_keystrokes(handle.into(), "home");
@@ -4778,6 +4784,172 @@ fn live_shortcuts_keep_the_last_valid_map_and_allow_unbinding_undo(cx: &mut Test
         .update(cx, |view, _, cx| {
             assert!(view.binding_error.is_none());
             assert_eq!(field.read(cx).text(), "*Draft*");
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn writing_menu_respects_word_selection_focus_and_command_order(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let draft = Vault::open(dir.path())
+        .unwrap()
+        .create(Kind::Text, "Draft")
+        .unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(Some(dir.path().into()), config.path().into(), window, cx)
+    });
+    let field = handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, draft, window, cx);
+            let field = view.panes[0].writing_input().unwrap().clone();
+            field.update(cx, |input, cx| {
+                input.set_text("The café opens.\n\nTomorrow.", cx)
+            });
+            field
+        })
+        .unwrap();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    app.update(|window, cx| window.simulate_next_frame(cx));
+    let position = handle
+        .update(cx, |view, _, _| {
+            view.panes[0]
+                .editor()
+                .unwrap()
+                .visual
+                .caret(6)
+                .unwrap()
+                .center()
+        })
+        .unwrap();
+    let modifiers = gpui::Modifiers::default();
+    let select = |app: &mut gpui::VisualTestContext, click_count| {
+        app.simulate_event(gpui::MouseDownEvent {
+            position,
+            modifiers,
+            button: gpui::MouseButton::Left,
+            click_count,
+            first_mouse: false,
+        });
+        app.simulate_event(gpui::MouseUpEvent {
+            position,
+            modifiers,
+            button: gpui::MouseButton::Left,
+            click_count,
+        });
+    };
+    select(&mut app, 3);
+    cx.update(|cx| assert_eq!(field.read(cx).selection(), 0..16));
+    select(&mut app, 2);
+    cx.update(|cx| assert_eq!(field.read(cx).selection(), 4..9));
+    right_click(&mut app, position);
+    assert!(app.debug_bounds("writing-menu").is_some());
+    cx.simulate_keystrokes(handle.into(), "escape");
+    app.update(|window, cx| {
+        assert!(field.read(cx).focus().is_focused(window));
+        assert_eq!(field.read(cx).selection(), 4..9);
+    });
+    right_click(&mut app, position);
+    cx.simulate_keystrokes(handle.into(), "down enter");
+    cx.update(|cx| assert_eq!(field.read(cx).text(), "The *café* opens.\n\nTomorrow."));
+    cx.simulate_keystrokes(handle.into(), "ctrl-space enter");
+    cx.update(|cx| assert_eq!(field.read(cx).text(), "The ***café*** opens.\n\nTomorrow."));
+    cx.simulate_keystrokes(handle.into(), "ctrl-space");
+    cx.simulate_input(handle.into(), "ctrl+b");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    cx.update(|cx| assert_eq!(field.read(cx).text(), "The *café* opens.\n\nTomorrow."));
+}
+
+#[gpui::test]
+fn link_picker_navigates_multiple_results_and_uses_selected_words(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(dir.path()).unwrap();
+    let draft = vault.create(Kind::Text, "Draft").unwrap();
+    vault.create(Kind::Text, "Amber").unwrap();
+    let note = vault.create(Kind::Text, "Brook").unwrap();
+    let person = vault.create(Kind::Wiki, "Claire").unwrap();
+    let alias = vault
+        .wikilink_with_label(&draft, &person, Some("the river"))
+        .unwrap();
+    assert_eq!(
+        vault
+            .link_with_selection(&draft, &person, " the river ")
+            .unwrap(),
+        format!(" {alias} ")
+    );
+    assert!(
+        vault
+            .link_with_selection(&draft, &note, "two\nlines")
+            .is_err()
+    );
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(Some(dir.path().into()), config.path().into(), window, cx)
+    });
+    let field = handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, draft, window, cx);
+            let field = view.panes[0].writing_input().unwrap().clone();
+            field.update(cx, |input, cx| {
+                input.set_text("To the river today.", cx);
+                input.select(2..13, cx);
+            });
+            field
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "ctrl-k down enter");
+    cx.update(|cx| assert_eq!(field.read(cx).text(), "To [the river](Brook%2Emd) today."));
+    cx.simulate_keystrokes(handle.into(), "ctrl-z ctrl-k down");
+    cx.simulate_input(handle.into(), "clr");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    cx.update(|cx| assert_eq!(field.read(cx).text(), format!("To {alias} today.")));
+}
+
+#[gpui::test]
+fn writing_preferences_survive_tab_changes_and_palette_routes(cx: &mut TestAppContext) {
+    let config = tempfile::tempdir().unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(540.), px(640.)), |window, cx| {
+        Workspace::with_config_dir(None, config.path().into(), window, cx)
+    });
+    cx.simulate_keystrokes(handle.into(), "ctrl-,");
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let advance = |app: &mut gpui::VisualTestContext, cx: &mut TestAppContext| {
+        cx.dispatcher.advance_clock(Duration::from_millis(180));
+        app.update(|window, cx| window.simulate_next_frame(cx));
+    };
+    advance(&mut app, cx);
+    assert!(app.debug_bounds("writing-sample").is_some());
+    assert!(app.debug_bounds("settings-swatch-Background").is_none());
+    for name in [
+        "settings-auto-pairs",
+        "settings-writing-hints",
+        "settings-appearance",
+    ] {
+        let control = app.debug_bounds(name).unwrap();
+        app.simulate_click(control.center(), gpui::Modifiers::default());
+    }
+    let layout = Appearance::load(config.path()).unwrap().layout;
+    assert!(!layout.auto_pairs && !layout.writing_hints);
+    assert!(app.debug_bounds("settings-swatch-Background").is_some());
+    cx.simulate_keystrokes(handle.into(), "escape ctrl-space");
+    advance(&mut app, cx);
+    let shortcut = app.debug_bounds("command-shortcuts").unwrap();
+    app.simulate_click(shortcut.center(), gpui::Modifiers::default());
+    handle
+        .update(cx, |view, window, cx| {
+            assert_eq!(view.settings_tab, settings::Tab::Shortcuts);
+            assert!(view.form_input.read(cx).focus().is_focused(window));
+        })
+        .unwrap();
+    cx.simulate_keystrokes(handle.into(), "escape ctrl-space");
+    cx.simulate_input(handle.into(), "theme");
+    cx.simulate_keystrokes(handle.into(), "enter");
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(view.settings_tab, settings::Tab::Appearance)
         })
         .unwrap();
 }

@@ -692,15 +692,36 @@ impl Vault {
     }
 
     pub fn wiki_link_between(&self, from: &Path, to: &Path) -> Result<String> {
-        if self
-            .entries
-            .get(to)
-            .is_some_and(|entry| entry.kind == Kind::Wiki)
-        {
-            self.wikilink(from, to)
+        self.link_with_selection(from, to, "")
+    }
+
+    pub(crate) fn link_with_selection(
+        &self,
+        from: &Path,
+        to: &Path,
+        selection: &str,
+    ) -> Result<String> {
+        let entry = self.entries.get(to).context("The linked file is missing")?;
+        let label = selection.trim();
+        ensure!(
+            !label.contains(['\n', '\r']),
+            "Select a single line of text for the link"
+        );
+        let link = if label.is_empty() {
+            if entry.kind == Kind::Wiki {
+                self.wikilink(from, to)?
+            } else {
+                self.link_between(from, to)?
+            }
+        } else if entry.kind == Kind::Wiki {
+            self.wikilink_with_label(from, to, Some(label))?
         } else {
-            self.link_between(from, to)
+            markdown_link(label, &relative_url(from, to))
+        };
+        if label.is_empty() {
+            return Ok(link);
         }
+        Ok(selection.replacen(label, &link, 1))
     }
 
     pub fn wikilink(&self, from: &Path, to: &Path) -> Result<String> {

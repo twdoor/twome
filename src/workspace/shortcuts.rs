@@ -20,7 +20,6 @@ use gpui::{Context, Div, Keystroke, ScrollHandle, Window, div, prelude::*, px};
 
 #[derive(Default)]
 pub(super) struct ShortcutSettings {
-    pub active: bool,
     pub scroll: ScrollHandle,
     edit: Option<Edit>,
     error: Option<String>,
@@ -160,60 +159,6 @@ impl Workspace {
         true
     }
 
-    pub(super) fn settings_tabs(&self, cx: &Context<Self>) -> Div {
-        row().gap_1().children(
-            [
-                (
-                    "settings-appearance",
-                    "Appearance",
-                    IconName::Settings,
-                    false,
-                ),
-                ("settings-shortcuts", "Shortcuts", IconName::Keyboard, true),
-            ]
-            .map(|(id, label, glyph, active)| {
-                div().debug_selector(move || id.into()).child(
-                    Button::new(id, label)
-                        .icon(glyph)
-                        .size(ControlSize::Md)
-                        .variant(if self.shortcuts.active == active {
-                            ButtonVariant::Subtle
-                        } else {
-                            ButtonVariant::Ghost
-                        })
-                        .on_click(cx.listener(move |view, _, window, cx| {
-                            if view.shortcuts.active == active {
-                                return;
-                            }
-                            view.settings_picker = None;
-                            view.shortcuts = ShortcutSettings {
-                                active,
-                                ..Default::default()
-                            };
-                            view.form_input.update(cx, |field, cx| {
-                                field.set_text("", cx);
-                                field.set_placeholder(
-                                    if active {
-                                        "Search actions or shortcuts"
-                                    } else {
-                                        "Search fonts"
-                                    },
-                                    cx,
-                                );
-                            });
-                            let focus = if active {
-                                view.form_input.read(cx).focus().clone()
-                            } else {
-                                view.focus.clone()
-                            };
-                            window.focus(&focus, cx);
-                            cx.notify();
-                        })),
-                )
-            }),
-        )
-    }
-
     fn shortcut_controls(&self, cx: &Context<Self>) -> Div {
         let colors = &cx.theme().colors;
         let Some(edit) = &self.shortcuts.edit else {
@@ -343,7 +288,8 @@ impl Workspace {
             let label = self.action_label(&action);
             let name = action.name();
             let keys = self.keybinds.for_action(&action);
-            if !label.to_lowercase().contains(&query)
+            if !action.matches_topic(&query)
+                && !label.to_lowercase().contains(&query)
                 && !name.contains(&query)
                 && !action.group().to_lowercase().contains(&query)
                 && !self

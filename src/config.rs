@@ -39,6 +39,8 @@ pub enum Preference {
     Sidebar,
     CornerRadius,
     ReduceMotion,
+    WritingHints,
+    AutoPairs,
     Background,
     SidebarColor,
     Surface,
@@ -72,6 +74,8 @@ impl Preference {
             Self::Sidebar => "Sidebar width",
             Self::CornerRadius => "Corner radius",
             Self::ReduceMotion => "Reduce motion",
+            Self::WritingHints => "Show writing hints",
+            Self::AutoPairs => "Pair brackets, quotes and Markdown marks",
             Self::Background => "Background",
             Self::SidebarColor => "Pane background",
             Self::Surface => "Surface",
@@ -93,6 +97,8 @@ impl Preference {
             Self::Sidebar => ("layout", "sidebar_width"),
             Self::CornerRadius => ("layout", "corner_radius"),
             Self::ReduceMotion => ("layout", "reduce_motion"),
+            Self::WritingHints => ("layout", "writing_hints"),
+            Self::AutoPairs => ("layout", "auto_pairs"),
             Self::Background => ("colors", "background"),
             Self::SidebarColor => ("colors", "sidebar"),
             Self::Surface => ("colors", "surface"),
@@ -137,6 +143,8 @@ impl Typography {
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct Layout {
+    pub writing_hints: bool,
+    pub auto_pairs: bool,
     pub reduce_motion: bool,
     pub corner_radius: f32,
     pub sidebar_width: f32,
@@ -694,7 +702,9 @@ pub fn write_preference(
     let (table, key) = preference.key();
     let mut minimum_line_height = None;
     let value = match preference {
-        Preference::ReduceMotion => toml_edit::value(input.parse::<bool>()?),
+        Preference::ReduceMotion | Preference::WritingHints | Preference::AutoPairs => {
+            toml_edit::value(input.parse::<bool>()?)
+        }
         Preference::Font => {
             ensure!(!input.is_empty(), "Enter a font family");
             toml_edit::value(input)

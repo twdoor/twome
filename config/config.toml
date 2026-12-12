@@ -11,6 +11,8 @@ writing_size = 17.0
 line_height = 29.0
 
 [appearance.layout]
+writing_hints = true
+auto_pairs = true
 reduce_motion = false
 corner_radius = 6.0
 sidebar_width = 224.0

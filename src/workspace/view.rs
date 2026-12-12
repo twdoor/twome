@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::Path, rc::Rc};
 
 use ely_core::{
     buttons::{Button, ButtonVariant},
-    forms::{Slider, Switch, TextInput, hex},
+    forms::TextInput,
     layout::ScrollArea,
     primitives::{FocusScope, Icon, IconName},
     theme::{ActiveTheme, ControlSize, IconSize, TextSize},
@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
     actions::Action,
-    config::{self, Preference, corner_radius},
+    config::corner_radius,
     vault::{Kind, Vault, body_without_title, file_title, wiki_body, wiki_title},
 };
 
@@ -605,8 +605,8 @@ impl Workspace {
     fn workspace_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
         let modifiers = event.keystroke.modifiers;
-        if key == "escape" && !modifiers.modified() && self.context_menu.take().is_some() {
-            cx.notify();
+        if key == "escape" && !modifiers.modified() && self.dismiss_context_menu(window, cx) {
+            // Return focus to the editor that opened the menu.
         } else if key == "escape" && !modifiers.modified() && self.creation_fields.picker.is_some()
         {
             self.close_creation_picker(window, cx);
@@ -1323,18 +1323,11 @@ impl Workspace {
             Form::ImageAlt => "Edit image alt text".to_owned(),
             _ => unreachable!("outline fields render in their rows"),
         };
-        let picker = matches!(
-            form,
-            Form::Attach(_) | Form::InsertLink | Form::LinkOutline | Form::RelinkChapter(_)
-        );
+        let picker = form.picks_document();
         let settings = form == Form::Settings;
         let choice = matches!(form, Form::Files | Form::AssignOutlineRow(_));
         let body = column().px_5().py_4().gap_3();
         let body = match form {
-            Form::Settings if self.shortcuts.active => body.pt_1().pb_3().child(self.shortcuts_view(
-                (f32::from(window.viewport_size().height) - 154.).max(120.),
-                cx,
-            )),
             Form::Settings => body.pt_1().pb_3().child(self.settings_view(
                 (f32::from(window.viewport_size().height) - 154.).max(120.),
                 cx,
@@ -1377,7 +1370,7 @@ impl Workspace {
                     div().text_color(colors.fg_muted).child("Chapters attached to this outline will be added to the manuscript.")
                 ))
                 .child(Field::new(&self.form_input))
-                .when(picker, |body| body.child(self.picker_results(slot, form, cx))),
+                .when(picker, |body| body.child(self.picker_results(slot, form, window, cx))),
         };
         div()
             .absolute()
@@ -1406,7 +1399,7 @@ impl Workspace {
                         panel.debug_selector(|| "vault-files-panel".into())
                     })
                     .max_w(px(match form {
-                        Form::Settings => 530.,
+                        Form::Settings => 584.,
                         Form::Files => 690.,
                         _ if picker => 550.,
                         _ => 460.,
@@ -1417,7 +1410,7 @@ impl Workspace {
                             .py_3()
                             .justify_between()
                             .child(match form {
-                                Form::Settings => self.settings_tabs(cx),
+                                Form::Settings => self.settings_tabs(window, cx),
                                 Form::New(key) => self.creation_heading(key, cx),
                                 _ => div()
                                     .text_size(px(16.))
@@ -1535,13 +1528,24 @@ impl Workspace {
             .into_any_element()
     }
 
-    fn picker_results(&self, slot: usize, form: Form, cx: &Context<Self>) -> impl IntoElement {
+    fn picker_results(
+        &self,
+        slot: usize,
+        form: Form,
+        window: &Window,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
         let matches = self.link_options(slot, form, self.form_input.read(cx).text());
         let vault = self.vault.as_ref().unwrap();
         column()
             .id("popup-results")
-            .max_h(px(250.))
+            .role(gpui::Role::ListBox)
+            .aria_label("Matching documents")
+            .max_h(px(
+                (f32::from(window.viewport_size().height) - 250.).clamp(72., 290.)
+            ))
             .overflow_y_scroll()
+            .track_scroll(&self.search_panel.scroll)
             .when(matches.is_empty(), |list| {
                 list.child(
                     div()
@@ -1550,7 +1554,8 @@ impl Workspace {
                         .child("No matching documents."),
                 )
             })
-            .children(matches.into_iter().map(|path| {
+            .children(matches.into_iter().enumerate().map(|(index, path)| {
+                let selected = index == self.search_panel.selected;
                 let entry = &vault.entries[&path];
                 self.pick_row(
                     format!("picker/{}", path.display()),
@@ -1559,6 +1564,17 @@ impl Workspace {
                     Some(path.to_string_lossy().into_owned()),
                     cx,
                 )
+                .role(gpui::Role::ListBoxOption)
+                .aria_selected(selected)
+                .rounded(corner_radius(cx))
+                .flex_shrink_0()
+                .when(selected, |row| row.bg(cx.theme().colors.selection))
+                .on_mouse_move(cx.listener(move |view, _, _, cx| {
+                    if view.search_panel.selected != index {
+                        view.search_panel.selected = index;
+                        cx.notify();
+                    }
+                }))
                 .debug_selector({
                     let path = path.clone();
                     move || format!("picker/{}", path.display())
@@ -1567,226 +1583,5 @@ impl Workspace {
                     view.choose_link(slot, form, path.clone(), window, cx);
                 }))
             }))
-    }
-
-    fn settings_view(&self, max_height: f32, cx: &Context<Self>) -> impl IntoElement {
-        let colors = &cx.theme().colors;
-        let workspace = cx.weak_entity();
-        let typography = &self.appearance.typography;
-        let settings = column()
-            .pr_3()
-            .pb_2()
-            .gap_4()
-            .child(
-                row()
-                    .justify_between()
-                    .child(small_label("Base theme", colors.fg))
-                    .child(
-                        row()
-                            .gap_1()
-                            .children([("Dark", true), ("Light", false)].map(|(label, dark)| {
-                                Button::new(label, label)
-                                    .icon(if dark { IconName::Moon } else { IconName::Sun })
-                                    .size(ControlSize::Md)
-                                    .variant(if self.appearance.is_dark() == dark {
-                                        ButtonVariant::Subtle
-                                    } else {
-                                        ButtonVariant::Ghost
-                                    })
-                                    .on_click(cx.listener(move |view, _, _, cx| {
-                                        match config::write_preset(&view.config_dir, dark) {
-                                            Ok(appearance) => {
-                                                view.form_error = None;
-                                                view.update_theme(Ok(appearance), cx);
-                                                cx.notify();
-                                            }
-                                            Err(error) => view.set_status(error, cx),
-                                        }
-                                    }))
-                            })),
-                    ),
-            )
-            .child(
-                column()
-                    .gap_2()
-                    .child(
-                        row()
-                            .justify_between()
-                            .gap_2()
-                            .child(Preference::Font.label())
-                            .child(
-                                div()
-                                    .w(px(224.))
-                                    .min_w_0()
-                                    .child(self.settings_trigger(Preference::Font, cx)),
-                            ),
-                    )
-                    .child(
-                        column()
-                            .debug_selector(|| "writing-sample".into())
-                            .rounded(corner_radius(cx))
-                            .bg(colors.sunken)
-                            .px_4()
-                            .h(px(92.))
-                            .flex_none()
-                            .justify_center()
-                            .overflow_hidden()
-                            .font_family(cx.theme().font_family.clone())
-                            .text_size(px(typography.writing_size))
-                            .line_height(px(typography.line_height))
-                            .child(div().truncate().child("The last train came at dusk."))
-                            .child(div().truncate().child("Its windows held the sky.")),
-                    )
-                    .children(
-                        [
-                            (
-                                Preference::Size,
-                                self.appearance.typography.writing_size,
-                                12.,
-                                32.,
-                                1.,
-                            ),
-                            (
-                                Preference::Leading,
-                                self.appearance.typography.line_height,
-                                self.appearance.typography.writing_size,
-                                56.,
-                                1.,
-                            ),
-                            (
-                                Preference::Measure,
-                                self.appearance.layout.writing_width,
-                                340.,
-                                1100.,
-                                10.,
-                            ),
-                            (
-                                Preference::Sidebar,
-                                self.appearance.layout.sidebar_width,
-                                160.,
-                                350.,
-                                5.,
-                            ),
-                            (
-                                Preference::CornerRadius,
-                                self.appearance.layout.corner_radius,
-                                0.,
-                                config::MAX_CORNER_RADIUS,
-                                1.,
-                            ),
-                        ]
-                        .map(|(preference, value, min, max, step)| {
-                            let workspace = cx.weak_entity();
-                            let label = preference.label();
-                            let slider = Slider::new(label, f64::from(value))
-                                .label(label)
-                                .range(f64::from(min), f64::from(max))
-                                .step(step)
-                                .on_change(move |value, _, cx| {
-                                    let _ = workspace.update(cx, |view, cx| {
-                                        view.save_preference(preference, &value.to_string(), cx);
-                                    });
-                                });
-                            row().justify_between().gap_2().child(label).child(
-                                row()
-                                    .gap_3()
-                                    .child(
-                                        div()
-                                            .debug_selector(move || {
-                                                format!("settings-slider-{label}")
-                                            })
-                                            .w(px(122.))
-                                            .child(slider),
-                                    )
-                                    .child(
-                                        div()
-                                            .w(px(66.))
-                                            .text_right()
-                                            .text_color(colors.fg_muted)
-                                            .child(format!("{value} px")),
-                                    ),
-                            )
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .debug_selector(|| "settings-reduce-motion".into())
-                    .child(
-                        Switch::new("reduce-motion", self.appearance.layout.reduce_motion)
-                            .label(Preference::ReduceMotion.label())
-                            .on_change(move |on, _, cx| {
-                                let _ = workspace.update(cx, |view, cx| {
-                                    view.save_preference(
-                                        Preference::ReduceMotion,
-                                        &on.to_string(),
-                                        cx,
-                                    );
-                                });
-                            }),
-                    ),
-            )
-            .child(
-                column()
-                    .gap_2()
-                    .child(small_label("Palette", colors.fg_muted))
-                    .child(div().grid().grid_cols(2).gap_x_5().gap_y_1().children(
-                        Preference::PALETTE.map(|preference| self.palette_setting(preference, cx)),
-                    ))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(colors.fg_muted)
-                            .child("Included theme files can override these preferences."),
-                    ),
-            );
-        #[cfg(target_os = "linux")]
-        let settings = settings.child(self.update_settings(cx));
-        ScrollArea::new("appearance-settings")
-            .vertical()
-            .shadows()
-            .max_h(px(max_height))
-            .child(settings)
-    }
-    fn palette_setting(&self, preference: Preference, cx: &Context<Self>) -> Div {
-        let color = self.appearance.palette_color(preference);
-        row()
-            .justify_between()
-            .gap_1()
-            .min_w_0()
-            .text_size(px(13.))
-            .debug_selector(move || format!("settings-color-{}", preference.label()))
-            .child(div().min_w_0().truncate().child(preference.label()))
-            .child(
-                row()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_color(cx.theme().colors.fg_muted)
-                            .text_size(px(12.))
-                            .child(hex(color.to_rgb())),
-                    )
-                    .child(self.settings_trigger(preference, cx)),
-            )
-    }
-
-    pub(super) fn save_preference(
-        &mut self,
-        preference: Preference,
-        value: &str,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        match config::write_preference(&self.config_dir, preference, value) {
-            Ok(appearance) => {
-                self.form_error = None;
-                self.update_theme(Ok(appearance), cx);
-                cx.notify();
-                true
-            }
-            Err(error) => {
-                self.set_status(error, cx);
-                false
-            }
-        }
     }
 }

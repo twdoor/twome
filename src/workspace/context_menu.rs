@@ -4,7 +4,7 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::config::corner_radius;
+use crate::{actions::Action as Command, config::corner_radius};
 
 use super::{
     edge_surface::Cutout,
@@ -84,6 +84,7 @@ pub(super) struct OpenMenu {
 pub(super) enum Content {
     Library(LibraryMenu),
     Actions(Vec<Action>),
+    Writing { slot: usize, selected: usize },
 }
 
 type RunAction = dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>);
@@ -150,6 +151,7 @@ impl Workspace {
         let menu = self.context_menu.as_ref()?;
         let body = match &menu.content {
             Content::Library(menu) => self.library_menu_body(menu, cx)?,
+            Content::Writing { slot, selected } => self.writing_menu(*slot, *selected, cx),
             Content::Actions(actions) => column().children(actions.iter().map(|action| {
                 let run = action.run.clone();
                 styled_item(
@@ -172,10 +174,147 @@ impl Workspace {
             cx.listener(|view, _, window, cx| {
                 window.prevent_default();
                 cx.stop_propagation();
-                view.context_menu = None;
-                cx.notify();
+                view.dismiss_context_menu(window, cx);
             }),
         ))
+    }
+
+    pub(super) fn dismiss_context_menu(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(menu) = self.context_menu.take() else {
+            return false;
+        };
+        if let Content::Writing { slot, .. } = menu.content {
+            self.focus_pane(slot, window, cx);
+        }
+        cx.notify();
+        true
+    }
+
+    pub(super) fn open_writing_menu(
+        &mut self,
+        slot: usize,
+        path: &Path,
+        offset: usize,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.form.is_some() {
+            return;
+        }
+        let Some(editor) = self.panes[slot].editors.get(path) else {
+            return;
+        };
+        editor.visual.reset_navigation();
+        editor.input.update(cx, |field, cx| {
+            let at = field.text().floor_char_boundary(offset);
+            let selection = field.selection();
+            if selection.is_empty() || !(selection.start..=selection.end).contains(&at) {
+                field.select(at..at, cx);
+            }
+        });
+        self.active = slot;
+        self.panes[slot].selected_editor = Some(path.to_owned());
+        self.clear_hover(slot);
+        window.focus(&self.focus, cx);
+        // Keep the selected line visible above or below the menu.
+        let row_height = px((self.appearance.typography.line_height * 0.75).max(18.));
+        let menu_height = px(29. * Command::FORMATTING.len() as f32 + 16.);
+        let mut position = event.position;
+        if position.y + row_height + menu_height > window.viewport_size().height
+            && position.y > menu_height + row_height
+        {
+            position.y -= row_height + menu_height;
+        } else {
+            position.y += row_height;
+        }
+        self.context_menu = Some(OpenMenu {
+            position,
+            content: Content::Writing { slot, selected: 0 },
+        });
+        window.prevent_default();
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    pub(super) fn writing_menu_key(
+        &mut self,
+        key: &gpui::Keystroke,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(Content::Writing { slot, selected }) =
+            self.context_menu.as_mut().map(|m| &mut m.content)
+        else {
+            return false;
+        };
+        let count = Command::FORMATTING.len();
+        // Run a bound shortcut against the same selection as a menu click.
+        if crate::config::keybinds::shortcut(key)
+            .ok()
+            .is_some_and(|s| self.keybinds.get(&s).is_some())
+        {
+            self.dismiss_context_menu(window, cx);
+            return false;
+        }
+        if key.modifiers.modified() {
+            return false;
+        }
+        match key.key.as_str() {
+            "down" => *selected = (*selected + 1) % count,
+            "up" => *selected = (*selected + count - 1) % count,
+            "enter" | "space" => {
+                let slot = *slot;
+                let action = Command::FORMATTING[*selected].clone();
+                self.context_menu = None;
+                self.run_action(slot, action, window, cx);
+            }
+            "escape" => return false,
+            _ => return true,
+        }
+        cx.notify();
+        true
+    }
+
+    fn writing_menu(&self, slot: usize, selected: usize, cx: &Context<Self>) -> Div {
+        let colors = &cx.theme().colors;
+        column().debug_selector(|| "writing-menu".into()).children(
+            Command::FORMATTING
+                .iter()
+                .enumerate()
+                .map(|(index, command)| {
+                    let label = self.action_label(command);
+                    let key = self.keybinds.for_action(command).next();
+                    styled_item("format", label, command.icon(), false, cx)
+                        .when(index == selected, |item| item.bg(colors.active))
+                        .when_some(key, |item, key| {
+                            item.child(
+                                div()
+                                    .ml_auto()
+                                    .text_color(colors.fg_muted)
+                                    .text_size(px(11.))
+                                    .child(key.to_owned()),
+                            )
+                        })
+                        .on_mouse_move(cx.listener(move |view, _, _, cx| {
+                            if let Some(Content::Writing { selected, .. }) =
+                                view.context_menu.as_mut().map(|m| &mut m.content)
+                                && *selected != index
+                            {
+                                *selected = index;
+                                cx.notify();
+                            }
+                        }))
+                        .on_click(cx.listener(move |view, _, window, cx| {
+                            view.context_menu = None;
+                            view.run_action(slot, command.clone(), window, cx);
+                        }))
+                }),
+        )
     }
 
     pub(super) fn document_context_actions(&self, slot: usize, path: &Path) -> Vec<Action> {

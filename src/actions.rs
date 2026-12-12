@@ -50,6 +50,8 @@ actions! {
     "Workspace" {
         Palette => "open palette", Search;
         Settings => "settings", Settings;
+        Shortcuts => "keyboard shortcuts", Keyboard;
+        Appearance => "appearance settings", Palette;
         Sidebar => "toggle sidebar", PanelLeft;
         Split => "split view", Columns2;
         Swap => "swap panes", Repeat;
@@ -100,4 +102,33 @@ actions! {
         LinkOutline => "link outline", List;
         NewSection => "new outline section", Plus;
     }
+}
+
+impl Action {
+    pub fn matches_topic(&self, query: &str) -> bool {
+        match query {
+            "format" | "formatting" => Self::FORMATTING.contains(self),
+            "keys" | "keybinds" | "hotkeys" | "bindings" => *self == Self::Shortcuts,
+            "font" | "typography" | "writing width" | "line height" | "writing settings" => {
+                *self == Self::Settings
+            }
+            "theme" | "colors" | "palette" | "motion" => *self == Self::Appearance,
+            "italicize" | "emphasis" => *self == Self::Italic,
+            "strong" => *self == Self::Bold,
+            "bullets" | "unordered list" => *self == Self::Bullets,
+            "table of contents" => *self == Self::Chapters,
+            _ => false,
+        }
+    }
+
+    pub const FORMATTING: &[Self] = &[
+        Self::Bold,
+        Self::Italic,
+        Self::Strike,
+        Self::Highlight,
+        Self::Code,
+        Self::Quote,
+        Self::Bullets,
+        Self::Link,
+    ];
 }

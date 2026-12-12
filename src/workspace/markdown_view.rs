@@ -182,6 +182,33 @@ impl Element for ScaledMarkdown {
     }
 }
 
+// The live Markdown layer paints its own text, so pointer selection needs
+// the same word and line gestures that the source field gets from Ely.
+fn click_selection(text: &str, at: usize, clicks: usize) -> Range<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let at = text.floor_char_boundary(at);
+    let start = text[..at].rfind('\n').map_or(0, |i| i + 1);
+    let end = text[at..].find('\n').map_or(text.len(), |i| i + at);
+    if clicks >= 3 {
+        return start..end;
+    }
+    let mut previous = None;
+    for (offset, word) in text[start..end].split_word_bound_indices() {
+        let span = start + offset..start + offset + word.len();
+        if at == span.start
+            && word.trim().is_empty()
+            && let Some(previous) = previous
+        {
+            return previous;
+        }
+        if span.contains(&at) {
+            return span;
+        }
+        previous = Some(span);
+    }
+    previous.unwrap_or(at..at)
+}
+
 impl Workspace {
     pub(super) fn live_editor(
         &self,
@@ -215,6 +242,8 @@ impl Workspace {
         let paste_path = editor.path.clone();
         let drag_input = input.clone();
         let paint_input = input.clone();
+        let context_visual = visual.clone();
+        let context_path = editor.path.clone();
         let down = visual.clone();
         let drag = visual.clone();
         let clear = visual.clone();
@@ -245,6 +274,16 @@ impl Workspace {
                     .id("rendered-input")
                     .occlude()
                     .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                            let offset = context_visual
+                                .offset(event.position)
+                                .unwrap_or(start)
+                                .max(start);
+                            view.open_writing_menu(slot, &context_path, offset, event, window, cx);
+                        }),
+                    )
+                    .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |_, event: &MouseDownEvent, window, cx| {
                             if event.modifiers.secondary(cx) {
@@ -256,6 +295,17 @@ impl Workspace {
                                 .offset(event.position)
                                 .unwrap_or(start)
                                 .min(field.text().len());
+                            if event.click_count >= 2 && !event.modifiers.shift {
+                                let range = click_selection(
+                                    field.text(),
+                                    offset.max(start),
+                                    event.click_count,
+                                );
+                                window.focus(&field.focus().clone(), cx);
+                                input.update(cx, |input, cx| input.select(range, cx));
+                                cx.notify();
+                                return;
+                            }
                             let original = field.cursor();
                             let anchor = if event.modifiers.shift {
                                 original
@@ -335,8 +385,17 @@ impl Workspace {
         let writing = &self.appearance.typography;
         let paste_input = input.clone();
         let paste_path = editor.path.clone();
+        let context_input = input.clone();
+        let context_path = editor.path.clone();
         self.reference_input(slot, &editor.path, &editor.input, cx)
             .w_full()
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |view, event: &MouseDownEvent, window, cx| {
+                    let offset = context_input.read(cx).offset_for_point(event.position);
+                    view.open_writing_menu(slot, &context_path, offset, event, window, cx);
+                }),
+            )
             .capture_action(cx.listener(move |view, _: &Paste, _, cx| {
                 view.paste_image(&paste_path, &paste_input, cx);
             }))

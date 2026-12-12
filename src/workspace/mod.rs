@@ -23,6 +23,7 @@ mod outline_view;
 mod pairs;
 mod references;
 mod search;
+mod settings;
 mod settings_picker;
 mod shortcuts;
 mod sidebar;
@@ -63,9 +64,9 @@ use crate::{
     templates::{TemplateKey, TemplateRegistry},
     vault::{Kind, Vault, internal_path, text_title_end},
 };
-use commands::CommandPanel;
 use creation::CreationFields;
 use editor::{ChapterHistory, Editor, EnterSequence};
+use search::SearchPanel;
 
 const AUTOSAVE: Duration = Duration::from_millis(550);
 
@@ -120,6 +121,13 @@ struct ClosingForm {
 impl Form {
     const fn new_document(kind: Kind) -> Self {
         Self::New(TemplateKey::Builtin(kind))
+    }
+
+    fn picks_document(self) -> bool {
+        matches!(
+            self,
+            Self::Attach(_) | Self::InsertLink | Self::LinkOutline | Self::RelinkChapter(_)
+        )
     }
 
     fn is_popup(self) -> bool {
@@ -277,6 +285,7 @@ pub struct Workspace {
     keybinds: Keybinds,
     pending_shortcut: Option<crate::actions::Action>,
     binding_error: Option<String>,
+    settings_tab: settings::Tab,
     shortcuts: shortcuts::ShortcutSettings,
     templates: TemplateRegistry,
     template_error: Option<String>,
@@ -303,7 +312,7 @@ pub struct Workspace {
     form_input: Entity<TextInput>,
     creation_fields: CreationFields,
     form_subscription: Option<Subscription>,
-    command_panel: CommandPanel,
+    search_panel: SearchPanel,
     file_browser: files::FileBrowser,
     wiki_search: [Entity<TextInput>; 2],
     form: Option<(usize, Form)>,
@@ -392,7 +401,7 @@ impl Workspace {
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
-        let command_panel = CommandPanel::new(cx.focus_handle());
+        let search_panel = SearchPanel::new(cx.focus_handle());
         let form_input = cx.new(|cx| TextInput::new(window, cx));
         let wiki_search = std::array::from_fn(|_| {
             cx.new(|cx| TextInput::new(window, cx).placeholder("Search wiki"))
@@ -514,6 +523,7 @@ impl Workspace {
             keybinds,
             pending_shortcut: None,
             binding_error,
+            settings_tab: Default::default(),
             shortcuts: Default::default(),
             templates,
             template_error,
@@ -540,7 +550,7 @@ impl Workspace {
             form_input,
             form_subscription: None,
             creation_fields: CreationFields::default(),
-            command_panel,
+            search_panel,
             file_browser: files::FileBrowser::default(),
             wiki_search,
             form: None,
@@ -1119,6 +1129,7 @@ impl Workspace {
         self.context_menu = None;
         self.image_preview = None;
         self.settings_picker = None;
+        self.settings_tab = Default::default();
         self.shortcuts = Default::default();
         if self.is_chapter_form(slot, form) {
             let from_list = self.panes[slot].panel == Some(documents::SidePanel::Chapters);
@@ -1153,11 +1164,19 @@ impl Workspace {
             Form::RenameDocument => "Document title",
             Form::ImageAlt => "Describe the image",
             Form::Commands => {
-                self.command_panel.reset();
-                "Search files and commands"
+                self.search_panel.reset();
+                self.search_panel.has_selection = self.panes[slot]
+                    .writing_input()
+                    .is_some_and(|input| !input.read(cx).selection().is_empty());
+                if self.vault.is_some() {
+                    "Search files and commands"
+                } else {
+                    "Search commands"
+                }
             }
             Form::Attach(_) | Form::LinkOutline | Form::InsertLink | Form::RelinkChapter(_) => {
-                "Filter by title or path"
+                self.search_panel.reset();
+                "Search by title or path"
             }
             Form::OutlineAdd(_) | Form::OutlineAfter(_) | Form::OutlineTitle(_) => "Section title",
             Form::Contents => "Find a chapter",
@@ -1284,16 +1303,20 @@ impl Workspace {
                     if *event == InputEvent::Changed {
                         view.save_category_description(slot, cx);
                     }
-                } else if matches!(view.form, Some((_, Form::Commands)))
-                    && *event == InputEvent::Changed
-                {
-                    view.command_panel.reset();
-                } else if view.shortcuts.active && *event == InputEvent::Changed {
-                    view.shortcuts.scroll.set_offset(Default::default());
                 } else if let Some((slot, _)) = view.chapter_form()
                     && *event == InputEvent::Changed
                 {
                     view.panes[slot].manuscript_panel.select(0);
+                } else if view
+                    .form
+                    .is_some_and(|(_, form)| form == Form::Commands || form.picks_document())
+                    && *event == InputEvent::Changed
+                {
+                    view.search_panel.reset();
+                } else if view.settings_tab == settings::Tab::Shortcuts
+                    && *event == InputEvent::Changed
+                {
+                    view.shortcuts.scroll.set_offset(Default::default());
                 } else if let Some(picker) = &mut view.settings_picker
                     && *event == InputEvent::Changed
                 {
@@ -1449,8 +1472,8 @@ impl Workspace {
             },
             Form::Attach(_) | Form::LinkOutline | Form::InsertLink | Form::RelinkChapter(_) => {
                 let choices = self.link_options(slot, form, &input);
-                if choices.len() == 1 {
-                    self.choose_link(slot, form, choices[0].clone(), window, cx);
+                if let Some(choice) = choices.get(self.search_panel.selected) {
+                    self.choose_link(slot, form, choice.clone(), window, cx);
                 }
             }
             form if form.inline() => {
@@ -1566,7 +1589,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let modifiers = key.modifiers;
-        if self.creation_key(key, window, cx) {
+        if self.writing_menu_key(key, window, cx) || self.creation_key(key, window, cx) {
             return true;
         }
         if let Some((slot, form)) = self.chapter_form()
@@ -1596,8 +1619,11 @@ impl Workspace {
         if self.intercept_shortcut(key, window, cx) {
             return true;
         }
-        if let Some((slot, Form::Commands)) = self.form {
-            return self.command_panel_key(slot, key, window, cx);
+        if let Some((slot, form)) = self.form
+            && (form == Form::Commands || form.picks_document())
+            && self.chapter_form().is_none()
+        {
+            return self.search_panel_key(slot, form, key, window, cx);
         }
         if !modifiers.modified() && matches!(key.key.as_str(), "left" | "right") {
             let right = key.key == "right";
@@ -1875,7 +1901,7 @@ impl Workspace {
                 _ => {}
             }
         }
-        vault
+        let mut results: Vec<_> = vault
             .entries
             .iter()
             .filter(|(path, entry)| {
@@ -1906,14 +1932,18 @@ impl Workspace {
                     }
                     _ => false,
                 };
-                allowed
-                    && !vault.exported_copies.contains(*path)
-                    && !excluded.contains(*path)
-                    && (entry.title.to_lowercase().contains(&query)
-                        || path.to_string_lossy().to_lowercase().contains(&query))
+                allowed && !vault.exported_copies.contains(*path) && !excluded.contains(*path)
             })
-            .map(|(path, _)| path.clone())
-            .collect()
+            .filter_map(|(path, entry)| {
+                let rank = search::match_rank(&entry.title, &query)
+                    .into_iter()
+                    .chain(search::match_rank(&path.to_string_lossy(), &query))
+                    .min()?;
+                Some((rank, path))
+            })
+            .collect();
+        results.sort_by_key(|(rank, _)| *rank);
+        results.into_iter().map(|(_, path)| path.clone()).collect()
     }
 
     fn choose_link(
@@ -1979,10 +2009,12 @@ impl Workspace {
                 let Some(input) = self.panes[slot].writing_input().cloned() else {
                     return;
                 };
+                let field = input.read(cx);
+                let label = &field.text()[field.selection()];
                 self.vault
                     .as_ref()
                     .unwrap()
-                    .wiki_link_between(&editor.path, &path)
+                    .link_with_selection(&editor.path, &path, label)
                     .map(|link| {
                         input.update(cx, |input, cx| input.insert(&link, cx));
                     })

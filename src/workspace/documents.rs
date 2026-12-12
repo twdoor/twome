@@ -439,17 +439,25 @@ impl Workspace {
                     .child(div().flex_1())
                     .when(
                         self.tools.writing
+                            && self.appearance.layout.writing_hints
                             && !self.split
                             && self.form.is_none()
                             && pane.panel.is_none()
                             && !self.sidebar.drawer,
                         |bar| {
-                            let hint = if pane_width < 660. {
+                            let selected = pane
+                                .writing_input()
+                                .is_some_and(|input| !input.read(cx).selection().is_empty());
+                            let hint = if selected {
+                                "Right-click to format selection"
+                            } else if manuscript && !raw && pane_width >= 660. {
+                                "Pause at the left edge for chapters"
+                            } else if pane_width < 660. {
                                 "Esc for controls"
                             } else {
                                 "Move to the top or press Esc for controls"
                             };
-                            bar.child(div().flex_shrink_0().child(hint))
+                            bar.child(div().min_w_0().truncate().child(hint))
                                 .child(div().flex_1())
                         },
                     )
@@ -956,7 +964,8 @@ impl Workspace {
                     .when(self.panes[slot].writing_input().is_some(), |bar| {
                         bar.child(icon_button(
                             ("insert-link", slot),
-                            "Insert link",
+                            self.keybinds
+                                .hint(&crate::actions::Action::Link, "Insert link"),
                             IconName::Link,
                             cx,
                             move |view, window, cx| {

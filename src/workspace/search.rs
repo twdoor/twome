@@ -1,6 +1,40 @@
 use std::cmp::Reverse;
 
 use ely_core::navigation::fuzzy;
+use gpui::{FocusHandle, ScrollHandle};
+
+// The command panel and document picker share keyboard navigation and scrolling.
+pub(super) struct SearchPanel {
+    pub(super) focus: FocusHandle,
+    pub(super) selected: usize,
+    pub(super) has_selection: bool,
+    pub(super) scroll: ScrollHandle,
+}
+
+impl SearchPanel {
+    pub(super) fn new(focus: FocusHandle) -> Self {
+        Self {
+            focus,
+            selected: 0,
+            has_selection: false,
+            scroll: ScrollHandle::new(),
+        }
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.selected = 0;
+        self.scroll.set_offset(Default::default());
+    }
+
+    pub(super) fn step(&mut self, count: usize, up: bool) {
+        if count > 0 {
+            let at = self.selected.min(count - 1);
+            let step = if up { count - 1 } else { 1 };
+            self.selected = (at + step) % count;
+            self.scroll.scroll_to_item(self.selected);
+        }
+    }
+}
 
 // The query is trimmed and lowercased once by the caller.
 pub(super) fn match_rank(text: &str, query: &str) -> Option<(u8, Reverse<i32>)> {
