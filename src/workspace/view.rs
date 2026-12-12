@@ -33,6 +33,14 @@ use crate::{
 pub(super) const TOOLBAR_HEIGHT: f32 = 54.;
 pub(super) const PANE_HEADER_HEIGHT: f32 = 44.;
 pub(super) const PAGE_INSET: f32 = 12.;
+const DIVIDER_WIDTH: f32 = 12.;
+const MIN_PANE_WIDTH: f32 = 432.;
+const SPLIT_GUTTERS: f32 = 2. * PAGE_INSET + DIVIDER_WIDTH;
+
+pub(super) fn split_fits(window: &Window) -> bool {
+    window.viewport_size().width >= px(2. * MIN_PANE_WIDTH + SPLIT_GUTTERS)
+}
+
 // The toolbar overlays the top inset as well as the first part of the page.
 pub(super) const WRITING_TOOLS_HEIGHT: f32 = TOOLBAR_HEIGHT + PANE_HEADER_HEIGHT - PAGE_INSET;
 
@@ -290,7 +298,8 @@ impl Render for Workspace {
         {
             window.request_animation_frame();
         }
-        for slot in 0..if self.split { 2 } else { 1 } {
+        self.update_split_layout(window, cx);
+        for slot in self.visible_slots() {
             self.sync_index_editor(slot, cx);
             self.sync_manuscript_editors(slot, window, cx);
         }
@@ -317,10 +326,17 @@ impl Render for Workspace {
         } else {
             0.
         };
-        let split_width = (width - docked_width - 36.).max(1.);
-        let minimum = 220_f32.min(split_width / 2.);
+        let split = self.show_split();
+        let first = self.visible_slots().start;
+        let split_width = (width - docked_width - SPLIT_GUTTERS).max(1.);
+        let minimum = MIN_PANE_WIDTH.min(split_width / 2.);
         let left_width = (split_width * self.split_fraction).clamp(minimum, split_width - minimum);
-        let divider_center = px(docked_width + left_width + 18.);
+        let divider_center = px(docked_width + left_width + PAGE_INSET + DIVIDER_WIDTH / 2.);
+        let first_width = if split {
+            left_width
+        } else {
+            width - docked_width - 2. * PAGE_INSET
+        };
         let settings_open = matches!(self.form, Some((_, Form::Settings)));
         column()
             .key_context("Twome")
@@ -362,18 +378,8 @@ impl Render for Workspace {
                     .when(visible && !compact, |body| {
                         body.child(self.project_sidebar(vault, &catalog, false, cx))
                     })
-                    .child(self.pane(
-                        0,
-                        vault,
-                        &catalog,
-                        if self.split {
-                            left_width
-                        } else {
-                            width - docked_width - 24.
-                        },
-                        cx,
-                    ))
-                    .when(self.split, |body| {
+                    .child(self.pane(first, vault, &catalog, first_width, cx))
+                    .when(split, |body| {
                         body.on_mouse_move(cx.listener(
                             move |view, event: &gpui::MouseMoveEvent, _, cx| {
                                 if event.pressed_button == Some(MouseButton::Left) {
@@ -400,7 +406,7 @@ impl Render for Workspace {
                             div()
                                 .id("split-divider")
                                 .debug_selector(|| "split-divider".into())
-                                .w(px(12.))
+                                .w(px(DIVIDER_WIDTH))
                                 .flex_shrink_0()
                                 .cursor(gpui::CursorStyle::ResizeLeftRight)
                                 .on_mouse_down(
@@ -436,7 +442,7 @@ impl Render for Workspace {
                             column()
                                 .absolute()
                                 .left(px(PAGE_INSET))
-                                .when(self.split, |panel| panel.max_w(px(left_width - PAGE_INSET)))
+                                .when(split, |panel| panel.max_w(px(left_width - PAGE_INSET)))
                                 .top(px(if writing {
                                     PAGE_INSET + WRITING_TOOLS_HEIGHT
                                 } else {
@@ -496,7 +502,7 @@ impl Render for Workspace {
                                     view.set_tools_visible(true, cx);
                                 } else {
                                     view.delay_hiding_tools(
-                                        std::time::Duration::from_millis(350),
+                                        std::time::Duration::from_millis(110),
                                         cx,
                                     );
                                 }
@@ -506,21 +512,13 @@ impl Render for Workspace {
                                 row()
                                     .px(px(PAGE_INSET))
                                     .gap_3()
-                                    .child(
-                                        div()
-                                            .w(px(if self.split {
-                                                left_width
-                                            } else {
-                                                width - 24.
-                                            }))
-                                            .child(self.pane_header(
-                                                0,
-                                                vault,
-                                                if self.split { left_width } else { width - 24. },
-                                                cx,
-                                            )),
-                                    )
-                                    .when(self.split, |headers| {
+                                    .child(div().w(px(first_width)).child(self.pane_header(
+                                        first,
+                                        vault,
+                                        first_width,
+                                        cx,
+                                    )))
+                                    .when(split, |headers| {
                                         headers.child(div().flex_1().min_w_0().child(
                                             self.pane_header(
                                                 1,
@@ -566,7 +564,7 @@ impl Render for Workspace {
             }))
             .children(self.settings_picker_view(window, cx))
             .children(self.creation_picker_view(window, cx))
-            .children(self.image_preview_view(cx))
+            .children(self.image_preview.clone())
             .children(self.context_menu_view(cx))
     }
 }
@@ -643,22 +641,42 @@ impl Workspace {
             .gap_1()
             .justify_end()
             .when(self.vault.is_some(), |bar| {
-                bar.child(
-                    button(
-                        "split",
-                        if self.split { "Single pane" } else { "Split" },
-                        IconName::Columns2,
-                        cx,
-                        |view, window, cx| view.toggle_split(window, cx),
+                bar.when(self.can_split, |bar| {
+                    bar.child(
+                        button(
+                            "split",
+                            if self.split { "Single pane" } else { "Split" },
+                            IconName::Columns2,
+                            cx,
+                            |view, window, cx| view.toggle_split(window, cx),
+                        )
+                        .size(ControlSize::Md)
+                        .variant(if self.split {
+                            ButtonVariant::Subtle
+                        } else {
+                            ButtonVariant::Ghost
+                        }),
                     )
-                    .size(ControlSize::Md)
-                    .variant(if self.split {
-                        ButtonVariant::Subtle
-                    } else {
-                        ButtonVariant::Ghost
-                    }),
-                )
-                .when(self.split, |bar| {
+                })
+                .when(self.split && !self.can_split, |bar| {
+                    bar.child(
+                        div().debug_selector(|| "switch-pane".into()).child(
+                            icon_button(
+                                "switch-pane",
+                                "Switch to the other pane",
+                                IconName::Repeat,
+                                cx,
+                                |view, window, cx| {
+                                    if view.flush_inline(cx) {
+                                        view.focus_pane(1 - view.active, window, cx);
+                                    }
+                                },
+                            )
+                            .size(ControlSize::Lg),
+                        ),
+                    )
+                })
+                .when(self.show_split(), |bar| {
                     bar.child(
                         icon_button(
                             "swap-panes",
@@ -790,10 +808,12 @@ impl Workspace {
                     .when(!compact, |search| {
                         search
                             .child(div().flex_1().min_w_0().truncate().child(
-                                if self.vault.is_some() {
-                                    "Search files and commands"
-                                } else {
+                                if self.vault.is_none() {
                                     "Search commands"
+                                } else if width < 1040. {
+                                    "Search"
+                                } else {
+                                    "Search files and commands"
                                 },
                             ))
                             .when_some(
@@ -860,7 +880,7 @@ impl Workspace {
             }
         };
         let mut dim = self.toolbar_amount(cx);
-        if slot == 0 && !self.tools.writing {
+        if slot == self.visible_slots().start && !self.tools.writing {
             dim = dim.max(self.sidebar.reveal.position(cx).0);
         }
         // The wiki rail sits outside the paper. Keep its resize handle on the
@@ -869,7 +889,7 @@ impl Workspace {
             let width = self.wiki_rail_width(slot, pane_width);
             if width == 0. {
                 sheet
-            } else if self.split && slot == 1 {
+            } else if self.show_split() && slot == 1 {
                 sheet.right(px(width)).mr(-corner_radius(cx))
             } else {
                 sheet.left(px(width)).ml(-corner_radius(cx))
@@ -878,7 +898,7 @@ impl Workspace {
         pane_surface(background, content, dim, cx)
             .id(("pane", slot))
             .debug_selector(move || format!("pane-frame-{slot}"))
-            .when(self.split && slot == 0, |pane| {
+            .when(self.show_split() && slot == 0, |pane| {
                 pane.flex_none().w(px(pane_width))
             })
             .on_mouse_down(
@@ -962,7 +982,7 @@ impl Workspace {
                 row()
                     .flex_1()
                     .min_w_0()
-                    .when(self.split && self.active == slot, |title| {
+                    .when(self.show_split() && self.active == slot, |title| {
                         title.text_color(cx.theme().colors.accent)
                     })
                     .child(self.pane_title(slot, vault, cx)),
@@ -975,7 +995,7 @@ impl Workspace {
                     .when(pane.document().is_some(), |bar| {
                         bar.children(self.document_controls(slot, vault, pane_width, cx))
                     })
-                    .when(self.split, |bar| {
+                    .when(self.show_split(), |bar| {
                         bar.child(
                             IconButton::new(("close-pane", slot), IconName::X)
                                 .size(ControlSize::Sm)
@@ -1042,7 +1062,7 @@ impl Workspace {
             })
             .flatten();
         self.pick_row(
-            format!("{group}/{}", path.display()),
+            format!("{group}/{}", crate::vault::portable_path(&path)),
             entry.title.clone(),
             kind_icon(entry.kind),
             parent,
@@ -1111,11 +1131,12 @@ impl Workspace {
         if self.form.is_some() {
             return None;
         }
-        let (slot, hover) = self
-            .panes
-            .iter()
-            .enumerate()
-            .find_map(|(slot, pane)| pane.link_hover.as_ref().map(|hover| (slot, hover)))?;
+        let (slot, hover) = self.visible_slots().find_map(|slot| {
+            self.panes[slot]
+                .link_hover
+                .as_ref()
+                .map(|hover| (slot, hover))
+        })?;
         let vault = self.vault.as_ref()?;
         let target = hover.target.clone();
         let location = hover.location;
@@ -1328,6 +1349,7 @@ impl Workspace {
         let choice = matches!(form, Form::Files | Form::AssignOutlineRow(_));
         let body = column().px_5().py_4().gap_3();
         let body = match form {
+            Form::NewVault => body.pt_1().child(self.new_vault_fields(cx)),
             Form::Settings => body.pt_1().pb_3().child(self.settings_view(
                 (f32::from(window.viewport_size().height) - 154.).max(120.),
                 cx,
@@ -1473,7 +1495,7 @@ impl Workspace {
                                             |view, window, cx| view.browse(window, cx),
                                         ))
                                     })
-                                    .when(!creation, |footer| {
+                                    .when(!creation || form == Form::NewVault, |footer| {
                                         footer.child(
                                             Button::new("cancel-popup", "Cancel")
                                                 .size(ControlSize::Sm)
@@ -1487,6 +1509,7 @@ impl Workspace {
                                             "submit-popup",
                                             match form {
                                                 Form::Folder => "Open",
+                                                Form::NewVault => "Create vault",
                                                 Form::ConvertExport => "Convert",
                                                 Form::ImageAlt => "Save",
                                                 Form::MoveFiles => "Move",
@@ -1498,6 +1521,16 @@ impl Workspace {
                                                 Form::DeleteVaultItem { .. } => "Delete file",
                                                 _ => "Create",
                                             },
+                                        )
+                                        .disabled(
+                                            form == Form::NewVault
+                                                && (self
+                                                    .form_input
+                                                    .read(cx)
+                                                    .text()
+                                                    .trim()
+                                                    .is_empty()
+                                                    || self.creation_fields.destination.is_none()),
                                         )
                                         .variant(if matches!(form, Form::DeleteVaultItem { .. }) {
                                             ButtonVariant::Danger
@@ -1558,7 +1591,7 @@ impl Workspace {
                 let selected = index == self.search_panel.selected;
                 let entry = &vault.entries[&path];
                 self.pick_row(
-                    format!("picker/{}", path.display()),
+                    format!("picker/{}", crate::vault::portable_path(&path)),
                     entry.title.clone(),
                     kind_icon(entry.kind),
                     Some(path.to_string_lossy().into_owned()),
@@ -1577,7 +1610,7 @@ impl Workspace {
                 }))
                 .debug_selector({
                     let path = path.clone();
-                    move || format!("picker/{}", path.display())
+                    move || format!("picker/{}", crate::vault::portable_path(&path))
                 })
                 .on_click(cx.listener(move |view, _, window, cx| {
                     view.choose_link(slot, form, path.clone(), window, cx);

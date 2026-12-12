@@ -321,18 +321,22 @@ impl Workspace {
         let open = path.to_owned();
         let beside = open.clone();
         let rename = open.clone();
-        let mut actions = vec![
-            Action::new("Open", IconName::FileText, move |view, window, cx| {
+        let mut actions = vec![Action::new(
+            "Open",
+            IconName::FileText,
+            move |view, window, cx| {
                 view.open_context_document(slot, &open, false, window, cx);
-            }),
-            Action::new(
+            },
+        )];
+        if self.can_split {
+            actions.push(Action::new(
                 "Open beside",
                 IconName::Columns2,
                 move |view, window, cx| {
                     view.open_context_document(slot, &beside, true, window, cx);
                 },
-            ),
-        ];
+            ));
+        }
         actions.push(Action::new(
             "Rename title",
             IconName::PenLine,

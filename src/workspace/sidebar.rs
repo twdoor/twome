@@ -38,8 +38,11 @@ impl Sidebar {
 impl Workspace {
     pub(super) fn compact_sidebar(&self, width: f32) -> bool {
         self.tools.writing
-            || (0..self.visible_panes().len()).any(|slot| self.wiki_context(slot).is_some())
-            || width - self.appearance.layout.sidebar_width < if self.split { 1040. } else { 620. }
+            || self
+                .visible_slots()
+                .any(|slot| self.wiki_context(slot).is_some())
+            || width - self.appearance.layout.sidebar_width
+                < if self.show_split() { 1040. } else { 620. }
     }
 
     pub(super) fn toggle_sidebar(&mut self, window: &Window, cx: &mut Context<Self>) {
@@ -227,7 +230,7 @@ impl Workspace {
                 _ => (vault.entries[*path].title.clone(), active == &page),
             };
             let context = page.clone();
-            let selector = format!("project-item/{}", path.display());
+            let selector = format!("project-item/{}", crate::vault::portable_path(path));
             section = section.child(
                 row()
                     .id(SharedString::from(selector.clone()))
@@ -310,6 +313,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let beside = beside && self.can_split;
         if let Page::Document(path) = page {
             self.open_link(slot, path, beside, window, cx);
         } else if beside && self.flush_inline(cx) {

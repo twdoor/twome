@@ -5890,7 +5890,7 @@ dependencies = [
 
 [[package]]
 name = "twome"
-version = "0.6.0"
+version = "0.6.1"
 dependencies = [
  "anyhow",
  "base64",
@@ -5898,6 +5898,7 @@ dependencies = [
  "dirs 6.0.0",
  "ely-core",
  "ely-documents",
+ "embed-resource",
  "gpui-pre",
  "gpui-pre-platform",
  "image",
@@ -5911,6 +5912,7 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "toml_edit 0.25.21+spec-1.1.0",
  "unicode-segmentation",
+ "url",
  "walkdir",
 ]
 

@@ -22,7 +22,7 @@ use crate::{
     vault::{Kind, visible_path, wiki_root},
     workspace::{
         edge_surface::Cutout,
-        search::match_rank,
+        search::{file_query, match_rank},
         tooltip::{IconButton, Tooltip},
         view::{Field, column, icon, kind_icon, row},
     },
@@ -76,7 +76,7 @@ impl Choice {
         if path.as_os_str().is_empty() || self.glyph == IconName::FolderPlus {
             return None;
         }
-        let prefix = format!("{}/", path.display());
+        let prefix = format!("{}/", crate::vault::portable_path(path));
         let query = query.clone();
         let button = IconButton::new(("subfolder", index), IconName::FolderPlus)
             .size(ControlSize::Sm)
@@ -209,7 +209,7 @@ impl Workspace {
         };
         let fields = &self.creation_fields;
         let raw = query.trim();
-        let query = raw.to_lowercase();
+        let query = file_query(raw);
         let mut choices = Vec::new();
         let mut add = |title: String, detail: String, glyph, target, current| {
             let rank = match_rank(&title, &query)
@@ -270,7 +270,7 @@ impl Workspace {
                     if entry.kind == Kind::Outline && !vault.exported_copies.contains(path) {
                         add(
                             entry.title.clone(),
-                            path.display().to_string(),
+                            crate::vault::portable_path(path).into_owned(),
                             IconName::List,
                             Target::Outline(Some(path.clone())),
                             fields.outline.as_ref() == Some(path),

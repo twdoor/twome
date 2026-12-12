@@ -14,7 +14,19 @@ root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 appdir=$stage/Twome.AppDir
-asset=Twome-x86_64.AppImage
+architecture() {
+    case "$(LC_ALL=C file -Lb -- "$1")" in
+        "ELF 64-bit LSB "*x86-64*) echo x86_64 ;;
+        "ELF 64-bit LSB "*aarch64*) echo aarch64 ;;
+        *) echo "Unsupported Linux executable: $1" >&2; exit 1 ;;
+    esac
+}
+arch=$(architecture "$binary")
+if [ "$arch" != "$(architecture "$runtime")" ]; then
+    echo "The AppImage runtime must match the $arch executable." >&2
+    exit 1
+fi
+asset=Twome-$arch.AppImage
 
 install -Dm755 "$binary" "$appdir/usr/bin/twome"
 install -Dm755 "$root/packaging/AppRun" "$appdir/AppRun"
@@ -37,6 +49,6 @@ patchelf --set-rpath "\$ORIGIN/../lib" "$appdir/usr/bin/twome"
 desktop-file-validate "$appdir/org.twome.Twome.desktop"
 
 mkdir -p -- "$output"
-ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream \
+ARCH=$arch APPIMAGE_EXTRACT_AND_RUN=1 "$appimagetool" --no-appstream \
     --runtime-file "$runtime" "$appdir" "$output/$asset"
 (cd -- "$output" && sha256sum "$asset" > SHA256SUMS)

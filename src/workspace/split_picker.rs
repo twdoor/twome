@@ -12,7 +12,7 @@ use gpui::{
 
 use super::{
     Form, Workspace,
-    search::match_rank,
+    search::{file_query, match_rank},
     view::{Field, button, column, kind_icon, row, small_label},
 };
 use crate::{config::corner_radius, vault::Vault};
@@ -51,7 +51,7 @@ impl Workspace {
     }
 
     fn split_results<'a>(&self, slot: usize, vault: &'a Vault, query: &str) -> Vec<&'a PathBuf> {
-        let query = query.trim().to_lowercase();
+        let query = file_query(query);
         let other = self.panes[1 - slot].document();
         let recent = self
             .active_vault_history()
@@ -65,7 +65,7 @@ impl Workspace {
                 }
                 let rank = match_rank(&entry.title, &query)
                     .into_iter()
-                    .chain(match_rank(&path.to_string_lossy(), &query))
+                    .chain(match_rank(&crate::vault::portable_path(path), &query))
                     .min()?;
                 let position = recent
                     .iter()
@@ -183,7 +183,7 @@ impl Workspace {
                     })
                     .children(results.into_iter().enumerate().map(|(index, path)| {
                         let entry = &vault.entries[path];
-                        let id = format!("split-file/{}", path.display());
+                        let id = format!("split-file/{}", crate::vault::portable_path(path));
                         let target = path.clone();
                         self.pick_row(
                             id.clone(),

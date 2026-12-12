@@ -193,6 +193,8 @@ fn bookshelf_drag_persists_without_changing_vault_recency(cx: &mut TestAppContex
     let second = directory.path().join("Research");
     fs::create_dir(&first).unwrap();
     fs::create_dir(&second).unwrap();
+    let first = first.canonicalize().unwrap();
+    let second = second.canonicalize().unwrap();
     // Load the format used before shelves existed.
     fs::write(
         config.path().join("session.toml"),
@@ -4149,8 +4151,26 @@ fn writing_tools_fade_without_reflow_and_typing_dismisses_navigation(cx: &mut Te
         None,
         gpui::Modifiers::default(),
     );
-    advance(&mut app, 150);
+    // The controls must be ready before the pointer moves off the edge.
     assert!(app.debug_bounds("writing-tools").is_some());
+    let edge = gpui::point(px(300.), px(5.));
+    let body = gpui::point(px(300.), px(350.));
+    app.simulate_mouse_move(edge, None, gpui::Modifiers::default());
+    app.simulate_mouse_move(body, None, gpui::Modifiers::default());
+    advance(&mut app, 120);
+    advance(&mut app, 55);
+    handle
+        .update(cx, |view, _, _| assert!(view.tools.opacity < 1.))
+        .unwrap();
+    app.simulate_mouse_move(edge, None, gpui::Modifiers::default());
+    handle
+        .update(cx, |view, _, _| assert_eq!(view.tools.opacity, 1.))
+        .unwrap();
+    app.simulate_mouse_move(body, None, gpui::Modifiers::default());
+    advance(&mut app, 120);
+    advance(&mut app, 110);
+    assert!(app.debug_bounds("writing-tools").is_none());
+    app.simulate_mouse_move(edge, None, gpui::Modifiers::default());
     let links = app.debug_bounds("toggle-links-0").unwrap();
     app.simulate_click(links.center(), gpui::Modifiers::default());
     let panel = app.debug_bounds("document-panel-0").unwrap();
@@ -4297,7 +4317,7 @@ fn narrow_split_outline_keeps_chapter_links_below_the_title(cx: &mut TestAppCont
         .save(&outline, "- Arrival [[Arrival]]\n".into())
         .unwrap();
     cx.update(ely_core::init_for_tests);
-    let handle = cx.open_window(size(px(570.), px(510.)), |window, cx| {
+    let handle = cx.open_window(size(px(900.), px(510.)), |window, cx| {
         Workspace::with_config_dir(
             Some(directory.path().to_owned()),
             config.path().to_owned(),
@@ -4307,6 +4327,8 @@ fn narrow_split_outline_keeps_chapter_links_below_the_title(cx: &mut TestAppCont
     });
     handle
         .update(cx, |view, window, cx| {
+            // Keep the outline itself compact within a supported two-pane window.
+            view.appearance.layout.writing_width = 400.;
             view.open_document(0, draft.clone(), window, cx);
             view.toggle_split(window, cx);
             view.open_document(1, outline, window, cx);
@@ -4952,4 +4974,308 @@ fn writing_preferences_survive_tab_changes_and_palette_routes(cx: &mut TestAppCo
             assert_eq!(view.settings_tab, settings::Tab::Appearance)
         })
         .unwrap();
+}
+
+#[gpui::test]
+fn narrow_windows_keep_the_active_editor_and_restore_the_split(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let draft = vault.create(Kind::Text, "Draft").unwrap();
+    let notes = vault.create(Kind::Text, "Notes").unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, draft.clone(), window, cx);
+            view.open_link(0, notes.clone(), true, window, cx);
+            view.split_fraction = 0.6;
+        })
+        .unwrap();
+    let original = app.debug_bounds("split-divider").unwrap();
+    app.simulate_resize(size(px(900.), px(810.)));
+    assert_eq!(
+        app.debug_bounds("pane-frame-1").unwrap().size.width,
+        px(432.)
+    );
+    app.simulate_resize(size(px(787.), px(810.)));
+    assert!(app.debug_bounds("split-divider").is_none());
+    assert!(app.debug_bounds("pane-frame-0").is_none());
+    assert_eq!(
+        app.debug_bounds("pane-frame-1").unwrap().size.width,
+        px(763.)
+    );
+    app.simulate_input("Still writing");
+    handle
+        .update(cx, |view, window, cx| {
+            assert_eq!(view.active, 1);
+            assert!(
+                view.panes[1]
+                    .writing_input()
+                    .unwrap()
+                    .read(cx)
+                    .text()
+                    .contains("Still writing")
+            );
+            view.toggle_split(window, cx);
+            assert!(!view.show_split());
+        })
+        .unwrap();
+    app.simulate_keystrokes("escape");
+    let switch = app.debug_bounds("switch-pane").unwrap();
+    app.simulate_click(switch.center(), gpui::Modifiers::default());
+    assert!(app.debug_bounds("pane-frame-0").is_some());
+    assert!(app.debug_bounds("pane-frame-1").is_none());
+    app.simulate_keystrokes("ctrl-space");
+    assert!(app.debug_bounds("command-file/Texts/Notes.md").is_some());
+    assert!(
+        app.debug_bounds("command-file/Texts/Notes.md/open-beside")
+            .is_none()
+    );
+    app.simulate_keystrokes("escape");
+    app.simulate_resize(size(px(1240.), px(810.)));
+    assert_eq!(app.debug_bounds("split-divider").unwrap(), original);
+    handle
+        .update(cx, |view, window, cx| {
+            assert_eq!(view.panes[0].document(), Some(draft.as_path()));
+            assert_eq!(view.panes[1].document(), Some(notes.as_path()));
+            view.close_pane(1, window, cx);
+            view.toggle_split(window, cx);
+        })
+        .unwrap();
+    app.simulate_resize(size(px(787.), px(810.)));
+    assert!(app.debug_bounds("split-picker").is_none());
+    handle
+        .update(cx, |view, window, cx| {
+            assert!(!view.split);
+            view.toggle_split(window, cx);
+            assert!(!view.split);
+            view.open_link(0, notes.clone(), true, window, cx);
+            assert!(!view.split);
+            assert_eq!(view.panes[0].document(), Some(notes.as_path()));
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn new_vault_uses_a_name_and_a_native_parent_folder_picker(cx: &mut TestAppContext) {
+    let config = tempfile::tempdir().unwrap();
+    let parent = tempfile::tempdir().unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(800.), px(650.)), |window, cx| {
+        Workspace::with_config_dir(None, config.path().to_owned(), window, cx)
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    handle
+        .update(cx, |view, window, cx| {
+            view.show_form(0, Form::NewVault, window, cx);
+            let documents = dirs::document_dir()
+                .or_else(|| dirs::home_dir().map(|home| home.join("Documents")));
+            assert_eq!(view.creation_fields.destination, documents);
+        })
+        .unwrap();
+    app.simulate_input("My novel");
+    let browse = app.debug_bounds("vault-location").unwrap().center();
+    app.simulate_click(browse, gpui::Modifiers::default());
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![parent.path().to_owned()])
+    });
+    cx.run_until_parked();
+    app.simulate_click(browse, gpui::Modifiers::default());
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    app.simulate_keystrokes("enter");
+    let created = parent.path().join("My novel");
+    assert!(created.is_dir());
+    handle
+        .update(cx, |view, _, _| {
+            assert_eq!(
+                view.vault.as_ref().unwrap().root,
+                created.canonicalize().unwrap()
+            );
+        })
+        .unwrap();
+    for invalid in [
+        "",
+        ".",
+        "..",
+        "/absolute",
+        "sub/dir",
+        "../outside",
+        "My novel",
+    ] {
+        assert!(new_vault_folder(Some(parent.path()), invalid).is_err());
+    }
+    assert!(!parent.path().join("sub").exists());
+}
+
+#[gpui::test]
+fn image_viewer_zooms_at_pointer_pans_resets_and_closes(cx: &mut TestAppContext) {
+    use gpui::{Modifiers, MouseButton, ScrollDelta, ScrollEvent, point};
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let page = vault.create(Kind::Text, "Picture").unwrap();
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000"><rect width="100%" height="100%" fill="blue"/></svg>"#;
+    fs::write(directory.path().join("art.svg"), svg).unwrap();
+    vault
+        .save(&page, "Before.\n\n![Art](../art.svg)\n\nAfter.".into())
+        .unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1040.), px(720.)), |window, cx| {
+        Workspace::with_config_dir(
+            Some(directory.path().to_owned()),
+            config.path().to_owned(),
+            window,
+            cx,
+        )
+    });
+    handle
+        .update(cx, |view, window, cx| {
+            view.open_document(0, page.clone(), window, cx);
+        })
+        .unwrap();
+    cx.run_until_parked();
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let modifiers = Modifiers::default();
+    let image = app.debug_bounds("image-control").unwrap();
+    app.simulate_click(image.center(), modifiers);
+    cx.run_until_parked();
+    let layer = app.debug_bounds("image-preview").unwrap();
+    let fitted = app.debug_bounds("preview-image").unwrap();
+    assert_eq!(layer.size, size(px(1040.), px(720.)));
+    assert_eq!(layer.center(), fitted.center());
+    assert!(fitted.size.width > px(900.) && fitted.size.height < layer.size.height);
+    let cursor = fitted.center() + point(px(120.), px(50.));
+    app.simulate_event(ScrollEvent {
+        position: cursor,
+        delta: ScrollDelta::Lines(point(0., 2.)),
+        ..Default::default()
+    });
+    let zoomed = app.debug_bounds("preview-image").unwrap();
+    assert!(zoomed.size.width > fitted.size.width);
+    let image_x =
+        |bounds: gpui::Bounds<gpui::Pixels>| (cursor.x - bounds.left()) / bounds.size.width;
+    assert!((image_x(fitted) - image_x(zoomed)).abs() < 0.002);
+    let delta = point(px(40.), px(30.));
+    app.simulate_mouse_down(cursor, MouseButton::Left, modifiers);
+    app.simulate_mouse_move(cursor + delta, MouseButton::Left, modifiers);
+    app.simulate_mouse_up(cursor + delta, MouseButton::Left, modifiers);
+    assert_eq!(
+        app.debug_bounds("preview-image").unwrap().origin,
+        zoomed.origin + delta
+    );
+    app.simulate_keystrokes("0");
+    assert_eq!(app.debug_bounds("preview-image").unwrap(), fitted);
+    app.simulate_event(gpui::MouseDownEvent {
+        button: MouseButton::Left,
+        position: cursor,
+        modifiers,
+        click_count: 2,
+        first_mouse: false,
+    });
+    app.simulate_mouse_up(cursor, MouseButton::Left, modifiers);
+    assert!(app.debug_bounds("preview-image").unwrap().size.width > fitted.size.width);
+    app.simulate_keystrokes("0");
+    app.simulate_resize(size(px(787.), px(620.)));
+    let small = app.debug_bounds("preview-image").unwrap();
+    assert!(small.size.width < fitted.size.width && small.right() <= px(787.));
+    app.simulate_click(point(px(10.), px(10.)), modifiers);
+    assert!(app.debug_bounds("image-preview").is_none());
+    handle
+        .update(cx, |view, window, cx| {
+            assert!(
+                view.panes[0]
+                    .writing_input()
+                    .unwrap()
+                    .read(cx)
+                    .focus()
+                    .is_focused(window)
+            );
+        })
+        .unwrap();
+}
+
+#[gpui::test]
+fn library_covers_are_portable_replaceable_and_optional(cx: &mut TestAppContext) {
+    let directory = tempfile::tempdir().unwrap();
+    let config = tempfile::tempdir().unwrap();
+    let files = tempfile::tempdir().unwrap();
+    let original = files.path().join("Art.svg");
+    let bytes = include_bytes!("../../twome_colored.svg");
+    fs::write(&original, bytes).unwrap();
+    let mut vault = Vault::open(directory.path()).unwrap();
+    let page = vault.create(Kind::Text, "Draft").unwrap();
+    let mut session = Session::default();
+    session.visit(vault.root.clone(), Some(page));
+    session.vaults[0].set_cover_color(Some(0x668ac3));
+    session.save(config.path()).unwrap();
+    cx.update(ely_core::init_for_tests);
+    let handle = cx.open_window(size(px(1240.), px(810.)), |window, cx| {
+        Workspace::with_config_dir(None, config.path().to_owned(), window, cx)
+    });
+    let mut app = gpui::VisualTestContext::from_window(handle.into(), cx);
+    let book = format!("vault/{}", vault.root.display()).leak();
+    let modifiers = gpui::Modifiers::default();
+    let action = |app: &mut gpui::VisualTestContext, selector| {
+        let position = app.debug_bounds(book).unwrap().center();
+        right_click(app, position);
+        let choose = app.debug_bounds(selector).unwrap();
+        app.simulate_click(choose.center(), modifiers);
+    };
+    action(&mut app, "context-menu/choose-cover/Choose cover image");
+    cx.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        Some(vec![original.clone()])
+    });
+    cx.run_until_parked();
+    let image = || read_test_session(config.path()).vaults[0].cover_image();
+    let stored = image().unwrap();
+    assert_eq!(stored.parent().unwrap(), vault.root.join(".twome"));
+    assert_eq!(fs::read(&stored).unwrap(), bytes);
+    assert!(app.debug_bounds("custom-vault-cover").is_some());
+    action(&mut app, "context-menu/choose-cover/Change cover image");
+    cx.simulate_path_prompt_response(|_| None);
+    cx.run_until_parked();
+    assert_eq!(image().unwrap(), stored);
+    action(&mut app, "context-menu/choose-cover/Change cover image");
+    let broken = files.path().join("broken.svg");
+    fs::write(&broken, "not an SVG").unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![broken]));
+    cx.run_until_parked();
+    assert_eq!(image().unwrap(), stored);
+    action(&mut app, "context-menu/choose-cover/Change cover image");
+    let replacement = files.path().join("Other.svg");
+    fs::write(&replacement, include_bytes!("../../twome_albedo.svg")).unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![replacement.clone()]));
+    cx.run_until_parked();
+    assert_ne!(image().unwrap(), stored);
+    assert!(original.is_file());
+    fs::remove_file(replacement).unwrap();
+    let position = app.debug_bounds(book).unwrap().center();
+    app.simulate_click(position, modifiers);
+    cx.run_until_parked();
+    let resume = app.debug_bounds("resume-document").unwrap();
+    let art = app.debug_bounds("vault-cover-bitmap").unwrap();
+    assert_eq!(art.top(), resume.top());
+    assert_eq!(art.bottom_right(), resume.bottom_right());
+    handle
+        .update(cx, |view, window, cx| view.close_vault(window, cx))
+        .unwrap();
+    action(&mut app, "context-menu/remove-cover/Remove cover image");
+    assert!(image().is_none());
+    assert!(app.debug_bounds("custom-vault-cover").is_none());
+    assert_eq!(
+        read_test_session(config.path()).vaults[0].cover_color(),
+        Some(0x668ac3)
+    );
 }

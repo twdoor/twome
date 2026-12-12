@@ -1,8 +1,8 @@
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gpui::{Context, Task, Window};
 
-use super::{Workspace, edge_surface::Reveal};
+use super::{Workspace, edge_surface::exit_fraction};
 use crate::templates::DocumentView;
 
 #[derive(Default)]
@@ -10,7 +10,7 @@ pub(super) struct WritingTools {
     pub writing: bool,
     pub opacity: f32,
     shown: bool,
-    fade: Reveal,
+    hiding_since: Option<Instant>,
     idle: Option<Task<()>>,
 }
 
@@ -42,24 +42,35 @@ impl Workspace {
                 opacity: 1.,
                 ..Default::default()
             };
-            self.tools.fade.open = true;
             self.sidebar.drawer = false;
             self.sidebar.reveal = Default::default();
             if writing {
-                self.delay_hiding_tools(Duration::from_millis(1800), cx);
+                self.delay_hiding_tools(Duration::from_millis(950), cx);
             }
         }
         let pinned = self.sidebar.drawer
             || (self.form.is_some() && self.chapter_form().is_none())
             || self.closing_form.is_some()
             || self
-                .panes
+                .visible_panes()
                 .iter()
                 .any(|pane| pane.panel == Some(super::documents::SidePanel::Connections));
-        self.tools.opacity =
-            self.tools
-                .fade
-                .animate(!writing || pinned || self.tools.shown, window, cx);
+        // Make the controls clickable on the very first frame at the edge.
+        // Only the exit fades, and returning cancels it immediately.
+        self.tools.opacity = if !writing || pinned || self.tools.shown {
+            self.tools.hiding_since = None;
+            1.
+        } else if cx.reduce_motion() {
+            0.
+        } else {
+            let now = cx.background_executor().now();
+            let start = *self.tools.hiding_since.get_or_insert(now);
+            let opacity = 1. - exit_fraction(start, now);
+            if opacity > 0. {
+                window.request_animation_frame();
+            }
+            opacity
+        };
     }
 
     pub(super) fn set_tools_visible(&mut self, shown: bool, cx: &mut Context<Self>) {
@@ -71,6 +82,9 @@ impl Workspace {
     }
 
     pub(super) fn delay_hiding_tools(&mut self, delay: Duration, cx: &Context<Self>) {
+        if !self.tools.shown {
+            return;
+        }
         self.tools.idle = Some(cx.spawn(async move |view, cx| {
             cx.background_executor().timer(delay).await;
             let _ = view.update(cx, |view, cx| view.set_tools_visible(false, cx));
@@ -89,7 +103,6 @@ impl Workspace {
                 pane.manuscript_panel.dismiss(None, cx);
             }
             self.set_tools_visible(false, cx);
-            cx.notify();
         }
     }
 }

@@ -6,18 +6,15 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use ely_core::{layout::ScrollArea, primitives::IconName};
+use ely_core::primitives::IconName;
 use ely_documents::MarkdownBlock;
 use gpui::{
     AnyElement, App, ClipboardItem, Context, Div, ElementId, IntoElement, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, RenderOnce, Stateful, Styled, WeakEntity, Window,
-    div, img, prelude::*, px,
+    MouseDownEvent, ParentElement, Stateful, Styled, WeakEntity, Window, div, prelude::*,
 };
-use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 
 use crate::{
-    config::corner_radius,
     templates,
     vault::{Kind, explicit_relative_url, markdown_link},
 };
@@ -25,30 +22,25 @@ use crate::{
 use super::{
     Form, Workspace,
     context_menu::Action,
-    markdown_images::{MarkdownPicture, image_file, remote_url},
+    markdown_images::{image_file, remote_url},
     references::DrawImage,
-    view::{column, icon_button, row},
 };
 
+mod viewer;
+pub(super) use viewer::ImageViewer;
+
 #[derive(Clone)]
-pub(super) struct ImagePreview {
+struct ImagePreview {
     slot: usize,
     alt: String,
     url: String,
-    base: Arc<Path>,
     file: Option<PathBuf>,
 }
 
 impl ImagePreview {
     fn original_url(&self) -> Option<String> {
         if let Some(file) = &self.file {
-            let path = file.to_str()?;
-            let encoded = path
-                .split('/')
-                .map(|part| utf8_percent_encode(part, NON_ALPHANUMERIC).to_string())
-                .collect::<Vec<_>>()
-                .join("/");
-            return Some(format!("file://{encoded}"));
+            return url::Url::from_file_path(file).ok().map(String::from);
         }
         remote_url(&self.url)
     }
@@ -188,7 +180,6 @@ impl Workspace {
                 slot,
                 alt: alt.clone(),
                 url: url.clone(),
-                base: base.clone(),
                 file: image_file(Some(&base), url),
             };
             let source = ImageSource::Markdown {
@@ -212,7 +203,6 @@ impl Workspace {
             slot,
             alt: "Wiki cover".into(),
             url: String::new(),
-            base: Arc::from(Path::new("")),
             file: Some(file),
         };
         image_control(
@@ -235,78 +225,17 @@ impl Workspace {
         if !self.flush_inline(cx) {
             return;
         }
+        self.active = preview.slot;
         self.clear_hover(preview.slot);
         self.context_menu = None;
-        self.image_preview = Some(preview);
-        window.focus(&self.focus, cx);
+        let owner = cx.weak_entity();
+        self.image_preview = Some(cx.new(|cx| ImageViewer::new(preview, owner, window, cx)));
         cx.notify();
     }
 
     pub(super) fn close_image_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(preview) = self.image_preview.take() {
-            self.focus_pane(preview.slot, window, cx);
-        }
-    }
-
-    pub(super) fn image_preview_view(&self, cx: &Context<Self>) -> Option<AnyElement> {
-        let preview = self.image_preview.as_ref()?;
-        let label = if preview.alt.is_empty() {
-            "Image".into()
-        } else {
-            preview.alt.clone()
-        };
-        Some(
-            div()
-                .absolute()
-                .inset_0()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p_6()
-                .child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .occlude()
-                        .bg(gpui::black().opacity(0.7))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|view, _, window, cx| {
-                                cx.stop_propagation();
-                                view.close_image_preview(window, cx);
-                            }),
-                        ),
-                )
-                .child(super::edge_surface::Cutout::floating(
-                    "image-preview-cutout",
-                    column()
-                        .debug_selector(|| "image-preview".into())
-                        .relative()
-                        .occlude()
-                        .size_full()
-                        .max_w(px(1120.))
-                        .max_h(px(920.))
-                        .overflow_hidden()
-                        .p_2()
-                        .child(
-                            row()
-                                .px_3()
-                                .py_2()
-                                .gap_3()
-                                .justify_between()
-                                .child(div().min_w_0().truncate().child(label))
-                                .child(icon_button(
-                                    "close-image-preview",
-                                    "Close image preview",
-                                    IconName::X,
-                                    cx,
-                                    |view, window, cx| view.close_image_preview(window, cx),
-                                )),
-                        )
-                        .child(div().flex_1().min_h_0().child(PreviewBody(preview.clone()))),
-                ))
-                .into_any_element(),
-        )
+        self.image_preview = None;
+        self.focus_pane(self.active, window, cx);
     }
 
     fn show_image_menu(
@@ -621,46 +550,4 @@ fn image_control(
             });
         })
         .child(body)
-}
-
-#[derive(IntoElement)]
-struct PreviewBody(ImagePreview);
-
-impl RenderOnce for PreviewBody {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        let preview = self.0;
-        if let Some(file) = preview.file {
-            let fallback = preview.alt.clone();
-            return img(file)
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .rounded(corner_radius(cx))
-                .with_fallback(move || {
-                    div()
-                        .size_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(if fallback.is_empty() {
-                            "Could not open image".into()
-                        } else {
-                            format!("Could not open image · {fallback}")
-                        })
-                        .into_any_element()
-                })
-                .into_any_element();
-        }
-        let picture = MarkdownPicture {
-            id: "image-preview-picture".into(),
-            alt: preview.alt,
-            url: preview.url,
-            base: Some(preview.base),
-            radius: corner_radius(cx).into(),
-        };
-        ScrollArea::new("image-preview-scroll")
-            .vertical()
-            .size_full()
-            .child(column().items_center().w_full().child(picture))
-            .into_any_element()
-    }
 }

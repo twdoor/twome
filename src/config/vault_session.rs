@@ -1,16 +1,37 @@
 use std::{
     collections::{BTreeMap, HashSet},
     fs,
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result, ensure};
 use chrono::Utc;
+use serde::Serializer;
 
 use super::{CursorPosition, DeviceSession, VaultActivity, VaultHistory, read_toml, write_toml};
+use crate::vault::portable_path;
 
 const SESSION_DIRECTORY: &str = ".twome";
+
+pub(super) fn write_recent<S: Serializer>(paths: &[PathBuf], out: S) -> Result<S::Ok, S::Error> {
+    out.collect_seq(paths.iter().map(|path| portable_path(path)))
+}
+
+pub(super) fn write_cursors<S: Serializer>(
+    cursors: &BTreeMap<PathBuf, CursorPosition>,
+    out: S,
+) -> Result<S::Ok, S::Error> {
+    out.collect_map(
+        cursors
+            .iter()
+            .map(|(path, position)| (portable_path(path), position)),
+    )
+}
+
+pub(super) fn write_editor<S: Serializer>(path: &Path, out: S) -> Result<S::Ok, S::Error> {
+    out.serialize_str(&portable_path(path))
+}
 
 #[derive(Clone)]
 pub struct PortableSession {
@@ -288,14 +309,36 @@ impl VaultHistory {
             .daily_goal = goal;
     }
 
-    pub fn cover_color(&self) -> Option<u32> {
+    fn cover(&self) -> Option<&DeviceSession> {
         self.records()
-            .filter_map(|(id, record)| {
-                (record.cover_at != 0 || record.cover_color.is_some())
-                    .then_some(((record.cover_at, id), record.cover_color))
-            })
-            .max_by_key(|(order, _)| *order)
-            .and_then(|(_, color)| color)
+            .filter(|(_, record)| record.cover_at != 0 || record.cover_color.is_some())
+            .max_by_key(|(id, record)| (record.cover_at, *id))
+            .map(|(_, record)| record)
+    }
+
+    pub fn cover_color(&self) -> Option<u32> {
+        self.cover()?.cover_color
+    }
+
+    pub fn cover_image(&self) -> Option<PathBuf> {
+        let name = self.cover()?.cover_image.as_deref()?;
+        // A synced session may only name a cover inside this vault's .twome folder.
+        (name.starts_with("cover-") && Path::new(name).file_name()? == name)
+            .then(|| self.path.join(SESSION_DIRECTORY).join(name))
+    }
+
+    pub fn import_cover(&mut self, extension: &str, bytes: &[u8]) -> Result<PathBuf> {
+        let directory = self.path.join(SESSION_DIRECTORY);
+        check_directory(&directory, true)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("cover-")
+            .suffix(&format!(".{extension}"))
+            .tempfile_in(directory)?;
+        file.write_all(bytes)?;
+        let (_, path) = file.keep()?;
+        self.set_cover_color(self.cover_color());
+        self.local.cover_image = Some(path.file_name().unwrap().to_string_lossy().into_owned());
+        Ok(path)
     }
 
     pub fn set_cover_color(&mut self, color: Option<u32>) {
@@ -306,6 +349,7 @@ impl VaultHistory {
             .unwrap_or(0);
         self.local.cover_at = next_stamp(latest);
         self.local.cover_color = color;
+        self.local.cover_image = None;
     }
 }
 
@@ -319,6 +363,23 @@ mod tests {
 
     use super::*;
     use crate::config::Session;
+
+    #[test]
+    fn synced_session_uses_the_same_paths_on_windows_and_linux() {
+        let book = Path::new("Manuscripts").join("Novel.md");
+        let chapter = Path::new("Texts").join("Act I").join("Dawn.md");
+        let mut library = Session::default();
+        library.visit(PathBuf::from("Vault"), Some(book.clone()));
+        let history = &mut library.vaults[0];
+        history.record_cursor(&book, &chapter, 8);
+        let data = toml::to_string(&history.local).unwrap();
+        assert_eq!(data.matches("Manuscripts/Novel.md").count(), 2);
+        assert!(data.contains("Texts/Act I/Dawn.md"));
+        assert_eq!(
+            toml::from_str::<DeviceSession>(&data).unwrap(),
+            history.local
+        );
+    }
 
     #[test]
     fn legacy_state_moves_into_the_vault_and_device_activity_merges() {

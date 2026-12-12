@@ -12,8 +12,11 @@ fail() {
 }
 
 [ "$#" -le 1 ] || fail 'Usage: sh install.sh [vVERSION]'
-[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] ||
-    fail 'Twome releases are available for x86-64 Linux.'
+case "$(uname -s)-$(uname -m)" in
+    Linux-x86_64|Linux-amd64) asset=Twome-x86_64.AppImage ;;
+    Linux-aarch64|Linux-arm64) asset=Twome-aarch64.AppImage ;;
+    *) fail 'Twome AppImages are available for x86-64 and ARM64 Linux.' ;;
+esac
 [ "$(id -u)" -ne 0 ] || fail 'Run the installer as your regular user.'
 
 releases=https://github.com/twdoor/twome/releases
@@ -28,7 +31,6 @@ fi
 
 bin_dir=$HOME/.local/bin
 target=$bin_dir/twome
-asset=Twome-x86_64.AppImage
 mkdir -p -- "$bin_dir"
 stage=$(mktemp -d "$bin_dir/.twome-install.XXXXXX")
 rollback=false
@@ -59,9 +61,16 @@ download() {
 
 download SHA256SUMS 16384
 download "$asset" 536870912
-read -r expected filename < "$stage/SHA256SUMS"
+expected=
+while read -r hash filename; do
+    if [ "$filename" = "$asset" ]; then
+        [ -z "$expected" ] || fail 'Duplicate AppImage checksum.'
+        expected=$hash
+    fi
+done < "$stage/SHA256SUMS"
+[ -n "$expected" ] || fail "Missing checksum for $asset."
 actual=$(sha256sum -- "$stage/$asset")
-[ "$filename" = "$asset" ] && [ "$expected" = "${actual%% *}" ] ||
+[ "$expected" = "${actual%% *}" ] ||
     fail 'The AppImage checksum did not match.'
 chmod 755 -- "$stage/$asset"
 version=$(APPIMAGE_EXTRACT_AND_RUN=1 "$stage/$asset" --version) ||

@@ -483,12 +483,20 @@ pub struct VaultHistory {
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct DeviceSession {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(
+        skip_serializing_if = "Vec::is_empty",
+        serialize_with = "vault_session::write_recent"
+    )]
     pub recent: Vec<PathBuf>,
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    #[serde(
+        skip_serializing_if = "BTreeMap::is_empty",
+        serialize_with = "vault_session::write_cursors"
+    )]
     pub cursors: BTreeMap<PathBuf, CursorPosition>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cover_color: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cover_image: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<VaultActivity>,
     #[serde(skip_serializing_if = "is_zero")]
@@ -543,6 +551,7 @@ impl VaultActivity {
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 pub struct CursorPosition {
+    #[serde(serialize_with = "vault_session::write_editor")]
     pub editor: PathBuf,
     pub offset: usize,
     #[serde(default, skip_serializing_if = "is_zero")]

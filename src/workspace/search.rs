@@ -36,6 +36,11 @@ impl SearchPanel {
     }
 }
 
+// Match both pasted Windows paths and the forward slashes used in vault links.
+pub(super) fn file_query(input: &str) -> String {
+    crate::vault::portable_path(std::path::Path::new(input.trim())).to_lowercase()
+}
+
 // The query is trimmed and lowercased once by the caller.
 pub(super) fn match_rank(text: &str, query: &str) -> Option<(u8, Reverse<i32>)> {
     if query.is_empty() {

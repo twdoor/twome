@@ -36,7 +36,7 @@ impl Workspace {
         }
         let default = if compact {
             self.appearance.layout.sidebar_width.min(132.)
-        } else if self.split {
+        } else if self.show_split() {
             self.appearance.layout.sidebar_width.min(164.)
         } else {
             self.appearance.layout.sidebar_width
@@ -56,7 +56,7 @@ impl Workspace {
     ) -> AnyElement {
         let root = wiki_root(folder).expect("folder is within a wiki");
         let colors = &cx.theme().colors;
-        let sidebar_right = self.split && slot == 1;
+        let sidebar_right = self.show_split() && slot == 1;
         let limit = (pane_width - 170.).clamp(124., 460.);
         let width = self.wiki_rail_width(slot, pane_width);
         let hidden = width == 0.;
@@ -151,7 +151,10 @@ impl Workspace {
                 body.child(
                     column()
                         .debug_selector(|| "wiki-sidebar".into())
-                        .when(self.sidebar.drawer && slot == 0, |rail| rail.opacity(0.))
+                        .when(
+                            self.sidebar.drawer && slot == self.visible_slots().start,
+                            |rail| rail.opacity(0.),
+                        )
                         .w(px(width))
                         .flex_shrink_0()
                         .min_h_0()
@@ -307,7 +310,7 @@ impl Workspace {
             let context_path = path.clone();
             let selected = pane.page == Page::Wiki(path.clone());
             let toggle = path.clone();
-            let id = format!("category/{}", path.display());
+            let id = format!("category/{}", crate::vault::portable_path(path));
             rows.push(
                 row()
                     .id(SharedString::from(id.clone()))
@@ -388,7 +391,7 @@ impl Workspace {
             let to_open = path.clone();
             let context_path = path.clone();
             let selected = pane.document() == Some(path);
-            let id = format!("entry/{}", path.display());
+            let id = format!("entry/{}", crate::vault::portable_path(path));
             rows.push(
                 row()
                     .id(SharedString::from(id.clone()))

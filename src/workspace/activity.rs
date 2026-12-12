@@ -54,9 +54,8 @@ impl Workspace {
         self.refresh_vault_session();
         if self.vault.is_some()
             && self
-                .panes
+                .visible_panes()
                 .iter()
-                .take(if self.split { 2 } else { 1 })
                 .any(|pane| pane.page == Page::Home)
         {
             cx.notify();

@@ -18,7 +18,13 @@ const API: &str = "https://api.github.com/repos/twdoor/twome/releases";
 const RELEASE_PAGE: &str = "https://github.com/twdoor/twome/releases/tag";
 const DOWNLOAD: &str = "https://github.com/twdoor/twome/releases/download";
 const CHECKSUMS: &str = "SHA256SUMS";
-const ASSET: &str = "Twome-x86_64.AppImage";
+const ASSET: &str = if cfg!(target_arch = "aarch64") {
+    "Twome-aarch64.AppImage"
+} else if cfg!(target_arch = "x86_64") {
+    "Twome-x86_64.AppImage"
+} else {
+    ""
+};
 const PAGE_SIZE: usize = 100;
 
 #[derive(Clone)]
@@ -43,6 +49,9 @@ struct Asset {
 }
 
 pub fn check(include_prereleases: bool) -> Result<Option<Update>> {
+    if ASSET.is_empty() {
+        return Ok(None);
+    }
     let installed = Version::parse(VERSION)?;
     let mut latest = None;
     for page in 1.. {
@@ -294,6 +303,27 @@ mod tests {
                 state: "uploaded".into(),
             }],
         }
+    }
+
+    #[test]
+    fn skips_downloads_for_other_architectures() -> Result<()> {
+        let installed = Version::parse("1.0.0")?;
+        for asset in [
+            "Twome-x86_64.AppImage",
+            "Twome-aarch64.AppImage",
+            "Twome-Windows-x64.zip",
+            "Twome-Windows-ARM64.zip",
+        ] {
+            let mut candidate = release("v2.0.0", false);
+            candidate.assets[0].name = asset.into();
+            let expected = match std::env::consts::ARCH {
+                "x86_64" => asset == "Twome-x86_64.AppImage",
+                "aarch64" => asset == "Twome-aarch64.AppImage",
+                _ => false,
+            };
+            assert_eq!(candidate.update(&installed, false).is_some(), expected);
+        }
+        Ok(())
     }
 
     #[test]

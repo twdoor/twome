@@ -155,7 +155,7 @@ impl Mention {
         } else {
             INTERNAL_URL
         };
-        let target = self.target.to_string_lossy();
+        let target = portable_path(&self.target);
         format!("{prefix}{}", utf8_percent_encode(&target, NON_ALPHANUMERIC))
     }
 }
@@ -517,7 +517,7 @@ impl Vault {
                 .any(|copy| copy.parent() == Some(parent))
             && let Some(at) = text.find(BYOK_EXPORT)
         {
-            let parent = parent.to_string_lossy();
+            let parent = portable_path(parent);
             let escaped = utf8_percent_encode(&parent, NON_ALPHANUMERIC);
             text.insert_str(
                 at + BYOK_EXPORT.len(),
@@ -2082,6 +2082,16 @@ pub fn wiki_root(path: &Path) -> Option<PathBuf> {
     Some(root)
 }
 
+// Paths written into Markdown and synced sessions always use forward slashes.
+// On Unix a literal backslash is a valid part of a filename.
+pub(crate) fn portable_path(path: &Path) -> std::borrow::Cow<'_, str> {
+    let text = path.to_string_lossy();
+    if cfg!(windows) && text.contains('\\') {
+        return text.replace('\\', "/").into();
+    }
+    text
+}
+
 pub(crate) fn visible_path(name: &str) -> Result<&Path> {
     let name = name.trim();
     ensure!(!name.is_empty(), "Enter a name");
@@ -2090,7 +2100,7 @@ pub(crate) fn visible_path(name: &str) -> Result<&Path> {
         path.components()
             .all(|part| matches!(part, Component::Normal(_)))
             && !name
-                .split('/')
+                .split(std::path::is_separator)
                 .any(|part| part.starts_with('.') || part.is_empty())
             && !name.chars().any(char::is_control),
         "Use visible names inside the vault"
@@ -2392,7 +2402,7 @@ pub fn word_count(path: &Path, title: &str, text: &str) -> usize {
 
 fn full_wikilink(from: &Path, to: &Path, title: &str) -> String {
     let relative = relative_path(from, to);
-    let target = relative.to_string_lossy();
+    let target = portable_path(&relative);
     if !target.contains(['[', ']', '|', '#']) && !title.contains(['[', ']', '|', '#']) {
         let prefix = if target.starts_with("../") { "" } else { "./" };
         format!("[[{prefix}{target}|{title}]]")
@@ -2790,6 +2800,19 @@ fn word_char(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wiki_links_use_portable_paths_across_folders() {
+        let from = Path::new("Manuscripts").join("Novel.md");
+        let to = Path::new("Texts").join("Act I").join("Dawn.md");
+        assert_eq!(
+            full_wikilink(&from, &to, "Dawn"),
+            "[[../Texts/Act I/Dawn.md|Dawn]]"
+        );
+        assert!(
+            visible_path(&format!("Texts{}{}", std::path::MAIN_SEPARATOR, ".private")).is_err()
+        );
+    }
 
     #[test]
     fn manuscript_uses_readable_titles_for_bare_paths_and_preserves_aliases() {

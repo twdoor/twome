@@ -76,8 +76,8 @@
       <section id="start">
         <h2>Your first draft</h2>
         <ol>
-          <li><a href="#install">Install Twome</a> and open it from your application menu.</li>
-          <li>In the library, select <strong>Add vault</strong>. Choose <strong>Open folder</strong> for an existing project or <strong>New vault</strong> to start one.</li>
+          <li><a href="#install">Install Twome</a> and open it.</li>
+          <li>In the library, select <strong>Add vault</strong>. Choose <strong>Open folder</strong> for an existing project or <strong>New vault</strong> to start one. Give the vault a name and choose <strong>Create vault</strong>. Twome creates it inside Documents unless you select another folder with <strong>Browse</strong>.</li>
           <li>On the vault overview, choose <strong>New text</strong>. Give it a title, such as <em>The Crossing</em>. Check the file path in the panel, then press <kbd>Enter</kbd>.</li>
           <li>Start writing. Twome autosaves to the file in your vault. Press <kbd>Ctrl+S</kbd> to save immediately.</li>
         </ol>
@@ -86,18 +86,21 @@
 
       <section id="install">
         <h2>Install and update</h2>
-        <p>The packaged release runs on x86-64 Linux with Wayland or X11. Choose the installer for an application menu entry, or use the portable AppImage.</p>
-        <h3>Install from a terminal</h3>
+        <h3>Windows</h3>
+        <p>Download the <a href="https://github.com/twdoor/twome/releases/latest/download/Twome-Windows-x64.zip">x64 ZIP</a> for Intel or AMD, or the <a href="https://github.com/twdoor/twome/releases/latest/download/Twome-Windows-ARM64.zip">ARM64 ZIP</a> for a Windows on Arm device. Extract the archive and open <code>twome.exe</code>.</p>
+        <p>To update, close Twome and replace <code>twome.exe</code> with the new copy. Your vaults and settings stay in place.</p>
+        <h3>Linux installer</h3>
+        <p>The installer detects x86-64 or ARM64 and adds Twome to your application menu. Both builds support Wayland and X11.</p>
         <p>Run this command as your regular user. It requires <code>curl</code>, <code>flock</code>, and <code>sha256sum</code>.</p>
         <pre><code>curl -fsSLo install.sh https://github.com/twdoor/twome/releases/latest/download/install.sh &amp;&amp; sh install.sh</code></pre>
         <p>The <a href="https://github.com/twdoor/twome/blob/main/install.sh">installer</a> checks the download, saves the app as <code>~/.local/bin/twome</code>, and registers a launcher. Add <code>~/.local/bin</code> to your <code>PATH</code> to open a vault from the terminal.</p>
         <pre><code>twome "/path/to/your/vault"</code></pre>
-        <h3>Run a portable copy</h3>
-        <p>Download <a href="https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage">Twome-x86_64.AppImage</a>. In the folder where you saved it, make the file executable and run it.</p>
+        <h3>Portable Linux AppImage</h3>
+        <p>Download the <a href="https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage">x86-64 AppImage</a> or <a href="https://github.com/twdoor/twome/releases/latest/download/Twome-aarch64.AppImage">ARM64 AppImage</a>. Make it executable and run it. For ARM64, replace <code>x86_64</code> with <code>aarch64</code> in the commands below.</p>
         <pre><code>chmod +x Twome-x86_64.AppImage
 ./Twome-x86_64.AppImage</code></pre>
         <p>If FUSE is unavailable, run <code>APPIMAGE_EXTRACT_AND_RUN=1 ./Twome-x86_64.AppImage</code>. To add the portable copy to your application menu, run it with <code>--install-desktop</code> from its permanent location.</p>
-        <h3>Update an existing installation</h3>
+        <h3>Update on Linux</h3>
         <p>Open <strong>Settings → Updates</strong> to see your version and check for a release. <strong>Update</strong> replaces the AppImage after verification. Its folder must be writable. You can also rerun the installer for the latest stable version.</p>
         <p>Enable <strong>Include prereleases</strong> to try test versions. For build instructions and Linux dependencies, see <a href="https://github.com/twdoor/twome#build-from-source">Build from source</a>.</p>
       </section>
@@ -105,6 +108,7 @@
       <section id="vaults">
         <h2>Vaults and files</h2>
         <p>In the library, drag books to rearrange them, create a shelf with <strong>New shelf</strong>, or right-click a book to change its cover color. Double-click a shelf title to rename it.</p>
+        <p>To use your own artwork, right-click a book and select <strong>Choose cover image</strong>. Twome saves a copy inside the vault. Use <strong>Remove cover image</strong> to return to the generated cover.</p>
         <h3>Find and create files</h3>
         <p>Open <strong>Files</strong> in the project sidebar. Double-click a file to open it. Use <strong>New file</strong> or <kbd>Ctrl+N</kbd> to create one in the current folder. You can change its type in the menu beside the panel title.</p>
         <p>Choose <strong>Folder</strong> to search existing folders or enter a new path such as <code>Drafts/Act One</code>. Twome creates the folders when you create the document. Press <kbd>Ctrl+Enter</kbd> to create it from the optional starting text field.</p>
@@ -136,6 +140,7 @@
         <h2>Search and split view</h2>
         <p>Press <kbd>Ctrl+Space</kbd> to open the Command panel. Type part of a title or path to find a document. Start with <code>&gt;</code> to search commands only. For example, type <code>&gt; split chapter</code> while drafting a manuscript.</p>
         <p>Select <strong>Split</strong> in the top bar and choose a file to open beside your draft. You can also Ctrl-click a search result or an internal link. Drag the divider to adjust the panes, then choose <strong>Single pane</strong> to return.</p>
+        <p>Below 900 pixels wide, the active file fills the window. Use the switch button in the top bar to see the other file. Widen the window to restore the split.</p>
         <img src="assets/split.webp" loading="lazy" width="2360" height="1280" alt="The Lake Orin wiki entry open beside the first chapter of The Far Shore">
         <p>While writing, the toolbar and word count fade. Move your pointer to the top of the window or press <kbd>Esc</kbd> to bring them back. Use <kbd>Ctrl+Shift+B</kbd> to show or hide the project sidebar.</p>
       </section>
@@ -176,6 +181,7 @@
         <h2>Wikis and links</h2>
         <p>Select <strong>New wiki</strong> from the overview. Open the wiki and create categories such as <em>Places</em> and <em>Characters</em>. Choose <strong>New entry</strong> to add a page. Older vaults with a <code>Wiki/</code> folder still open as a wiki.</p>
         <p>Give an entry a cover, aliases, and facts. For a place, try a <em>Region</em> fact. Set up a shared fact on a category overview to use it across entries in that category. Click a block to edit it, then press <kbd>Esc</kbd> or move to another block to see the rendered page.</p>
+        <p>Click a wiki cover or a document image to open it. Scroll or pinch to zoom and drag to pan. Double-click to zoom in or return to the full picture. Press <kbd>0</kbd> to fit the image or <kbd>Esc</kbd> to close it.</p>
         <img src="assets/wiki.webp" loading="lazy" width="2360" height="1280" alt="A wiki organized into Characters and Places, with a cover and facts on the Lake Orin page">
         <h3>Link a scene to a wiki entry</h3>
         <p>Type <code>[[</code> and choose an entry, or select a phrase and press <kbd>Ctrl+K</kbd>. Use a vertical bar to give the link a different label.</p>
@@ -201,7 +207,7 @@ flowchart LR
 
       <section id="shortcuts">
         <h2>Keyboard shortcuts</h2>
-        <p>These are the default Linux bindings. Open <strong>Settings → Shortcuts</strong> to search by action or key. Click a shortcut to change it, or use <strong>+</strong> to add another. Press the new combination, then choose <strong>Save</strong>.</p>
+        <p>These are the default Linux and Windows bindings. Open <strong>Settings → Shortcuts</strong> to search by action or key. Click a shortcut to change it, or use <strong>+</strong> to add another. Press the new combination, then choose <strong>Save</strong>.</p>
         <table>
           <thead><tr><th>Action</th><th>Shortcut</th></tr></thead>
           <tbody>
@@ -229,7 +235,7 @@ flowchart LR
         <h2>Appearance</h2>
         <p>Open <strong>Settings → Writing</strong> to preview the font, size, and line spacing for document text. Adjust the writing width to fit your preferred line length.</p>
         <p>Under <strong>Appearance</strong>, choose the base theme and palette, set the default sidebar width, or adjust the corner radius. Enable <strong>Reduce motion</strong> for instant panels, stationary books on hover, and scrolling without easing.</p>
-        <p>On Linux, settings live in <code>$XDG_CONFIG_HOME/twome/config.toml</code>, usually <code>~/.config/twome/config.toml</code>. An optional <code>theme.toml</code> beside it overrides matching settings. Changes reload while Twome runs.</p>
+        <p>On Windows, settings live in <code>%APPDATA%\twome\config.toml</code>. On Linux, settings live in <code>$XDG_CONFIG_HOME/twome/config.toml</code>, usually <code>~/.config/twome/config.toml</code>. An optional <code>theme.toml</code> beside it overrides matching settings. Changes reload while Twome runs.</p>
       </section>
 
       <section id="templates">

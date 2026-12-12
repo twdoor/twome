@@ -11,7 +11,7 @@ use gpui::{App, Context, Div, Entity, FocusHandle, Keystroke, Window, div, prelu
 use super::{
     Form, Workspace,
     tooltip::Tooltip,
-    view::{Field, button, column, icon, kind_icon, row},
+    view::{Field, button, column, icon, kind_icon, row, small_label},
 };
 use crate::{
     config::corner_radius,
@@ -51,7 +51,7 @@ fn folder_label(path: &Path) -> String {
     if path.as_os_str().is_empty() {
         "Vault root".into()
     } else {
-        path.to_string_lossy().into_owned()
+        crate::vault::portable_path(path).into_owned()
     }
 }
 
@@ -63,6 +63,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> CreationFields {
+        if form == Form::NewVault {
+            return CreationFields {
+                destination: dirs::document_dir()
+                    .or_else(|| dirs::home_dir().map(|home| home.join("Documents"))),
+                focus: Some(cx.focus_handle()),
+                ..Default::default()
+            };
+        }
         if !form.file_creation() {
             return CreationFields::default();
         }
@@ -89,6 +97,54 @@ impl Workspace {
             focus: Some(cx.focus_handle()),
             ..Default::default()
         }
+    }
+
+    pub(super) fn new_vault_fields(&self, cx: &Context<Self>) -> Div {
+        let colors = &cx.theme().colors;
+        let path = self.creation_fields.destination.as_deref();
+        let location = path
+            .map(|path| path.display().to_string())
+            .unwrap_or_else(|| "Choose a folder".into());
+        let label = path
+            .and_then(|path| {
+                let home = dirs::home_dir()?;
+                let relative = path.strip_prefix(home).ok()?;
+                Some(Path::new("~").join(relative).display().to_string())
+            })
+            .unwrap_or_else(|| location.clone());
+        column()
+            .gap_2()
+            .child(small_label("Name", colors.fg_muted))
+            .child(Field::new(&self.form_input).large())
+            .child(small_label("Location", colors.fg_muted).pt_2())
+            .child(
+                row()
+                    .id("vault-location")
+                    .debug_selector(|| "vault-location".into())
+                    .role(gpui::Role::Button)
+                    .aria_label(format!("Change vault location from {location}"))
+                    .tab_index(0)
+                    .cursor_pointer()
+                    .tooltip(Tooltip::text(location))
+                    .gap_2()
+                    .px_3()
+                    .py_2()
+                    .rounded(corner_radius(cx))
+                    .bg(colors.surface)
+                    .hover(|style| style.bg(colors.hover))
+                    .focus_visible(|style| style.bg(colors.active))
+                    .child(icon(IconName::FolderOpen, colors.fg_muted))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_ellipsis_middle()
+                            .child(label),
+                    )
+                    .child(div().text_color(colors.accent).child("Browse…"))
+                    .on_click(cx.listener(|view, _, window, cx| view.browse(window, cx))),
+            )
     }
 
     pub(super) fn creation_options(&self, fallback: &Path, cx: &App) -> (PathBuf, String) {

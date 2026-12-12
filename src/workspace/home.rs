@@ -427,6 +427,7 @@ impl Workspace {
         let wide = pane_width >= 740.;
         let history = self.active_vault_history();
         let cover = Cover::new(&vault.root, history.and_then(|h| h.cover_color()), cx);
+        let image = history.and_then(|h| h.cover_image());
         let (title, caption) = match entry.kind {
             Kind::Manuscript => {
                 let chapters = vault.chapters(path);
@@ -478,12 +479,18 @@ impl Workspace {
                                 .absolute()
                                 .right_0()
                                 .bottom_0()
-                                .h(px(96.))
                                 .w(gpui::relative(0.48))
                                 .max_w(px(354.))
-                                .opacity(0.78)
-                                .group_hover("resume", |s| s.opacity(1.))
-                                .child(cover.banner(paper, cx)),
+                                .when_else(
+                                    image.is_some(),
+                                    |art| art.top_0(),
+                                    |art| {
+                                        art.h(px(96.))
+                                            .opacity(0.78)
+                                            .group_hover("resume", |s| s.opacity(1.))
+                                    },
+                                )
+                                .child(cover.banner(paper, image, cx)),
                         )
                     })
                     .child(
@@ -544,7 +551,7 @@ impl Workspace {
                             let entry = &vault.entries[path];
                             let path = (*path).clone();
                             self.pick_row(
-                                format!("dashboard-recent/{}", path.display()),
+                                format!("dashboard-recent/{}", crate::vault::portable_path(&path)),
                                 entry.title.clone(),
                                 kind_icon(entry.kind),
                                 Some(entry.kind.label().into()),
@@ -645,7 +652,7 @@ impl Workspace {
             }
             Page::Home => unreachable!(),
         };
-        let id = format!("home-card/{}", path.display());
+        let id = format!("home-card/{}", crate::vault::portable_path(path));
         let target = page.clone();
         let context_target = target.clone();
         let tint = kind_color(kind, colors.accent);

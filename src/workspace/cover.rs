@@ -1,17 +1,18 @@
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use ely_core::theme::ActiveTheme;
 use gpui::{
-    App, Bounds, BoxShadow, Div, FontWeight, Hsla, IntoElement, PathBuilder, RenderOnce, Window,
-    black, canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, rgb, size,
-    white,
+    App, Bounds, BoxShadow, Div, FontWeight, Hsla, IntoElement, ObjectFit, PathBuilder, RenderOnce,
+    Window, black, canvas, div, fill, img, linear_color_stop, linear_gradient, point, prelude::*,
+    px, rgb, size, white,
 };
 
 use super::{
-    edge_surface::Reveal,
+    edge_surface::{Reveal, page_radius},
+    markdown_images::load_local_picture,
     view::{column, display_name},
 };
 use crate::config::corner_radius;
@@ -41,10 +42,17 @@ impl Cover {
         Self { ink, seed }
     }
 
-    pub fn banner(self, paper: Hsla, cx: &App) -> impl IntoElement + use<> {
+    pub fn banner(self, paper: Hsla, image: Option<PathBuf>, cx: &App) -> impl IntoElement + use<> {
         let colors = &cx.theme().colors;
         let ink = colors.fg.blend(self.ink.opacity(0.65));
-        self.landscape(paper, ink, colors.accent, true)
+        CoverArt {
+            image,
+            banner: true,
+            paper,
+            generated: self
+                .landscape(paper, ink, colors.accent, true)
+                .into_any_element(),
+        }
     }
 
     // Draw the same little landscape on a binding and on its open vault.
@@ -179,17 +187,85 @@ impl Cover {
 }
 
 #[derive(IntoElement)]
+struct CoverArt {
+    image: Option<PathBuf>,
+    banner: bool,
+    paper: Hsla,
+    generated: gpui::AnyElement,
+}
+
+impl RenderOnce for CoverArt {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let Some(file) = self.image else {
+            return self.generated;
+        };
+        let Some(Ok((image, _))) = load_local_picture("vault-cover".into(), file, window, cx)
+        else {
+            return self.generated;
+        };
+        let radius = if self.banner {
+            page_radius(cx)
+        } else {
+            corner_radius(cx)
+        };
+        let (angle, color) = if self.banner {
+            (90., self.paper)
+        } else {
+            (180., black().opacity(0.82))
+        };
+        div()
+            .debug_selector(|| "custom-vault-cover".into())
+            .relative()
+            .size_full()
+            .overflow_hidden()
+            .child(
+                img(image)
+                    .debug_selector(|| "vault-cover-bitmap".into())
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .max_w_full()
+                    .max_h_full()
+                    .object_fit(ObjectFit::Cover)
+                    .rounded(radius)
+                    .when(!self.banner, |art| art.rounded_l(radius / 2.)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .rounded(radius)
+                    .when(!self.banner, |art| art.rounded_l(radius / 2.))
+                    .bg(linear_gradient(
+                        angle,
+                        linear_color_stop(color, 0.18),
+                        linear_color_stop(color.alpha(0.), 0.9),
+                    )),
+            )
+            .into_any_element()
+    }
+}
+
+#[derive(IntoElement)]
 pub(super) struct Book {
     title: String,
     cover: Cover,
+    image: Option<PathBuf>,
     current: bool,
 }
 
 impl Book {
-    pub fn new(path: &Path, color: Option<u32>, current: bool, cx: &App) -> Self {
+    pub fn new(
+        path: &Path,
+        color: Option<u32>,
+        image: Option<PathBuf>,
+        current: bool,
+        cx: &App,
+    ) -> Self {
         Self {
             title: display_name(path),
             cover: Cover::new(path, color, cx),
+            image,
             current,
         }
     }
@@ -227,13 +303,19 @@ impl Book {
             .shadow(vec![shadow])
             .bg(shade(180., cloth.blend(white().opacity(0.06)), cloth))
             .child(
-                div()
-                    .absolute()
-                    .left(px(12.))
-                    .right_0()
-                    .bottom(px(7.))
-                    .h(px(83.))
-                    .child(self.cover.landscape(cloth, foil, foil, false)),
+                div().absolute().inset_0().child(CoverArt {
+                    image: self.image,
+                    banner: false,
+                    paper: cloth,
+                    generated: div()
+                        .absolute()
+                        .left(px(12.))
+                        .right_0()
+                        .bottom(px(7.))
+                        .h(px(83.))
+                        .child(self.cover.landscape(cloth, foil, foil, false))
+                        .into_any_element(),
+                }),
             )
             .child(
                 div()

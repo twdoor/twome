@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     Form, Workspace,
-    search::match_rank,
+    search::{file_query, match_rank},
     settings::Tab,
     tooltip::{IconButton, Tooltip},
     view::{
@@ -51,7 +51,7 @@ impl Workspace {
     fn command_results(&self, slot: usize, input: &str) -> Vec<CommandRow> {
         let input = input.trim_start();
         let command_query = input.strip_prefix('>');
-        let query = command_query.unwrap_or(input).trim().to_lowercase();
+        let query = file_query(command_query.unwrap_or(input));
         let mut results = Vec::new();
         if let Some(vault) = &self.vault
             && command_query.is_none()
@@ -60,7 +60,7 @@ impl Workspace {
                 if vault.exported_copies.contains(path) {
                     return None;
                 }
-                let display = path.to_string_lossy();
+                let display = crate::vault::portable_path(path);
                 let rank = match_rank(&entry.title, &query)
                     .map(|rank| (rank, 0))
                     .into_iter()
@@ -190,7 +190,7 @@ impl Workspace {
         match target {
             Target::Document(path) => {
                 if !beside
-                    && self.split
+                    && self.show_split()
                     && self.panes[slot].picker.is_none()
                     && self
                         .panes
@@ -240,10 +240,11 @@ impl Workspace {
         let pane = &self.panes[slot];
         match action {
             Palette | Settings | Shortcuts | Appearance | Browse | Open | NewVault | Sidebar
-            | Split | Save | Files | Refresh | Home | Library | NewText | NewManuscript
-            | NewOutline | NewEntry | NewWiki | NewFolder => true,
+            | Save | Files | Refresh | Home | Library | NewText | NewManuscript | NewOutline
+            | NewEntry | NewWiki | NewFolder => true,
             Template(id) => self.templates.local().any(|(_, t)| t.id == *id),
-            Swap => self.split,
+            Split => self.can_split,
+            Swap => self.show_split(),
             Back => !pane.history.is_empty(),
             Forward => !pane.forward.is_empty(),
             NewCategory => self.wiki_context(slot).is_some(),
@@ -457,7 +458,7 @@ impl Workspace {
         let colors = &cx.theme().colors;
         let hint = if results.is_empty() {
             "Try a title, an action or a shortcut"
-        } else if file && window.viewport_size().width > px(550.) {
+        } else if file && self.can_split {
             if cfg!(target_os = "macos") {
                 "Enter to open    ⌘ Enter to open beside"
             } else {
@@ -672,7 +673,7 @@ impl Workspace {
                             .child(detail)
                     })),
             )
-            .when(file, |line| {
+            .when(file && self.can_split, |line| {
                 line.child(
                     row()
                         .id("open-beside")

@@ -332,7 +332,10 @@ impl Workspace {
         } else {
             0.
         };
-        if self.tools.writing && slot == 0 && margin < self.appearance.layout.sidebar_width {
+        if self.tools.writing
+            && slot == self.visible_slots().start
+            && margin < self.appearance.layout.sidebar_width
+        {
             dim = dim.max(self.sidebar.reveal.position(cx).0);
         }
         let body = match (view, raw) {
@@ -440,7 +443,7 @@ impl Workspace {
                     .when(
                         self.tools.writing
                             && self.appearance.layout.writing_hints
-                            && !self.split
+                            && !self.show_split()
                             && self.form.is_none()
                             && pane.panel.is_none()
                             && !self.sidebar.drawer,
@@ -512,7 +515,7 @@ impl Workspace {
                                     .debug_selector(move || format!("document-panel-{slot}"))
                                     .child(panel),
                             )
-                            .in_pane(slot, self.split),
+                            .in_pane(slot, self.show_split()),
                         ),
                 )
             })

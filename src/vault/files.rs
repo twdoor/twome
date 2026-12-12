@@ -359,7 +359,7 @@ impl Vault {
             let replacement = if wiki {
                 let label = wiki_label(raw);
                 let path = relative_path(destination, target);
-                let relative = path.to_string_lossy();
+                let relative = portable_path(&path);
                 if !relative.contains(['[', ']', '|', '#']) {
                     let prefix = if relative.starts_with("../") {
                         ""

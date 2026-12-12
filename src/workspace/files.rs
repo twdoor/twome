@@ -805,7 +805,8 @@ impl Workspace {
                                 })
                                 .children(directories.into_iter().map(|path| {
                                     let path = path.clone();
-                                    let selector = format!("folder/{}", path.display());
+                                    let selector =
+                                        format!("folder/{}", crate::vault::portable_path(&path));
                                     let destination = path.clone();
                                     let context_path = path.clone();
                                     let target = self
@@ -837,7 +838,8 @@ impl Workspace {
                                     let context_path = path.clone();
                                     let selected = self.file_browser.selected.contains(path);
                                     let can_move = !vault.is_export(path);
-                                    let browse_selector = format!("browse/{}", path.display());
+                                    let browse_selector =
+                                        format!("browse/{}", crate::vault::portable_path(path));
                                     let workspace = cx.weak_entity();
                                     let order = ordered.clone();
                                     self.pick_row(

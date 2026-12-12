@@ -208,9 +208,8 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let hovered = self
-            .panes
-            .iter()
-            .position(|pane| pane.manuscript_panel.reveal.open);
+            .visible_slots()
+            .find(|&slot| self.panes[slot].manuscript_panel.reveal.open);
         if let Some(slot) = hovered {
             if self.panes[slot].panel == Some(SidePanel::Chapters) {
                 self.close_chapters(slot, window, cx);
@@ -229,7 +228,7 @@ impl Workspace {
             && !self.sidebar.drawer
             && self.panes[slot].panel.is_none()
             && self.is_manuscript(slot)
-            && (slot == 0 || self.split)
+            && self.visible_slots().contains(&slot)
     }
 
     fn wait_for_chapters(
@@ -266,7 +265,13 @@ impl Workspace {
                     && view.can_hover_chapters(slot)
                     && here.y >= bounds.top()
                     && here.y <= bounds.bottom()
-                    && here.x >= bounds.left() - px(if slot == 0 { PAGE_INSET } else { 0. })
+                    && here.x
+                        >= bounds.left()
+                            - px(if slot == view.visible_slots().start {
+                                PAGE_INSET
+                            } else {
+                                0.
+                            })
                     && here.x <= bounds.left() + px(EDGE_WIDTH)
                     && (here - position).magnitude() < 5.
                 {
@@ -315,7 +320,11 @@ impl Workspace {
         let (position, animating) = motion.reveal.position(cx);
         let visible = motion.edge == PanelOrigin::Left && (motion.reveal.open || animating);
         let pinned = pane.panel == Some(SidePanel::Chapters);
-        let gutter = if slot == 0 { PAGE_INSET } else { 0. };
+        let gutter = if slot == self.visible_slots().start {
+            PAGE_INSET
+        } else {
+            0.
+        };
         let edge = column()
             .id(("chapter-edge", slot))
             .absolute()
@@ -427,7 +436,7 @@ impl Workspace {
                         .py(page_radius(cx))
                         .child(panel.opacity(content_opacity(position))),
                 )
-                .in_pane(slot, self.split),
+                .in_pane(slot, self.show_split()),
             )
             .into_any_element()
     }

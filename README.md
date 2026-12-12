@@ -3,12 +3,12 @@
   Twome
 </h1>
 
-<p align="center">A Markdown writing app for Linux that keeps your work in local files.</p>
+<p align="center">A Markdown writing app for Linux and Windows that keeps your work in local files.</p>
 
 <p align="center">
   <a href="https://twdoor.github.io/twome/">Website</a> ·
   <a href="https://twdoor.github.io/twome/guide.html">Documentation</a> ·
-  <a href="https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage">Download for Linux</a> ·
+  <a href="#install">Downloads</a> ·
   <a href="https://github.com/twdoor/twome/releases">Releases</a>
 </p>
 
@@ -18,15 +18,22 @@ Twome (pronounced *tome*) opens a folder of Markdown files as a **vault**. Write
 
 ## Install
 
-On **x86-64 Linux**, run this command as your regular user to install or update to the latest stable release.
+| Platform | Intel or AMD (x64) | ARM64 |
+| --- | --- | --- |
+| Windows | [Portable ZIP](https://github.com/twdoor/twome/releases/latest/download/Twome-Windows-x64.zip) | [Portable ZIP](https://github.com/twdoor/twome/releases/latest/download/Twome-Windows-ARM64.zip) |
+| Linux | [AppImage](https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage) | [AppImage](https://github.com/twdoor/twome/releases/latest/download/Twome-aarch64.AppImage) |
+
+**Windows** — Extract the ZIP and open `twome.exe`. To update, close Twome and replace the executable with the one from the new ZIP. The vault and settings stay in their own folders.
+
+**Linux** — Make the AppImage executable and run it, or use the installer below for an application menu entry. Run it as your regular user. It detects x86-64 and ARM64 automatically.
 
 ```sh
 curl -fsSLo install.sh https://github.com/twdoor/twome/releases/latest/download/install.sh && sh install.sh
 ```
 
-The [installer](install.sh) uses `curl`, `flock`, and `sha256sum`. It verifies the download, installs Twome in `~/.local/bin`, and adds it to your application menu. To install a specific release, pass its tag to the downloaded script with `sh install.sh v0.6.0`.
+The [installer](install.sh) uses `curl`, `flock`, and `sha256sum`. It verifies the download, installs Twome in `~/.local/bin`, and adds it to your application menu. To install a specific release, pass its tag to the downloaded script with `sh install.sh v0.6.1`.
 
-For portable use, download [Twome-x86_64.AppImage](https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage), make it executable, and run it. The AppImage supports Wayland and X11. See [installation and updates](https://twdoor.github.io/twome/guide.html#install) for FUSE troubleshooting and desktop integration.
+Both AppImages support Wayland and X11. See [installation and updates](https://twdoor.github.io/twome/guide.html#install) for FUSE troubleshooting and desktop integration.
 
 ## Start writing
 
@@ -51,7 +58,17 @@ The [full reference](REFERENCE.md) covers file formats, shortcuts, template plug
 
 ## Build from source
 
-Twome uses Rust, GPUI, and Ely. On Linux, install Rust 1.95 or later, a C compiler, `pkg-config`, and the Fontconfig, FreeType, Wayland, and xkbcommon development libraries. Running the app requires a working graphics driver.
+Twome uses Rust 1.95 or later, GPUI, and Ely.
+
+**Windows** — Install the native Rust MSVC toolchain for x64 or ARM64, Visual Studio Build Tools with Desktop development with C++, and the Windows SDK with `fxc.exe`. Run these commands in PowerShell.
+
+```powershell
+cargo test --locked
+cargo build --locked --release
+.\target\release\twome.exe
+```
+
+**Linux** — Install a C compiler, `pkg-config`, and the Fontconfig, FreeType, Wayland, and xkbcommon development libraries. Running the app requires a working graphics driver.
 
 ```sh
 cargo run --locked
@@ -77,6 +94,6 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory docs
 
 ### Publish a release
 
-Set the version in [Cargo.toml](Cargo.toml), update `Cargo.lock`, and push a matching Git tag such as `v0.6.0`. The [release workflow](.github/workflows/release.yml) builds and tests Twome, then publishes the AppImage, checksum, and installer. Tags such as `v0.7.0-rc.1` publish prereleases.
+Run [Desktop builds](.github/workflows/release.yml) manually to build and test all four targets and download the artifacts without publishing. For a release, update [Cargo.toml](Cargo.toml) and `Cargo.lock`, then push the matching tag, such as `v0.6.1`. After all four builds pass, the workflow publishes the two AppImages, two portable ZIPs, `SHA256SUMS`, and the Linux installer. Tags such as `v0.7.0-rc.1` publish prereleases.
 
-To package locally, run `scripts/build-appimage.sh target/release/twome APPIMAGETOOL RUNTIME dist` with the x86-64 appimagetool and runtime pinned in the workflow. Packaging uses `patchelf` and `desktop-file-validate`.
+To package locally, run `scripts/build-appimage.sh target/release/twome APPIMAGETOOL RUNTIME dist` on Linux with the matching appimagetool and runtime pinned in the workflow. Packaging uses `patchelf` and `desktop-file-validate`. On Windows, use `./scripts/build-windows.ps1 -Binary target/release/twome.exe -Arch x64` or substitute `ARM64`. The workflow links the MSVC runtime statically for portable builds.

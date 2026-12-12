@@ -34,12 +34,18 @@ const COVER_COLORS: [(&str, u32); 6] = [
 struct VaultDrag {
     path: PathBuf,
     color: Option<u32>,
+    image: Option<PathBuf>,
 }
 
 impl Render for VaultDrag {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        Book::new(&self.path, self.color, false, cx).face(1., cx)
+        Book::new(&self.path, self.color, self.image.clone(), false, cx).face(1., cx)
     }
+}
+
+enum CoverChoice {
+    Generated(Option<u32>),
+    Image(gpui::Image),
 }
 
 pub(super) enum LibraryMenu {
@@ -232,12 +238,13 @@ impl Workspace {
         let target = path.to_owned();
         let open = target.clone();
         let title = display_name(path);
-        let color = self
+        let history = self
             .session
             .vaults
             .iter()
-            .find(|history| history.path == path)
-            .and_then(|history| history.cover_color());
+            .find(|history| history.path == path);
+        let color = history.and_then(|history| history.cover_color());
+        let image = history.and_then(|history| history.cover_image());
         let menu_path = path.to_owned();
         let current =
             self.session.vaults.first().is_some_and(|history| {
@@ -247,7 +254,7 @@ impl Workspace {
             .w(px(BOOK_WIDTH))
             .h(px(BOOK_HEIGHT))
             .rounded(corner_radius(cx))
-            .child(Book::new(path, color, current, cx))
+            .child(Book::new(path, color, image.clone(), current, cx))
             .id(SharedString::from(id.clone()))
             .debug_selector(move || id.clone())
             .role(gpui::Role::Button)
@@ -274,6 +281,7 @@ impl Workspace {
                 VaultDrag {
                     path: path.to_owned(),
                     color,
+                    image,
                 },
                 |drag, _, _, cx| cx.new(|_| drag.clone()),
             )
@@ -321,10 +329,11 @@ impl Workspace {
                                 .bottom_0()
                                 .w(gpui::relative(0.42))
                                 .h(px(148.))
-                                .child(
-                                    Cover::new(Path::new("Library"), None, cx)
-                                        .banner(colors.surface, cx),
-                                ),
+                                .child(Cover::new(Path::new("Library"), None, cx).banner(
+                                    colors.surface,
+                                    None,
+                                    cx,
+                                )),
                         )
                         .child(
                             column()
@@ -415,16 +424,60 @@ impl Workspace {
             .iter()
             .position(|shelf| shelf.vaults.iter().any(|vault| vault == path))?;
         let colors = &cx.theme().colors;
-        let cover = self
+        let history = self
             .session
             .vaults
             .iter()
-            .find(|history| &history.path == path)
-            .and_then(|history| history.cover_color());
+            .find(|history| history.path == path)?;
+        let cover = history.cover_color();
+        let custom = history.cover_image().is_some();
+        let choose = path.to_owned();
+        let remove = path.to_owned();
         let automatic = path.to_owned();
         let forget = path.to_owned();
         let body = column()
-            .child(small_label("Cover color", colors.fg_muted).px_2())
+            .child(
+                context_menu::item(
+                    "choose-cover",
+                    if custom {
+                        "Change cover image"
+                    } else {
+                        "Choose cover image"
+                    }
+                    .into(),
+                    IconName::Image,
+                    cx,
+                )
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    view.context_menu = None;
+                    let path = choose.clone();
+                    view.pick_image(
+                        "Choose a vault cover",
+                        window,
+                        cx,
+                        move |view, image, _, _| view.save_cover(&path, CoverChoice::Image(image)),
+                    );
+                    cx.notify();
+                })),
+            )
+            .when(custom, |menu| {
+                menu.child(
+                    context_menu::item(
+                        "remove-cover",
+                        "Remove cover image".into(),
+                        IconName::X,
+                        cx,
+                    )
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        view.set_generated_cover(&remove, cover, cx);
+                    })),
+                )
+            })
+            .child(
+                small_label("Generated cover color", colors.fg_muted)
+                    .px_2()
+                    .pt_2(),
+            )
             .child(
                 row()
                     .px_2()
@@ -453,12 +506,11 @@ impl Workspace {
                             .tooltip(Tooltip::text(label))
                             .hover(|style| style.opacity(0.82))
                             .focus_visible(|style| style.opacity(0.65))
-                            .when(cover == Some(value), |tile| {
+                            .when(!custom && cover == Some(value), |tile| {
                                 tile.child(icon(IconName::Check, check))
                             })
                             .on_click(cx.listener(move |view, _, _, cx| {
-                                view.context_menu = None;
-                                view.set_cover_color(&path, Some(value), cx);
+                                view.set_generated_cover(&path, Some(value), cx);
                             }))
                     })),
             )
@@ -466,8 +518,7 @@ impl Workspace {
                 menu.child(
                     context_menu::item("automatic", "Automatic".into(), IconName::RotateCw, cx)
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            view.context_menu = None;
-                            view.set_cover_color(&automatic, None, cx);
+                            view.set_generated_cover(&automatic, None, cx);
                         })),
                 )
             })
@@ -606,22 +657,35 @@ impl Workspace {
         self.save_shelves(previous)
     }
 
-    fn set_cover_color(&mut self, path: &Path, color: Option<u32>, cx: &mut Context<Self>) {
+    fn set_generated_cover(&mut self, path: &Path, color: Option<u32>, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if let Err(error) = self.save_cover(path, CoverChoice::Generated(color)) {
+            self.set_status(error, cx);
+        }
+        cx.notify();
+    }
+
+    fn save_cover(&mut self, path: &Path, choice: CoverChoice) -> Result<()> {
         let Some(index) = self
             .session
             .vaults
             .iter()
             .position(|history| history.path == path)
         else {
-            return;
+            return Ok(());
         };
         let history = &mut self.session.vaults[index];
-        if let Err(error) = history.refresh_portable() {
-            self.set_status(error, cx);
-            return;
-        }
+        history.refresh_portable()?;
         let previous = history.local.clone();
-        history.set_cover_color(color);
+        let imported = match choice {
+            CoverChoice::Generated(color) => {
+                history.set_cover_color(color);
+                None
+            }
+            CoverChoice::Image(image) => {
+                Some(history.import_cover(image.format.extension(), &image.bytes)?)
+            }
+        };
         let result = if history.is_portable() {
             history.save_portable()
         } else {
@@ -629,9 +693,13 @@ impl Workspace {
         };
         if let Err(error) = result {
             self.session.vaults[index].local = previous;
-            self.set_status(error, cx);
+            if let Some(path) = imported {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(error);
         }
-        cx.notify();
+        self.status = None;
+        Ok(())
     }
 
     fn save_shelves(&mut self, previous: Vec<Shelf>) -> Result<()> {

@@ -501,7 +501,7 @@ impl Workspace {
                 .children(choices.into_iter().enumerate().map(|(index, choice)| {
                     let selector = choice.path.as_ref().map_or_else(
                         || format!("assign-row/{:?}", choice.outline_row),
-                        |path| format!("picker/{}", path.display()),
+                        |path| format!("picker/{}", crate::vault::portable_path(path)),
                     );
                     column()
                         .id(("chapter-choice", index))

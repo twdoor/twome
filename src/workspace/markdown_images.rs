@@ -86,17 +86,11 @@ impl Workspace {
 }
 
 fn clipboard_image_path(text: &str) -> Option<PathBuf> {
-    let url = text.trim().strip_prefix("file://")?;
-    let url = url.strip_prefix("localhost").unwrap_or(url);
-    if !url.starts_with('/') || url.contains(['\n', '\r']) {
+    let url = text.trim();
+    if !url.starts_with("file://") || url.contains(['\n', '\r']) {
         return None;
     }
-    let path = PathBuf::from(
-        percent_encoding::percent_decode_str(url)
-            .decode_utf8()
-            .ok()?
-            .as_ref(),
-    );
+    let path = image_file(None, url)?;
     (path.is_file() && image_extension(&path).is_some()).then_some(path)
 }
 
@@ -137,8 +131,8 @@ impl Workspace {
         on_image: impl FnOnce(&mut Self, Image, &mut Window, &mut ViewContext<Self>) -> Result<()>
         + 'static,
     ) {
-        let Some(vault) = &self.vault else { return };
-        let root = vault.root.clone();
+        let root = self.vault.as_ref().map(|vault| vault.root.clone());
+        let renderer = cx.svg_renderer();
         let picker = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -152,22 +146,26 @@ impl Workspace {
                         return;
                     };
                     cx.background_executor()
-                        .spawn(async move { read_image(&file) })
+                        .spawn(async move {
+                            let image = read_image(&file)?;
+                            image
+                                .to_image_data(renderer)
+                                .context("Could not decode the selected image")?;
+                            Ok(image)
+                        })
                         .await
                 }
                 Ok(Ok(None)) => return,
                 _ => Err(anyhow::anyhow!("Could not open the image picker")),
             };
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| {
-                    if view.vault.as_ref().is_none_or(|vault| vault.root != root) {
-                        return;
-                    }
-                    if let Err(error) = image.and_then(|image| on_image(view, image, window, cx)) {
-                        view.set_status(error, cx);
-                    }
-                    cx.notify();
-                });
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.vault.as_ref().map(|vault| &vault.root) != root.as_ref() {
+                    return;
+                }
+                if let Err(error) = image.and_then(|image| on_image(view, image, window, cx)) {
+                    view.set_status(error, cx);
+                }
+                cx.notify();
             });
         })
         .detach();
@@ -183,51 +181,69 @@ pub(super) struct MarkdownPicture {
     pub(super) radius: AbsoluteLength,
 }
 
+pub(super) type LoadedPicture = Result<(Arc<RenderImage>, bool), SharedString>;
+
+pub(super) fn load_local_picture(
+    id: ElementId,
+    file: PathBuf,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<LoadedPicture> {
+    let svg = file
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+    hold::<ImageAssetLoader>(
+        id,
+        &Resource::Path(file.into()),
+        |loaded| loaded.as_ref().ok().cloned(),
+        window,
+        cx,
+    )
+    .map(|result| {
+        result
+            .map(|image| (image, svg))
+            .map_err(|error| error.to_string().into())
+    })
+}
+
+pub(super) fn load_picture(
+    id: ElementId,
+    file: Option<PathBuf>,
+    url: &str,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<LoadedPicture> {
+    if let Some(file) = file {
+        load_local_picture(id, file, window, cx)
+    } else if remote_url(url).is_some() || is_data_image(url) {
+        hold::<EncodedPicture>(
+            id,
+            &url.to_owned(),
+            |loaded| loaded.as_ref().ok().map(|(image, _)| image.clone()),
+            window,
+            cx,
+        )
+    } else {
+        Some(Err("Unsupported image address".into()))
+    }
+}
+
+pub(super) fn picture_size(image: &RenderImage, svg: bool) -> gpui::Size<gpui::Pixels> {
+    let factor = if svg { SMOOTH_SVG_SCALE_FACTOR } else { 1. };
+    image.size(0).map(|dim| px(i32::from(dim) as f32 / factor))
+}
+
 impl RenderOnce for MarkdownPicture {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let url = self.url.trim();
-        let picture = if let Some(file) = image_file(self.base.as_deref(), url) {
-            let svg = file
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
-            hold::<ImageAssetLoader>(
-                self.id,
-                &Resource::Path(file.into()),
-                |loaded| loaded.as_ref().ok().cloned(),
-                window,
-                cx,
-            )
-            .map(|result| {
-                result
-                    .map(|image| (image, svg))
-                    .map_err(|error| error.to_string().into())
-            })
-        } else if remote_url(url).is_some() || is_data_image(url) {
-            hold::<EncodedPicture>(
-                self.id,
-                &url.to_owned(),
-                |loaded| loaded.as_ref().ok().map(|(image, _)| image.clone()),
-                window,
-                cx,
-            )
-        } else {
-            Some(Err("Unsupported image address".into()))
-        };
-        match picture {
-            Some(Ok((image, svg))) => {
-                let width = i32::from(image.size(0).width) as f32;
-                let width = if svg {
-                    width / SMOOTH_SVG_SCALE_FACTOR
-                } else {
-                    width
-                };
-                div()
-                    .debug_selector(|| "markdown-picture".into())
-                    .w(px(width))
-                    .max_w_full()
-                    .child(img(image).size_full().rounded(self.radius))
-                    .into_any_element()
-            }
+        let file = image_file(self.base.as_deref(), url);
+        match load_picture(self.id, file, url, window, cx) {
+            Some(Ok((image, svg))) => div()
+                .debug_selector(|| "markdown-picture".into())
+                .w(picture_size(&image, svg).width)
+                .max_w_full()
+                .child(img(image).size_full().rounded(self.radius))
+                .into_any_element(),
             result => picture_note(
                 self.alt,
                 result
@@ -273,21 +289,16 @@ pub(super) fn image_file(base: Option<&Path>, url: &str) -> Option<PathBuf> {
                 .bytes()
                 .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte))
     });
-    if let Some((scheme, uri)) = scheme {
+    if let Some((scheme, _)) = scheme {
         if !scheme.eq_ignore_ascii_case("file") {
             return None;
         }
-        let written = if let Some(address) = uri.strip_prefix("//") {
-            let (host, written) = address.split_at(address.find('/').unwrap_or(address.len()));
-            if !host.is_empty() && !host.eq_ignore_ascii_case("localhost") {
-                return None;
-            }
-            written
-        } else {
-            uri
-        };
-        let decoded = percent_decode_str(written).decode_utf8().ok()?;
-        return Some(PathBuf::from(decoded.as_ref()));
+        // The URL parser handles drive letters and treats localhost as local.
+        let local = url::Url::parse(url).ok()?;
+        if local.host().is_some() {
+            return None;
+        }
+        return local.to_file_path().ok();
     }
     let decoded = percent_decode_str(url).decode_utf8().ok()?;
     let path = Path::new(decoded.as_ref());
@@ -349,7 +360,13 @@ fn data_image(url: &str) -> Result<Image> {
 
 fn download(url: &str) -> Result<Image> {
     let url = remote_url(url).context("Unsupported image URL")?;
-    let output = Command::new("curl")
+    let mut command = Command::new("curl");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    }
+    let output = command
         .args([
             "--disable",
             "--globoff",
@@ -398,6 +415,18 @@ fn download(url: &str) -> Result<Image> {
         )
         .context("Unsupported image format")?;
     Ok(Image::from_bytes(format, bytes.to_vec()))
+}
+
+#[test]
+fn local_picture_urls_handle_spaces_and_reserved_characters() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("Café #1 50%.png");
+    fs::write(&path, b"example")?;
+    let url = url::Url::from_file_path(&path).unwrap();
+    assert_eq!(image_file(None, url.as_str()).as_ref(), Some(&path));
+    assert_eq!(clipboard_image_path(url.as_str()), Some(path));
+    assert!(image_file(None, "file://example.org/picture.png").is_none());
+    Ok(())
 }
 
 #[test]

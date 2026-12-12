@@ -258,6 +258,10 @@ pre {
   text-align: left;
 }
 pre, code, kbd { font-family: ui-monospace, "SFMono-Regular", Consolas, "Liberation Mono", monospace }
+.downloads { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 2rem; margin: 2.5rem auto 3rem; max-width: 62rem }
+.downloads h3 { font-size: 1.4rem; margin-bottom: .5rem }
+.downloads .actions { margin-top: 1rem; flex-wrap: wrap }
+.downloads .button { padding: .7rem 1rem }
 .install pre { margin: 1.8rem auto 1.4rem; width: fit-content }
 .copy { position: absolute; top: .9rem; right: .85rem; font: 550 .875rem/1.5 "DM Sans", sans-serif; border: 1px solid #ffffff44; padding: .35rem .65rem; border-radius: .4rem }
 .copy:hover { background: #ffffff19 }
@@ -278,6 +282,7 @@ dialog form button { margin: 0 0 .4rem auto; color: white; background: #ffffff18
 body:has(dialog[open]) { overflow: hidden }
 
 @media (max-width: 62rem) {
+  .downloads { grid-template-columns: 1fr }
   .masthead { width: calc(100% - 3rem) }
   .tour { width: 80% }
   .intro p { max-width: 56vw }

@@ -298,7 +298,9 @@ pub struct Workspace {
     panel_frames: [Entity<manuscript_panel::PanelFrame>; 2],
     panes: [Pane; 2],
     active: usize,
+    // Keep the pair (including both editors and histories) while only one pane fits.
     split: bool,
+    can_split: bool,
     split_fraction: f32,
     split_resize: Option<(gpui::Pixels, f32)>,
     status: Option<String>,
@@ -320,7 +322,7 @@ pub struct Workspace {
     closing_form: Option<ClosingForm>,
     pending_document: Option<PathBuf>,
     context_menu: Option<context_menu::OpenMenu>,
-    image_preview: Option<image_actions::ImagePreview>,
+    image_preview: Option<Entity<image_actions::ImageViewer>>,
     pending_image_edit: Option<image_actions::InlineImage>,
     #[cfg(target_os = "linux")]
     updates: update_settings::Updates,
@@ -537,6 +539,7 @@ impl Workspace {
             panes: std::array::from_fn(|_| Pane::default()),
             active: 0,
             split: false,
+            can_split: view::split_fits(window),
             split_fraction: 0.5,
             split_resize: None,
             status,
@@ -747,22 +750,48 @@ impl Workspace {
     }
 
     fn browse(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let creating = self.form.is_some_and(|(_, form)| form == Form::NewVault);
+        let input = self.form_input.clone();
+        let prompt = if creating {
+            "Choose vault location"
+        } else {
+            "Open a vault folder"
+        };
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Open a vault folder".into()),
+            prompt: Some(prompt.into()),
         });
         cx.spawn_in(window, async move |view, cx| {
             let result = receiver.await;
-            let _ = cx.update(|window, cx| {
-                let _ = view.update(cx, |view, cx| match result {
+            let _ = view.update_in(cx, |view, window, cx| {
+                if creating {
+                    // Ignore late replies if the user closed or reopened the form.
+                    if view.form_input != input
+                        || view.form.is_none_or(|(_, form)| form != Form::NewVault)
+                    {
+                        return;
+                    }
+                    window.focus(&input.read(cx).focus().clone(), cx);
+                }
+                match result {
                     Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.first() {
-                            view.open_folder(path, window, cx);
+                        let Some(path) = paths.into_iter().next() else {
+                            return;
+                        };
+                        if creating {
+                            view.creation_fields.destination = Some(path);
+                            view.form_error = None;
+                            cx.notify();
+                        } else {
+                            view.open_folder(&path, window, cx);
                         }
                     }
                     Ok(Ok(None)) => {}
+                    _ if creating => {
+                        view.set_status(anyhow::anyhow!("Could not open the folder picker"), cx);
+                    }
                     _ => {
                         view.show_form(0, Form::Folder, window, cx);
                         view.set_status(
@@ -772,7 +801,7 @@ impl Workspace {
                             cx,
                         );
                     }
-                });
+                }
             });
         })
         .detach();
@@ -808,8 +837,47 @@ impl Workspace {
         }
     }
 
+    fn show_split(&self) -> bool {
+        self.split && self.can_split
+    }
+
+    fn visible_slots(&self) -> Range<usize> {
+        if self.show_split() {
+            0..2
+        } else {
+            self.active..self.active + 1
+        }
+    }
+
     fn visible_panes(&self) -> &[Pane] {
-        &self.panes[..if self.split { 2 } else { 1 }]
+        &self.panes[self.visible_slots()]
+    }
+
+    fn update_split_layout(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let fits = view::split_fits(window);
+        if self.can_split == fits {
+            return;
+        }
+        self.can_split = fits;
+        self.split_resize = None;
+        if !fits && self.split {
+            let hidden = 1 - self.active;
+            self.clear_hover(hidden);
+            self.panes[hidden].manuscript_panel = Default::default();
+            self.panes[hidden].panel = None;
+            if self
+                .form
+                .is_some_and(|(_, form)| form == Form::PlaceDocument)
+            {
+                self.close_form(window, cx);
+                self.closing_form = None;
+            }
+            if self.form.is_none()
+                && let Some(slot) = self.panes.iter().position(|pane| pane.picker.is_some())
+            {
+                self.close_pane(slot, window, cx);
+            }
+        }
     }
 
     fn focus_pane(&mut self, slot: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -826,7 +894,7 @@ impl Workspace {
     }
 
     fn toggle_split(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.flush_inline(cx) {
+        if !self.can_split || !self.flush_inline(cx) {
             return;
         }
         if self.split {
@@ -840,7 +908,7 @@ impl Workspace {
     }
 
     fn swap_panes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.split || !self.flush_inline(cx) {
+        if !self.show_split() || !self.flush_inline(cx) {
             return;
         }
         for slot in 0..2 {
@@ -1148,7 +1216,8 @@ impl Workspace {
         self.form_error = None;
         self.panes[slot].enter = None;
         let placeholder = match form {
-            Form::Folder | Form::NewVault => "/path/to/folder",
+            Form::Folder => "/path/to/folder",
+            Form::NewVault => "Vault name",
             Form::RenameShelf(_) => "Shelf name",
             Form::DailyGoal => "Words per day",
             Form::NewFolder => "Folder path inside the vault",
@@ -1204,7 +1273,10 @@ impl Workspace {
                 if self.file_browser.return_to_files
                     && !self.file_browser.folder.as_os_str().is_empty() =>
             {
-                format!("{}/", self.file_browser.folder.display())
+                format!(
+                    "{}/",
+                    crate::vault::portable_path(&self.file_browser.folder)
+                )
             }
             Form::MoveFiles => {
                 if self.file_browser.folder.as_os_str().is_empty() {
@@ -1295,7 +1367,9 @@ impl Workspace {
                     return;
                 }
                 if *event == InputEvent::Changed
-                    && view.form.is_some_and(|(_, form)| form.file_creation())
+                    && view
+                        .form
+                        .is_some_and(|(_, form)| form.file_creation() || form == Form::NewVault)
                 {
                     view.form_error = None;
                 }
@@ -1439,7 +1513,7 @@ impl Workspace {
                 }
                 Err(error) => self.set_status(error, cx),
             },
-            Form::NewVault => self.create_folder(window, cx),
+            Form::NewVault => self.create_vault(&input, window, cx),
             Form::DailyGoal => match self.set_daily_goal(&input) {
                 Ok(()) => self.close_form(window, cx),
                 Err(error) => self.set_status(error, cx),
@@ -1589,6 +1663,13 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> bool {
         let modifiers = key.modifiers;
+        if let Some(viewer) = &self.image_preview {
+            if key.key == "escape" && !modifiers.modified() {
+                self.close_image_preview(window, cx);
+                return true;
+            }
+            return viewer.update(cx, |viewer, cx| viewer.key(key, cx));
+        }
         if self.writing_menu_key(key, window, cx) || self.creation_key(key, window, cx) {
             return true;
         }
@@ -1600,13 +1681,6 @@ impl Workspace {
         }
         if self.settings_picker.is_some() {
             return self.settings_picker_key(key, window, cx);
-        }
-        if self.image_preview.is_some() {
-            if key.key == "escape" && !modifiers.modified() {
-                self.close_image_preview(window, cx);
-                return true;
-            }
-            return !matches!(key.key.as_str(), "tab" | "enter" | "space");
         }
         if self.form.is_none()
             && self.context_menu.is_none()
@@ -1737,15 +1811,11 @@ impl Workspace {
         Ok(())
     }
 
-    fn create_folder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn create_vault(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
         if !self.flush(cx) {
             return;
         }
-        let input = self.form_input.read(cx).text().trim();
-        let result = folder_path(input).and_then(|path| {
-            fs::create_dir_all(&path).with_context(|| format!("Create {}", path.display()))?;
-            Ok(path)
-        });
+        let result = new_vault_folder(self.creation_fields.destination.as_deref(), name);
         match result {
             Ok(path) => {
                 self.open_folder(&path, window, cx);
@@ -1885,7 +1955,7 @@ impl Workspace {
         let Some(vault) = &self.vault else {
             return Vec::new();
         };
-        let query = query.trim().to_lowercase();
+        let query = search::file_query(query);
         let current = self.panes[slot].document();
         let editor = self.panes[slot].editor();
         let mut excluded = HashSet::new();
@@ -1937,7 +2007,10 @@ impl Workspace {
             .filter_map(|(path, entry)| {
                 let rank = search::match_rank(&entry.title, &query)
                     .into_iter()
-                    .chain(search::match_rank(&path.to_string_lossy(), &query))
+                    .chain(search::match_rank(
+                        &crate::vault::portable_path(path),
+                        &query,
+                    ))
                     .min()?;
                 Some((rank, path))
             })
@@ -2093,7 +2166,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !beside || self.panes[slot].document() == Some(path.as_path()) {
+        if !beside || !self.can_split || self.panes[slot].document() == Some(path.as_path()) {
             self.open_document(slot, path, window, cx);
             return;
         }
@@ -2128,6 +2201,24 @@ fn folder_path(input: &str) -> Result<PathBuf> {
     } else {
         PathBuf::from(input)
     })
+}
+
+fn new_vault_folder(location: Option<&Path>, name: &str) -> Result<PathBuf> {
+    ensure!(!name.is_empty(), "Enter a vault name");
+    ensure!(
+        Path::new(name).file_name() == Some(name.as_ref()) && !name.chars().any(char::is_control),
+        "Enter a single folder name without a path"
+    );
+    let location = location.context("Choose a location for the vault")?;
+    fs::create_dir_all(location).with_context(|| format!("Create {}", location.display()))?;
+    let path = location.join(name);
+    match fs::create_dir(&path) {
+        Ok(()) => Ok(path),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("“{name}” already exists here. Choose another name or use Open folder.")
+        }
+        Err(error) => Err(error).with_context(|| format!("Create {}", path.display())),
+    }
 }
 
 fn prose_start(text: &str) -> usize {

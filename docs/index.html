@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Twome — A quiet place to write</title>
-  <meta name="description" content="Write a novel, outline chapters, and build a wiki in Twome, a Markdown writing app for Linux that saves your work in local files.">
+  <meta name="description" content="Write a novel, outline chapters, and build a wiki in Twome, a Markdown writing app for Linux and Windows that saves your work in local files.">
   <link rel="icon" href="assets/twome_colored.svg">
   <link rel="preload" href="assets/valley.webp" as="image">
   <link rel="stylesheet" href="site.css">
@@ -37,11 +37,11 @@
     <section class="intro" aria-labelledby="headline">
       <div class="landscape" aria-hidden="true"></div>
       <h1 id="headline">A quiet place to <em>write.</em></h1>
-      <p>Twome is a Markdown writing app for Linux. Keep your drafts, outlines, and wiki together in a folder you own.</p>
+      <p>Twome is a Markdown writing app for Linux and Windows. Keep your drafts, outlines, and wiki together in a folder you own.</p>
       <div class="actions">
-        <a class="button primary" href="https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage" title="Download the latest x86-64 AppImage">
+        <a class="button primary" href="#downloads">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></svg>
-          Download for Linux
+          Download Twome
         </a>
         <a class="button" href="guide.html">
           <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6C9 4 5 4 2 5v14c3-1 7-1 10 1 3-2 7-2 10-1V5c-3-1-7-1-10 1Zm0 0v14"/></svg>
@@ -123,9 +123,27 @@
       </div>
       <img src="assets/books.webp" alt="" loading="lazy" width="960" height="640">
     </section>
-    <section class="install wrap" aria-labelledby="install-title">
-      <h2 id="install-title">Get Twome for Linux</h2>
-      <p>Run the installer on x86-64 Linux, or download the <a href="https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage">portable AppImage</a>.</p>
+    <section class="install wrap" id="downloads" aria-labelledby="install-title">
+      <h2 id="install-title">Download Twome</h2>
+      <div class="downloads">
+        <div>
+          <h3>Windows</h3>
+          <p>Extract the ZIP and open <code>twome.exe</code>.</p>
+          <div class="actions">
+            <a class="button" href="https://github.com/twdoor/twome/releases/latest/download/Twome-Windows-x64.zip">x64 ZIP</a>
+            <a class="button" href="https://github.com/twdoor/twome/releases/latest/download/Twome-Windows-ARM64.zip">ARM64 ZIP</a>
+          </div>
+        </div>
+        <div>
+          <h3>Linux</h3>
+          <p>Make the AppImage executable and run it.</p>
+          <div class="actions">
+            <a class="button" href="https://github.com/twdoor/twome/releases/latest/download/Twome-x86_64.AppImage">x64 AppImage</a>
+            <a class="button" href="https://github.com/twdoor/twome/releases/latest/download/Twome-aarch64.AppImage">ARM64 AppImage</a>
+          </div>
+        </div>
+      </div>
+      <p>The Linux installer detects your processor and adds Twome to the application menu.</p>
       <pre><code>curl -fsSLo install.sh https://github.com/twdoor/twome/releases/latest/download/install.sh &amp;&amp; sh install.sh</code></pre>
       <a class="text-link" href="guide.html#install">Installation and updates</a>
     </section>
